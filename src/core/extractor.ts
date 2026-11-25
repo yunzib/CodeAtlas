@@ -11,7 +11,7 @@
  */
 
 import type { Node, Tree } from '@willbooster/web-tree-sitter';
-import type { ExtractedSymbol, SymbolKind, SymbolRole } from './types';
+import type { ExtractedInclude, ExtractedSymbol, SymbolKind, SymbolRole } from './types';
 
 /**
  * 一次文件提取的结果。
@@ -28,6 +28,8 @@ export interface ExtractionResult {
   moduleName: string;
   /** import 的模块名，阶段一只记录不解析 / Imported module names, recorded only. */
   imports: string[];
+  /** `#include` 指令，仅用于定义排序 / Include directives, used for ranking only. */
+  includes: ExtractedInclude[];
   /** 解析错误标记（0/1）/ Parse-error flag (0/1). */
   parseErrors: number;
 }
@@ -61,6 +63,8 @@ interface WalkContext {
   conditionalExpr: string;
   conditionScore: number;
   isExport: boolean;
+  /** 当前是否位于文件内部链接作用域（static/匿名 namespace）/ Internal-linkage context. */
+  fileLocal: boolean;
 }
 
 /**
@@ -81,6 +85,7 @@ interface WalkContext {
 export function extractSymbols(tree: Tree, uri: string, defines: string[] = []): ExtractionResult {
   const symbols: ExtractedSymbol[] = [];
   const imports: string[] = [];
+  const includes: ExtractedInclude[] = [];
   let moduleName = '';
 
   const visit = (node: Node, context: WalkContext): void => {
@@ -125,7 +130,13 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         }
         const body = node.childForFieldName('body');
         if (body) {
-          visit(body, withScope(context, name, 'namespace'));
+          // 源码文件里的匿名 namespace 是内部链接；头文件里的匿名 namespace
+          // 会被每个包含者各自实例化，不能阻止从包含者跳到头文件。
+          const bodyContext =
+            !name && !isHeaderFile(uri)
+              ? { ...context, fileLocal: true }
+              : withScope(context, name, 'namespace');
+          visit(body, bodyContext);
         }
         return;
       }
@@ -171,7 +182,8 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
           // 只能靠限定名判断它是方法。否则会索引成自由函数，种类偏好完全错位。
           const kind: SymbolKind =
             isMethodContext(context) || qualifiedScopeOf(declarator) ? 'method' : 'function';
-          emitDeclarator(declarator, kind, 'definition', context, node);
+          const fileLocal = context.fileLocal || (!isHeaderFile(uri) && hasStaticStorage(node));
+          emitDeclarator(declarator, kind, 'definition', context, node, fileLocal);
         }
         // 函数体内部的局部变量不进入全局索引：它们是实现细节，
         // 全局搜索应优先返回可复用的声明，而不是每个函数里的临时变量。
@@ -181,12 +193,13 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         // 一条声明可能包含多个 declarator（int a, b = 2;），必须逐个提取，
         // 否则会漏掉除第一个以外的变量。
         const declarators = node.childrenForFieldName('declarator');
+        const fileLocal = context.fileLocal || (!isHeaderFile(uri) && hasStaticStorage(node));
         for (const declarator of declarators) {
           const functionDeclarator = isFunctionDeclarator(declarator);
           const isMethod = isMethodContext(context) || qualifiedScopeOf(declarator) !== null;
           const kind: SymbolKind = functionDeclarator ? (isMethod ? 'method' : 'function') : 'variable';
           const role: SymbolRole = functionDeclarator ? 'declaration' : variableRole(node, declarator);
-          emitDeclarator(declarator, kind, role, context, node);
+          emitDeclarator(declarator, kind, role, context, node, fileLocal);
         }
         return;
       }
@@ -207,7 +220,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         if (nameNode) {
           // 宏是预处理器的全局文本替换，不受 namespace/class 作用域限制；
           // 套用当前 scope 会生成 `kernel::container_of` 这类不存在于源码的限定名。
-          emit(nameNode, 'macro', 'definition', { ...context, scopes: [] }, node);
+          emit(nameNode, 'macro', 'definition', { ...context, scopes: [], fileLocal: false }, node);
         }
         return;
       }
@@ -274,10 +287,28 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         }
         return;
       }
+      case 'preproc_include': {
+        const pathNode = node.childForFieldName('path');
+        if (pathNode) {
+          const raw = pathNode.text.trim();
+          const quoted = raw.startsWith('"');
+          const name = raw.replace(/^["<]/, '').replace(/[">]$/, '').trim();
+          if (name) {
+            includes.push({
+              name,
+              quoted,
+              line: pathNode.startPosition.row,
+              character: pathNode.startPosition.column,
+              endLine: pathNode.endPosition.row,
+              endCharacter: pathNode.endPosition.column,
+            });
+          }
+        }
+        return;
+      }
       case 'friend_declaration':
       case 'using_declaration':
       case 'static_assert_declaration':
-      case 'preproc_include':
       case 'preproc_call':
         return;
       default: {
@@ -302,6 +333,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     role: SymbolRole,
     context: WalkContext,
     signatureNode: Node,
+    fileLocal: boolean,
     scopeOverride: string,
     position: { line: number; character: number; endLine: number; endCharacter: number },
   ): void => {
@@ -324,6 +356,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
       rangeEndLine: signatureNode.endPosition.row,
       rangeEndCharacter: signatureNode.endPosition.column,
       scope: scopeOverride,
+      fileLocal,
       moduleName,
       conditional: context.conditionalExpr.length > 0,
       conditionalExpr: context.conditionalExpr,
@@ -341,7 +374,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     signatureNode: Node,
   ): void => {
     const scope = context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
-    pushSymbol(nameNode.text, kind, role, context, signatureNode, scope, {
+    pushSymbol(nameNode.text, kind, role, context, signatureNode, context.fileLocal, scope, {
       line: nameNode.startPosition.row,
       character: nameNode.startPosition.column,
       endLine: nameNode.endPosition.row,
@@ -371,7 +404,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
       }
       const start = positionAtOffset(nameNode.startPosition, text, offset);
       const end = positionAtOffset(nameNode.startPosition, text, offset + segment.length);
-      pushSymbol(segment, 'namespace', 'definition', context, signatureNode, scope, {
+      pushSymbol(segment, 'namespace', 'definition', context, signatureNode, context.fileLocal, scope, {
         line: start.row,
         character: start.column,
         endLine: end.row,
@@ -388,6 +421,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     role: SymbolRole,
     context: WalkContext,
     signatureNode: Node,
+    fileLocal?: boolean,
   ): void => {
     const nameNode = findNameNode(declarator);
     if (!nameNode) {
@@ -396,7 +430,7 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     const declaredScope = qualifiedScopeOf(declarator);
     const contextScope = context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
     const scope = combineScopes(contextScope, declaredScope);
-    pushSymbol(nameNode.text, kind, role, context, signatureNode, scope, {
+    pushSymbol(nameNode.text, kind, role, context, signatureNode, fileLocal ?? context.fileLocal, scope, {
       line: nameNode.startPosition.row,
       character: nameNode.startPosition.column,
       endLine: nameNode.endPosition.row,
@@ -404,12 +438,19 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     });
   };
 
-  visit(tree.rootNode, { scopes: [], conditionalExpr: '', conditionScore: 0, isExport: false });
+  visit(tree.rootNode, {
+    scopes: [],
+    conditionalExpr: '',
+    conditionScore: 0,
+    isExport: false,
+    fileLocal: false,
+  });
 
   return {
     symbols,
     moduleName,
     imports,
+    includes,
     parseErrors: tree.rootNode.hasError ? 1 : 0,
   };
 }
@@ -669,6 +710,28 @@ function moduleNameFromText(text: string): string {
 /** 直接从文本解析 import 名 / Parse an import name from raw text. */
 function importNameFromText(text: string): string {
   return text.replace(/^\s*(export\s+)?import\s+/, '').replace(/;.*$/s, '').trim();
+}
+
+/**
+ * 头文件扩展名。
+ * Header extensions.
+ *
+ * 头文件里的 `static`/匿名 namespace 会被每个包含者各自实例化，
+ * 不能按“文件私有”处理；模块接口 `.cppm` 不是文本包含，按源文件处理。
+ * Header statics are textually included; module interfaces are not.
+ */
+const HEADER_FILE_PATTERN = /\.(h|hh|hpp|hxx|h\+\+|ipp|inl|tcc|tpp)(?:[?#].*)?$/i;
+
+/** 文件 URI 是否指向头文件 / Whether the URI points to a header. */
+function isHeaderFile(uri: string): boolean {
+  return HEADER_FILE_PATTERN.test(uri);
+}
+
+/** 声明/定义节点是否带 `static` 存储类 / Whether the node has a `static` storage class. */
+function hasStaticStorage(node: Node): boolean {
+  return node.namedChildren.some(
+    (child) => child.type === 'storage_class_specifier' && child.text.trim() === 'static',
+  );
 }
 
 /** 判断节点是否是可递归的命名类型节点 / Whether a child is a named type specifier worth visiting. */

@@ -26,6 +26,7 @@ function record(overrides: Partial<SymbolRecord> & Pick<SymbolRecord, 'id' | 'ur
     endCharacter: 8,
     rangeEndLine: 1,
     rangeEndCharacter: 8,
+    fileLocal: false,
     moduleName: '',
     conditional: false,
     conditionalExpr: '',
@@ -118,6 +119,27 @@ describe('selectDefinitionCandidates', () => {
   it('leaves call-site candidates unchanged', () => {
     const selected = selectDefinitionCandidates([self, localDeclaration], undefined, cppUri);
     expect(selected.map((candidate) => candidate.id)).toEqual([1, 2]);
+  });
+
+  it('drops static symbols declared in other files', () => {
+    const otherStatic = record({
+      id: 30,
+      uri: 'file:///other.cpp',
+      kind: 'function',
+      scope: '',
+      role: 'definition',
+      fileLocal: true,
+    });
+    const global = record({
+      id: 31,
+      uri: 'file:///global.cpp',
+      kind: 'function',
+      scope: '',
+      role: 'definition',
+    });
+
+    const selected = selectDefinitionCandidates([otherStatic, global], undefined, cppUri);
+    expect(selected.map((candidate) => candidate.id)).toEqual([31]);
   });
 
   it('does not jump from a type definition to its forward declaration', () => {

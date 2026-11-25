@@ -15,6 +15,9 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引，支持前缀搜索、大小写与驼峰/下划线片段匹配。
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。
+- `static` / 匿名 namespace 的 file-local 标记：源文件私有符号不会跨文件误跳；头文件 `static inline` 保持可跳转。
+- `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
+- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、进程 RSS 与 schema/grammar 版本。
 - 诊断、悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
@@ -36,7 +39,8 @@ Stage: on-demand indexing plus syntax, modules, and Webview search.
 6. 点击 Activity Bar 的 CodeAtlas 图标，展开 `Symbols` 浏览模块、文件、imports、exports 与符号分组。
 7. 点击侧边栏标题栏的搜索图标，或执行命令 `CodeAtlas: Search Symbols`，在编辑区打开 Webview 搜索。
 8. 在 `.cppm` 文件 `import foo;` 后，输入 `foo::` 或标识符前缀可获得模块导出补全。
-9. 命令面板提供 `CodeAtlas: Reindex Workspace`、`CodeAtlas: Show Index Status` 与 `CodeAtlas: Refresh Symbol Tree`。
+9. 命令面板提供 `CodeAtlas: Reindex Workspace`、`CodeAtlas: Show Index Status`、`CodeAtlas: Show Index Health`、`CodeAtlas: Find References (Search)` 与 `CodeAtlas: Refresh Symbol Tree`。
+10. 编辑器右键 `CodeAtlas: Find References (Search)` 会在 VS Code 搜索面板中查找当前标识符的引用；结果是文本级搜索，可能包含注释/宏/重名。
 
 ## 定义跳转 / Navigation
 
@@ -50,6 +54,8 @@ Stage: on-demand indexing plus syntax, modules, and Webview search.
 - 命名空间内的类外定义会把外层 namespace 补进完整作用域（如 `ui::Button::effectBounds`）。
 - 排序：同模块 / import 模块 → 光标 scope → 语法种类 → 定义优先 → 同文件 → 无条件分支 → L1 defines → 同文件行距。
 - 类/结构体/枚举的前向声明标记为 `declaration`，不会抢占真正的 `definition`；点击类型定义本身不会跳到前向声明。
+- 源文件中的 `static`/匿名 namespace 符号标记为 file-local：当前文件优先，其他文件的同名 file-local 候选会被排除；头文件 `static inline` 不标记。
+- 定义排序参考当前文件的直接 `#include`：同角色、非当前文件的候选中，被 include 的头文件优先；不做传递闭包。
 - 光标位于实现函数自身时，会跳过当前符号：`.cpp` 实现优先跳回同模块 `.cppm` 声明，`.cppm` 声明优先跳到 `.cpp` 定义。
 - 模块对端按**模块名**配对，不依赖文件名：`text_face.cppm` 可以对应 `text_face_ft.cpp`。
 - 需要浏览重载或全部候选时，使用 `Ctrl/Cmd+T` 工作区符号搜索或 Webview 搜索。
@@ -139,6 +145,8 @@ npm run package            # 生成 VSIX
 - 模块对端发现只读取 `.cppm/.ixx/.mpp` 与 `.cpp/.cc/.cxx` 的头部 16 KiB；单次最多读取 2000 个实现文件，超出后可能漏掉文件名与接口完全不同的实现单元。
 - include 解析不读取构建系统：尖括号 include 只查当前文件目录、工作区、`includePaths`、祖先目录与已索引路径后缀；引号 include 额外按文件名扫描工作区（受 `exclude` 限制），首次可能触发一次元数据扫描。宏形式 include（`#include HEADER`）不支持。
 - `import` 具名模块解析到模块文件；`import <header>;` 按 include 解析；`import std;` 保持不跳转。
+- Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；Shift+F12 语义引用尚未实现。
+- 索引 schema 9：`file_local` 与 `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。
 - 符号树最多展示 5000 个文件、每文件 5000 个符号；尚无虚拟化分页。
 - Webview 搜索尚未在真实 VS Code 窗口中做人工 UI 验收。

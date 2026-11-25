@@ -291,3 +291,55 @@ npm run package
 
 - `npm run check`：14 个测试文件 73 个测试通过。
 - 状态栏进度/悬停行为需安装 VSIX 人工确认。
+
+## 12. 0.1.14：日常使用优化（static / 引用 / 健康度）
+
+### 12.1 static / file-local
+
+- `ExtractedSymbol.fileLocal`：源文件中的 `static` 函数/变量、匿名 namespace 内的符号。
+- 头文件里的 `static inline` 与匿名 namespace 不标记：它们会被每个包含者实例化，从包含者跳到头文件是合法路径。
+- 限定名函数（`A::f`）与类成员不因 `static` 误标；宏始终不属于 file-local。
+- schema 升到 9：新增 `symbols.file_local` 与 `file_includes`。
+- `findDefinitions` 排序：当前文件的 file-local 候选优先；其他文件的 file-local 候选排到可外部链接候选之后。
+- `selectDefinitionCandidates`：排除其他文件的 file-local 候选；全部不可见时宁可不跳。
+- 测试：源文件同名 static、匿名 namespace 类/成员、头文件 static inline、Store 排序与候选过滤。
+
+### 12.2 include 边与直接 include 排序
+
+- 提取器记录 `#include` 目标名、引号类型与行列位置，写入 `file_includes`。
+- 只保存目标名，不在索引时解析路径：避免对每个 include 做 stat/扫描。
+- `findDefinitions` 新增直接 include 亲和度：
+  - 同角色、非当前文件的候选中，路径以当前文件某个 include 目标结尾的优先；
+  - 支持 `/` 与 `\` 归一化；Windows 忽略大小写，Linux 保持大小写敏感；
+  - 不做传递 include 闭包，避免内核 include 图让查询变慢。
+- 测试：include 提取（引号/尖括号/位置）与 Store 排序（两个头文件同名声明，当前文件 include 的那个优先）。
+
+### 12.3 Find References
+
+- 新增命令 `CodeAtlas: Find References (Search)`，编辑器右键菜单可用。
+- VS Code 稳定 API 没有 `workspace.findTextInFiles`（仍为 proposed），因此复用 `workbench.action.findInFiles`：
+  - 普通标识符整词匹配、大小写敏感；
+  - 析构函数 `~Foo` 使用正则；
+  - 限制在 C/C++ 源文件 glob，尊重 `search.exclude`/.gitignore；
+  - 文本级结果，可能包含注释/宏/重名；不写入索引库。
+- 尚未注册 `ReferenceProvider`（Shift+F12），需要自定义扫描或等待稳定 API。
+
+### 12.4 索引健康度
+
+- 新增 `IndexHealth` 类型与 `health` RPC。
+- 命令 `CodeAtlas: Show Index Health` 显示：文件数、符号数、解析错误文件数、数据库大小、进程 RSS、schema/grammar 版本。
+- 有解析错误时提供“打开第一个错误文件”动作；样例限制 20 条，避免大工程一次性传输。
+- 用于区分“未索引 / 解析失败 / 确实没有同名符号”。
+
+### 12.5 验证
+
+- `npm run check`：14 个测试文件 80 个测试通过。
+- `acceptance:stage1..4` 全部通过（schema 9 临时库重建）。
+- static、include 排序与健康度有单元测试；Find References 依赖 VS Code 命令，需安装 VSIX 人工确认。
+
+### 12.6 已知限制
+
+- Find References 是文本搜索，不是语义引用；Shift+F12 尚未接入。
+- include 排序只做直接 include，不做传递闭包；`../` 形式的 include 目标可能无法按路径后缀匹配。
+- 搜索过滤（P1-3）、诊断降噪（P1-4）、Linux CI（P0-6）仍待做。
+- schema 9 升级会重建索引。

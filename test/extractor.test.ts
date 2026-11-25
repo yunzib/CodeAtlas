@@ -164,6 +164,25 @@ describe('extractSymbols', () => {
     expect(callback?.kind).toBe('variable');
   });
 
+  it('marks static and anonymous-namespace symbols as file-local', async () => {
+    const result = await extractFixture('static_linkage.cpp');
+
+    expect(result.symbols.find((symbol) => symbol.name === 'file_only')?.fileLocal).toBe(true);
+    expect(result.symbols.find((symbol) => symbol.name === 'file_only_var')?.fileLocal).toBe(true);
+    expect(result.symbols.find((symbol) => symbol.name === 'anon_only')?.fileLocal).toBe(true);
+    expect(result.symbols.find((symbol) => symbol.name === 'HiddenInAnon')?.fileLocal).toBe(true);
+    expect(result.symbols.find((symbol) => symbol.name === 'member')?.fileLocal).toBe(true);
+    expect(result.symbols.find((symbol) => symbol.name === 'visible')?.fileLocal).toBe(false);
+  });
+
+  it('keeps static symbols in headers externally reachable', async () => {
+    const result = await extractFixture('static_linkage.hpp');
+
+    // 头文件会被每个包含者各自实例化；从包含者跳到头文件是合法路径。
+    expect(result.symbols.find((symbol) => symbol.name === 'header_static')?.fileLocal).toBe(false);
+    expect(result.symbols.find((symbol) => symbol.name === 'header_anon')?.fileLocal).toBe(false);
+  });
+
   it('marks forward declarations as declarations', async () => {
     const result = await extractFixture('forward.hpp');
     for (const name of ['ForwardClass', 'ForwardStruct', 'ForwardEnum']) {
@@ -188,6 +207,19 @@ describe('extractSymbols', () => {
     expect(result.symbols.find((symbol) => symbol.name === 'guarded_type')?.conditional).toBe(false);
     expect(result.symbols.find((symbol) => symbol.name === 'guarded_function')?.conditional).toBe(false);
     expect(result.symbols.some((symbol) => symbol.name === 'GUARDED_SAMPLE_H')).toBe(false);
+  });
+
+  it('records include targets and positions for ranking', async () => {
+    const result = await extractFixture('includes.cpp');
+
+    expect(result.includes.map((include) => include.name)).toEqual([
+      'quickjs.h',
+      'linux/sched.h',
+    ]);
+    expect(result.includes[0]?.quoted).toBe(true);
+    expect(result.includes[1]?.quoted).toBe(false);
+    expect(result.includes[0]?.line).toBe(0);
+    expect(result.includes[1]?.line).toBe(1);
   });
 
   it('records the module name, imports, and export flag', async () => {

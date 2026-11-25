@@ -153,6 +153,7 @@ export class SqliteStore {
         range_end_line INTEGER NOT NULL DEFAULT 0,
         range_end_character INTEGER NOT NULL DEFAULT 0,
         scope TEXT NOT NULL DEFAULT '',
+        file_local INTEGER NOT NULL DEFAULT 0,
         conditional INTEGER NOT NULL DEFAULT 0,
         conditional_expr TEXT NOT NULL DEFAULT '',
         is_export INTEGER NOT NULL DEFAULT 0,
@@ -176,6 +177,19 @@ export class SqliteStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_file_imports_module ON file_imports(module_name);
+
+      -- include 边只保存目标名与位置；解析在查询期完成，避免索引时做大量 stat。
+      CREATE TABLE IF NOT EXISTS file_includes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        quoted INTEGER NOT NULL DEFAULT 0,
+        line INTEGER NOT NULL,
+        character INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_file_includes_file ON file_includes(file_id);
+      CREATE INDEX IF NOT EXISTS idx_file_includes_name ON file_includes(name);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
         name,
@@ -252,14 +266,31 @@ export class SqliteStore {
         importInsert.free();
       }
 
+      const includeInsert = this.db.prepare(
+        'INSERT INTO file_includes(file_id, name, quoted, line, character) VALUES (?, ?, ?, ?, ?)',
+      );
+      try {
+        for (const include of file.includes) {
+          includeInsert.run([
+            fileId,
+            include.name,
+            include.quoted ? 1 : 0,
+            include.line,
+            include.character,
+          ]);
+        }
+      } finally {
+        includeInsert.free();
+      }
+
       // 预编译一次、复用绑定，避免为每个符号重复解析 SQL；
       // 大文件可能有上千个符号，这个差异在磁盘索引时会被放大。
       const insert = this.db.prepare(
         `INSERT INTO symbols(
           file_id, name, qualified_name, kind, role, line, character, end_line, end_character,
-          range_end_line, range_end_character, scope, conditional, conditional_expr, is_export,
-          signature, condition_score, search_text
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          range_end_line, range_end_character, scope, file_local, conditional, conditional_expr,
+          is_export, signature, condition_score, search_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       try {
         for (const symbol of symbols) {
@@ -276,6 +307,7 @@ export class SqliteStore {
             symbol.rangeEndLine,
             symbol.rangeEndCharacter,
             symbol.scope,
+            symbol.fileLocal ? 1 : 0,
             symbol.conditional ? 1 : 0,
             symbol.conditionalExpr,
             symbol.isExport ? 1 : 0,
@@ -459,7 +491,8 @@ export class SqliteStore {
     const contextScope = currentUri && currentLine >= 0 ? this.enclosingScope(currentUri, currentLine) : '';
 
     const where: string[] = ['s.name = ?'];
-    const params: unknown[] = [name];
+    // 第一个参数属于 current_includes CTE 的当前文件 URI。
+    const params: unknown[] = [currentUri, name];
     if (explicitScope) {
       // `Button::effectBounds` / `ui::Button::effectBounds` 允许后缀匹配，
       // 因为实现处的 scope 可能包含外层 namespace。
@@ -496,31 +529,67 @@ export class SqliteStore {
     );
     params.push(contextScope, contextScope, contextScope, contextScope);
 
-    // 3. 语法上下文优先的种类；不匹配的候选保留，只排后。
+    // 3. 文件内部链接性：当前文件的 static/匿名 namespace 优先；
+    //    其他文件的 file-local 符号排在所有可外部链接候选之后。
+    //    这样点击 static 调用不会先撞上另一个 .c 里的同名 static。
+    order.push(
+      `CASE
+         WHEN s.file_local = 1 AND f.uri = ? THEN 0
+         WHEN s.file_local = 1 THEN 2
+         ELSE 1
+       END`,
+    );
+    params.push(currentUri);
+
+    // 4. 语法上下文优先的种类；不匹配的候选保留，只排后。
     if (preferredKinds.length > 0) {
       order.push(`CASE WHEN s.kind IN (${preferredKinds.map(() => '?').join(',')}) THEN 0 ELSE 1 END`);
       params.push(...preferredKinds);
     }
 
-    // 4. 定义优先于前向声明，其次同文件。
+    // 5. 定义优先于前向声明，其次同文件。
     //    把 role 放在 same-file 之前：点击一个前向声明时，另一文件的真正定义
     //    应优先于同文件的声明，否则会跳到原地附近。
     order.push("CASE WHEN s.role = 'definition' THEN 0 ELSE 1 END");
     order.push('CASE WHEN f.uri = ? THEN 0 ELSE 1 END');
     params.push(currentUri);
 
-    // 5. 条件分支与 L1 排序分。
+    // 6. include 亲和度：同角色、非当前文件的候选里，当前文件直接 include
+    //    的头文件优先。只做直接 include，不做传递闭包（避免查询变慢）。
+    // char(92) 是反斜杠，避免在 JS/SQL 两层里处理转义。
+    const normalizedPath =
+      process.platform === 'win32'
+        ? "lower(replace(f.path, char(92), '/'))"
+        : "replace(f.path, char(92), '/')";
+    const normalizedName =
+      process.platform === 'win32'
+        ? "lower(replace(ci.name, char(92), '/'))"
+        : "replace(ci.name, char(92), '/')";
+    order.push(
+      `CASE WHEN EXISTS (
+         SELECT 1 FROM current_includes ci
+         WHERE ${normalizedPath} = ${normalizedName}
+            OR substr(${normalizedPath}, -length(${normalizedName}) - 1) = '/' || ${normalizedName}
+       ) THEN 0 ELSE 1 END`,
+    );
+
+    // 7. 条件分支与 L1 排序分。
     order.push('s.conditional ASC');
     order.push('s.condition_score DESC');
 
-    // 6. 只有同文件的行号距离有意义；跨文件比较 ABS(line) 会把任意行号当成“近”。
+    // 8. 只有同文件的行号距离有意义；跨文件比较 ABS(line) 会把任意行号当成“近”。
     order.push('CASE WHEN f.uri = ? THEN ABS(s.line - ?) ELSE 0 END');
     params.push(currentUri, currentLine);
     order.push('s.line ASC');
 
     params.push(limit);
     const rows = this.queryAll(
-      `SELECT ${SYMBOL_COLUMNS}
+      `WITH current_includes AS (
+         SELECT replace(name, char(92), '/') AS name
+         FROM file_includes
+         WHERE file_id = (SELECT id FROM files WHERE uri = ?)
+       )
+       SELECT ${SYMBOL_COLUMNS}
        FROM symbols s
        JOIN files f ON f.id = s.file_id
        WHERE ${where.join(' AND ')}
@@ -698,9 +767,49 @@ export class SqliteStore {
    *
    * @returns 文件数与符号数 / File and symbol counts.
    */
-  stats(): IndexStats {    const files = Number(this.queryOne('SELECT COUNT(*) AS count FROM files')?.count ?? 0);
+  stats(): IndexStats {
+    const files = Number(this.queryOne('SELECT COUNT(*) AS count FROM files')?.count ?? 0);
     const symbols = Number(this.queryOne('SELECT COUNT(*) AS count FROM symbols')?.count ?? 0);
     return { files, symbols };
+  }
+
+  /**
+   * 解析错误文件数量。
+   * Number of files with parse errors.
+   *
+   * @returns 文件数 / File count.
+   */
+  parseErrorCount(): number {
+    return Number(this.queryOne('SELECT COUNT(*) AS count FROM files WHERE parse_errors <> 0')?.count ?? 0);
+  }
+
+  /**
+   * 解析错误文件样例。
+   * Sample files with parse errors.
+   *
+   * @param limit 最大返回数 / Maximum rows.
+   * @returns 按索引时间倒序的文件记录 / Files ordered by index time descending.
+   */
+  parseErrorFiles(limit = 20): FileRecord[] {
+    return this.queryAll(
+      `SELECT id, uri, path, mtime_ms AS mtimeMs, size, module_name AS moduleName,
+              symbol_count AS symbolCount, parse_errors AS parseErrors, indexed_at AS indexedAt
+       FROM files
+       WHERE parse_errors <> 0
+       ORDER BY indexed_at DESC, path ASC
+       LIMIT ?`,
+      [clampLimit(limit)],
+    ).map(mapFileRow);
+  }
+
+  /**
+   * 数据库文件路径；内存库返回 undefined。
+   * Database file path, or undefined for an in-memory store.
+   *
+   * @returns 路径或 undefined / Path or undefined.
+   */
+  databaseFilePath(): string | undefined {
+    return this.dbPath;
   }
 
   /**
@@ -787,7 +896,7 @@ const SYMBOL_COLUMNS = `s.id AS id, s.file_id AS fileId, f.uri AS uri,
   s.name AS name, s.qualified_name AS qualifiedName, s.kind AS kind, s.role AS role,
   s.line AS line, s.character AS character, s.end_line AS endLine, s.end_character AS endCharacter,
   s.range_end_line AS rangeEndLine, s.range_end_character AS rangeEndCharacter,
-  s.scope AS scope, f.module_name AS moduleName, s.conditional AS conditional,
+  s.scope AS scope, s.file_local AS fileLocal, f.module_name AS moduleName, s.conditional AS conditional,
   s.conditional_expr AS conditionalExpr, s.condition_score AS conditionScore,
   s.is_export AS isExport, s.signature AS signature`;
 
@@ -823,6 +932,7 @@ function mapSymbolRow(row: Row): SymbolRecord {
     rangeEndLine: Number(row.rangeEndLine ?? row.endLine ?? 0),
     rangeEndCharacter: Number(row.rangeEndCharacter ?? row.endCharacter ?? 0),
     scope: String(row.scope ?? ''),
+    fileLocal: Number(row.fileLocal) !== 0,
     moduleName: String(row.moduleName ?? ''),
     conditional: Number(row.conditional) !== 0,
     conditionalExpr: String(row.conditionalExpr ?? ''),

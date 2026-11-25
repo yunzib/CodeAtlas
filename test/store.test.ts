@@ -57,6 +57,7 @@ function makeSymbol(
     rangeEndLine: 0,
     rangeEndCharacter: 1,
     scope: '',
+    fileLocal: false,
     moduleName: '',
     conditional: false,
     conditionalExpr: '',
@@ -76,6 +77,7 @@ function makeMeta(uri: string, symbols: ExtractedSymbol[], overrides: Partial<Fi
     size: 1,
     moduleName: '',
     imports: [],
+    includes: [],
     symbolCount: symbols.length,
     parseErrors: 0,
     ...overrides,
@@ -315,6 +317,98 @@ describe('SqliteStore search', () => {
     expect(ranked[0]?.qualifiedName).toBe('A::measure');
   });
 
+  it('keeps static symbols file-local in definition ranking', () => {
+    const fileA = 'file:///a.c';
+    const fileB = 'file:///b.c';
+    const fileC = 'file:///c.c';
+    const localStatic = makeSymbol({
+      uri: fileA,
+      name: 'helper',
+      qualifiedName: 'helper',
+      role: 'declaration',
+      fileLocal: true,
+      line: 2,
+    });
+    const otherStatic = makeSymbol({
+      uri: fileB,
+      name: 'helper',
+      qualifiedName: 'helper',
+      role: 'definition',
+      fileLocal: true,
+      line: 1,
+    });
+    const global = makeSymbol({
+      uri: fileC,
+      name: 'helper',
+      qualifiedName: 'helper',
+      role: 'definition',
+      line: 3,
+    });
+    store.upsertFile(makeMeta(fileA, [localStatic]), [localStatic]);
+    store.upsertFile(makeMeta(fileB, [otherStatic]), [otherStatic]);
+    store.upsertFile(makeMeta(fileC, [global]), [global]);
+
+    // 当前文件有同名 static：即使其他文件有 definition，也应优先本地候选。
+    const fromA = store.findDefinitions({
+      query: 'helper',
+      limit: 10,
+      currentUri: fileA,
+      currentLine: 2,
+    });
+    expect(fromA[0]?.uri).toBe(fileA);
+
+    // 其他文件调用：全局定义优先，file-local 候选必须排在后面。
+    const fromOther = store.findDefinitions({
+      query: 'helper',
+      limit: 10,
+      currentUri: 'file:///d.c',
+      currentLine: 0,
+    });
+    expect(fromOther[0]?.uri).toBe(fileC);
+    expect(fromOther.slice(1).every((record) => record.fileLocal)).toBe(true);
+  });
+
+  it('prefers declarations from directly included headers', () => {
+    const mainUri = 'file:///src/main.c';
+    const includedUri = 'file:///include/linux/sched.h';
+    const otherUri = 'file:///include/other/sched.h';
+    const included = makeSymbol({
+      uri: includedUri,
+      name: 'task_lookup',
+      qualifiedName: 'task_lookup',
+      role: 'declaration',
+      line: 10,
+    });
+    const other = makeSymbol({
+      uri: otherUri,
+      name: 'task_lookup',
+      qualifiedName: 'task_lookup',
+      role: 'declaration',
+      line: 20,
+    });
+    const includes = [
+      {
+        name: 'linux/sched.h',
+        quoted: false,
+        line: 0,
+        character: 0,
+        endLine: 0,
+        endCharacter: 10,
+      },
+    ];
+    store.upsertFile(makeMeta(mainUri, [], { includes }), []);
+    store.upsertFile(makeMeta(includedUri, [included]), [included]);
+    store.upsertFile(makeMeta(otherUri, [other]), [other]);
+
+    const ranked = store.findDefinitions({
+      query: 'task_lookup',
+      limit: 10,
+      currentUri: mainUri,
+      currentLine: 0,
+    });
+    expect(ranked[0]?.uri).toBe(includedUri);
+  });
+
   it('prefers the current module over same-named symbols in other modules', () => {
     const fileA = 'file:///module-a.cppm';
     const fileB = 'file:///module-b.cppm';
@@ -410,6 +504,20 @@ describe('SqliteStore search', () => {
     expect(info.files).toHaveLength(1);
     expect(info.imports).toEqual(['helper', 'std.core']);
     expect(info.exports.map((record) => record.name)).toEqual(['Widget']);
+  });
+
+  it('reports parse-error files and the database path', () => {
+    const goodUri = 'file:///good.cpp';
+    const brokenUri = 'file:///broken.cpp';
+    const good = makeSymbol({ uri: goodUri, name: 'good_symbol', qualifiedName: 'good_symbol' });
+    const broken = makeSymbol({ uri: brokenUri, name: 'broken_symbol', qualifiedName: 'broken_symbol' });
+    store.upsertFile(makeMeta(goodUri, [good]), [good]);
+    store.upsertFile(makeMeta(brokenUri, [broken], { parseErrors: 1 }), [broken]);
+
+    expect(store.parseErrorCount()).toBe(1);
+    expect(store.parseErrorFiles(5).map((file) => file.uri)).toEqual([brokenUri]);
+    // 内存库没有落盘路径。
+    expect(store.databaseFilePath()).toBeUndefined();
   });
 
   it('removes all symbols of a file', () => {

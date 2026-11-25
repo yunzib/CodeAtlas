@@ -16,7 +16,7 @@
  * 当前没有迁移逻辑：版本不匹配会直接重建空库，因此递增意味着用户需要重新索引。
  * There is no migration yet; a bump forces a full rebuild.
  */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 9;
 
 /**
  * 语法版本；升级 grammar WASM 时必须递增。

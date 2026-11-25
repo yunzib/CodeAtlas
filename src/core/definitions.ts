@@ -116,16 +116,22 @@ export function selectDefinitionCandidates(
   self: SymbolRecord | undefined,
   currentUri: string,
 ): SymbolRecord[] {
-  if (!self) {
-    // 调用点没有自身记录：Store 已按模块/scope/同文件排序，直接使用。
-    return records;
-  }
-
-  const nonSelf = records.filter((record) => record.id !== self.id);
-  if (nonSelf.length === 0) {
+  const base = self ? records.filter((record) => record.id !== self.id) : records;
+  if (base.length === 0) {
     return [];
   }
-  let candidates = nonSelf;
+  // static / 匿名 namespace 符号不能跨文件使用；其他文件的同名 file-local
+  // 候选不是合法目标，直接排除。全部被排除时宁可不跳。
+  const locallyVisible = base.filter((record) => !record.fileLocal || record.uri === currentUri);
+  if (locallyVisible.length === 0) {
+    return [];
+  }
+  if (!self) {
+    // 调用点没有自身记录：Store 已按模块/scope/同文件排序；
+    // 这里只保留可跨文件访问的候选。
+    return locallyVisible;
+  }
+  let candidates = locallyVisible;
 
   // 自身完整 scope（如 ui::Button）优先，排除其他 namespace/类的同名符号。
   if (self.scope) {

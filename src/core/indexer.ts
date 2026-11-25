@@ -22,6 +22,7 @@ import type {
   FileMeta,
   FileRecord,
   IndexConfig,
+  IndexHealth,
   IndexStats,
   IndexStatus,
   IndexerInitOptions,
@@ -398,6 +399,41 @@ export class IndexerService {
    */
   stats(): IndexStats {
     return this.store?.stats() ?? { files: 0, symbols: 0 };
+  }
+
+  /**
+   * 索引健康度快照。
+   * Index health snapshot.
+   *
+   * 数据库体积与进程 RSS 在这里读取，便于用户判断“不跳”是未索引、
+   * 解析失败还是内存压力导致。解析错误样例限制为 20 条。
+   * Reads DB size and process RSS so failures can be diagnosed without logs.
+   *
+   * @returns 版本、统计、解析错误样例与内存信息 / Versions, stats, parse errors, and memory.
+   */
+  async health(): Promise<IndexHealth> {
+    const stats = this.stats();
+    const store = this.store;
+    const parseErrorFiles = store?.parseErrorCount() ?? 0;
+    const parseErrorSamples = store?.parseErrorFiles(20) ?? [];
+    let databaseBytes = 0;
+    const databasePath = store?.databaseFilePath();
+    if (databasePath) {
+      try {
+        databaseBytes = (await fs.stat(databasePath)).size;
+      } catch {
+        databaseBytes = 0;
+      }
+    }
+    return {
+      ...stats,
+      parseErrorFiles,
+      parseErrorSamples,
+      databaseBytes,
+      processRssBytes: process.memoryUsage().rss,
+      schemaVersion: SCHEMA_VERSION,
+      grammarVersion: GRAMMAR_VERSION,
+    };
   }
 
   /**
@@ -928,6 +964,7 @@ export class IndexerService {
         size: stat.size,
         moduleName: result.moduleName,
         imports: result.imports,
+        includes: result.includes,
         symbolCount: result.symbols.length,
         parseErrors: result.parseErrors,
       };

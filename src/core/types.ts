@@ -76,6 +76,15 @@ export interface ExtractedSymbol {
   rangeEndLine: number;
   /** 整体结束列（0-based）/ End column of the whole declaration/definition. */
   rangeEndCharacter: number;
+  /**
+   * 是否具有文件/模块内部链接性。
+   * Whether the symbol has internal (file/module) linkage.
+   *
+   * 源文件中的 `static` 函数/变量、匿名 namespace 内的符号不能跨文件使用；
+   * 头文件里的 `static inline` 会被每个包含者使用，因此不标记。
+   * `static` in source files and anonymous namespaces; header statics stay shared.
+   */
+  fileLocal: boolean;
   /** 外层命名空间/类作用域，不含自身名字 / Enclosing scope, excluding the symbol itself. */
   scope: string;
   /** C++20 模块名；非模块文件为空串 / Module name, empty for non-module files. */
@@ -90,6 +99,29 @@ export interface ExtractedSymbol {
   isExport: boolean;
   /** 声明首行摘要，最长 240 字符 / First-line declaration signature, capped at 240 chars. */
   signature: string;
+}
+
+/**
+ * 一条 `#include` 指令。
+ * One `#include` directive occurrence.
+ *
+ * 只记录目标名与位置，不保存解析后的路径；解析依赖工作区/includePaths，
+ * 在查询期做更稳妥，也避免索引时对每个 include 做文件系统探测。
+ * Targets are resolved at query time; no filesystem probing during extraction.
+ */
+export interface ExtractedInclude {
+  /** include 目标，例如 `quickjs.h` / Include target. */
+  name: string;
+  /** 双引号 include / Whether the directive used quotes. */
+  quoted: boolean;
+  /** 行（0-based）/ 0-based line. */
+  line: number;
+  /** 列（0-based）/ 0-based column. */
+  character: number;
+  /** 结束行 / End line. */
+  endLine: number;
+  /** 结束列 / End column. */
+  endCharacter: number;
 }
 
 /** 数据库中的符号记录 / A symbol record loaded from the database. */
@@ -132,6 +164,8 @@ export interface FileMeta {
   moduleName: string;
   /** 文件 import 的模块名 / Modules imported by this file. */
   imports: string[];
+  /** 文件中的 `#include` 指令 / Include directives in the file. */
+  includes: ExtractedInclude[];
   symbolCount: number;
   parseErrors: number;
 }
@@ -239,6 +273,28 @@ export interface IndexStats {
   files: number;
   /** 符号总数 / Total symbols. */
   symbols: number;
+}
+
+/**
+ * 索引健康度快照，用于诊断“为什么不跳”。
+ * Index health snapshot used to diagnose failed navigation.
+ *
+ * `parseErrorSamples` 只带少量文件，避免把大工程的全部错误文件送进扩展宿主。
+ * Only a small sample of parse-error files is returned to the host.
+ */
+export interface IndexHealth extends IndexStats {
+  /** 解析错误文件总数 / Number of files with parse errors. */
+  parseErrorFiles: number;
+  /** 解析错误文件样例 / Sample parse-error files. */
+  parseErrorSamples: FileRecord[];
+  /** 数据库文件字节数；内存库为 0 / Database size in bytes; 0 for in-memory. */
+  databaseBytes: number;
+  /** Worker 所在进程的 RSS / RSS of the process hosting the worker. */
+  processRssBytes: number;
+  /** 当前 schema 版本 / Current schema version. */
+  schemaVersion: number;
+  /** 当前 grammar 版本 / Current grammar version. */
+  grammarVersion: string;
 }
 
 /** 模块信息：文件、入边 import 与导出符号 / Module files, imports, and exported symbols. */

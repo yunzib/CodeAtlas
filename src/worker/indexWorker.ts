@@ -139,6 +139,11 @@ const rpc = serveWorkerRpc({
     return service?.stats() ?? { files: 0, symbols: 0 };
   },
 
+  async health() {
+    await ready;
+    return service?.health();
+  },
+
   async flush() {
     await ready;
     await service?.flush();

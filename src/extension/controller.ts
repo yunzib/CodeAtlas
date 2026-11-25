@@ -19,6 +19,7 @@ import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
 import { canonicalFileUri } from '../core/uri';
 import type {
   FileRecord,
+  IndexHealth,
   IndexStatus,
   ModuleInfo,
   SearchOptions,
@@ -437,6 +438,19 @@ export class IndexController implements vscode.Disposable {
       path: document.uri.fsPath,
       name,
     });
+  }
+
+  /**
+   * 读取索引健康度。
+   * Read index health.
+   *
+   * @returns 健康度快照；Worker 未启动时为 undefined / Health snapshot, or undefined.
+   */
+  async health(): Promise<IndexHealth | undefined> {
+    if (!this.client) {
+      return undefined;
+    }
+    return this.client.request<IndexHealth>('health');
   }
 
   /** 通过信息提示展示当前索引快照 / Show the current index snapshot as an information message. */

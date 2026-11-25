@@ -10,6 +10,7 @@
  */
 
 import * as vscode from 'vscode';
+import { SOURCE_GLOB } from './core/constants';
 import { createProjectConfig } from './extension/config';
 import { IndexController } from './extension/controller';
 import { registerProviders } from './extension/providers';
@@ -40,6 +41,10 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand('codeatlas.reindex', () => controller?.reindex()),
     vscode.commands.registerCommand('codeatlas.showStatus', () => controller?.showStatus()),
+    vscode.commands.registerCommand('codeatlas.showIndexHealth', () =>
+      controller ? showIndexHealth(controller) : undefined,
+    ),
+    vscode.commands.registerCommand('codeatlas.findReferences', () => findReferences()),
     vscode.commands.registerCommand('codeatlas.openSearch', () => searchPanel.show()),
     vscode.commands.registerCommand('codeatlas.createProjectConfig', () => createProjectConfig()),
     vscode.commands.registerCommand('codeatlas.fullIndexMenu', () => controller?.fullIndexMenu()),
@@ -77,6 +82,97 @@ export function activate(context: vscode.ExtensionContext): void {
   registerProviders(context, controller);
   controller.start();
   output.appendLine('[CodeAtlas] activated');
+}
+
+/**
+ * 展示索引健康度。
+ * Show the index health report.
+ *
+ * 解析错误文件可以一键打开第一个，帮助区分“未索引/解析失败/无此符号”。
+ * Parse-error files can be opened directly to distinguish the failure cause.
+ *
+ * @param controller 索引控制器 / Index controller.
+ */
+async function showIndexHealth(controller: IndexController): Promise<void> {
+  const health = await controller.health();
+  if (!health) {
+    void vscode.window.showInformationMessage('CodeAtlas: index worker is not running.');
+    return;
+  }
+  const summary = [
+    `Files: ${health.files}`,
+    `Symbols: ${health.symbols}`,
+    `Parse errors: ${health.parseErrorFiles}`,
+    `DB: ${formatBytes(health.databaseBytes)}`,
+    `Process RSS: ${formatBytes(health.processRssBytes)}`,
+    `Schema: v${health.schemaVersion}`,
+    `Grammar: ${health.grammarVersion}`,
+  ].join(' · ');
+
+  if (health.parseErrorFiles > 0 && health.parseErrorSamples[0]) {
+    const first = health.parseErrorSamples[0];
+    const action = await vscode.window.showWarningMessage(
+      `CodeAtlas index health\n${summary}`,
+      'Open first parse-error file',
+    );
+    if (action) {
+      const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(first.uri));
+      await vscode.window.showTextDocument(document, { preview: true });
+    }
+    return;
+  }
+  void vscode.window.showInformationMessage(`CodeAtlas index health\n${summary}`);
+}
+
+/**
+ * 用 VS Code 搜索查找当前标识符的引用。
+ * Find references with VS Code's text search.
+ *
+ * 稳定 API 没有 `findTextInFiles`（仍是 proposed），因此复用
+ * `workbench.action.findInFiles`：ripgrep 级搜索、可取消、尊重 search.exclude。
+ * Stable API lacks findTextInFiles, so the built-in search UI is used.
+ */
+async function findReferences(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) {
+    return;
+  }
+  if (!vscode.workspace.workspaceFolders?.length) {
+    void vscode.window.showInformationMessage('CodeAtlas: open a folder to search references.');
+    return;
+  }
+  const wordRange = editor.document.getWordRangeAtPosition(
+    editor.selection.active,
+    /[~A-Za-z_][A-Za-z0-9_]*/,
+  );
+  if (!wordRange) {
+    return;
+  }
+  const word = editor.document.getText(wordRange);
+  // 普通标识符用整词匹配；析构函数 `~Foo` 用正则，避免整词模式漏掉 `~`。
+  const special = word.startsWith('~');
+  await vscode.commands.executeCommand('workbench.action.findInFiles', {
+    query: special ? escapeRegExp(word) : word,
+    triggerSearch: true,
+    isRegex: special,
+    isCaseSensitive: true,
+    matchWholeWord: !special,
+    filesToInclude: SOURCE_GLOB,
+    useExcludeSettingsAndIgnoreFiles: true,
+  });
+}
+
+/** 字节数转可读文本 / Format bytes for display. */
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) {
+    return '0 MB';
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 转义正则元字符 / Escape regular expression metacharacters. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
