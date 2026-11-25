@@ -22,12 +22,14 @@ import {
   type ParseTaskResult,
 } from './parsePool';
 import { compileGlob, isExcluded, isSupportedSourceFile, scanFolders, ScannedFile } from './scanner';
+import { readScanManifest, writeScanManifest } from './scanManifest';
 import { SqliteStore } from './store';
 import { GRAMMAR_VERSION, SCHEMA_VERSION } from './constants';
 import type {
   FileMeta,
   FileRecord,
   IndexConfig,
+  IndexExistingResult,
   IndexHealth,
   IndexSaveError,
   IndexStats,
@@ -71,6 +73,14 @@ interface PreloadedSource {
   buffer: Buffer;
   mtimeMs: number;
   size: number;
+}
+
+/** 全量索引的来源与清理策略 / Source and cleanup policy of a full-index run. */
+interface FullIndexOptions {
+  /** 是否删除扫描列表中不存在的旧记录 / Remove records absent from the scan list. */
+  removeMissing?: boolean;
+  /** 来源：目录扫描或已有文件列表 / Origin: workspace scan or an existing file list. */
+  origin?: 'scan' | 'existing';
 }
 
 /**
@@ -288,6 +298,34 @@ export class IndexerService {
   startFullIndex(force = false): Promise<void> {
     const runId = ++this.runId;
     return this.enqueue(() => this.fullIndex(force, runId));
+  }
+
+  /**
+   * 仅扫描工作区并保存文件清单，不解析符号。
+   * Scan the workspace and save the file list without parsing symbols.
+   *
+   * 用于先确认扫描范围/耗时，再用“仅索引已有文件”解析；不会修改现有符号索引。
+   * Useful before indexing existing files; the symbol index is left untouched.
+   *
+   * @returns 扫描完成后 resolve / Resolves after the scan completes.
+   */
+  startScanOnly(): Promise<void> {
+    const runId = ++this.runId;
+    return this.enqueue(() => this.scanOnly(runId));
+  }
+
+  /**
+   * 仅索引已有文件：优先使用上次扫描清单，否则使用索引库文件记录。
+   * Index existing files without scanning the workspace.
+   *
+   * 强制重新解析清单中的文件；不遍历目录，也不删除清单之外的旧记录。
+   * Force-reparses the list; never walks directories or removes other records.
+   *
+   * @returns 来源与处理文件数 / Source and number of processed files.
+   */
+  indexExistingFiles(): Promise<IndexExistingResult> {
+    const runId = ++this.runId;
+    return this.enqueue(() => this.indexExisting(runId));
   }
 
   /**
@@ -895,6 +933,200 @@ export class IndexerService {
   }
 
   /**
+   * 仅扫描工作区并写入清单。
+   * Scan the workspace and persist the file list.
+   *
+   * 不解析、不写符号；扫描失败或用户停止时保留旧清单与旧索引。
+   * Never parses or writes symbols; failures keep the previous manifest and index.
+   *
+   * @param runId 本次运行 id / Run id.
+   */
+  private async scanOnly(runId: number): Promise<void> {
+    const store = this.store;
+    if (!store || this.stopped || runId !== this.runId) {
+      return;
+    }
+    this.rootScans.clear();
+    this.moduleMaps.clear();
+
+    const scanStarted = Date.now();
+    const stats = store.stats();
+    this.emit(
+      {
+        phase: 'scanning',
+        totalFiles: 0,
+        processedFiles: 0,
+        indexedFiles: stats.files,
+        symbols: stats.symbols,
+        message: 'Scanning workspace (no index)',
+      },
+      true,
+    );
+
+    let scanned: ScannedFile[];
+    try {
+      const roots = await this.fullIndexRoots(store);
+      if (roots.length === 0) {
+        this.emit(
+          {
+            phase: 'ready',
+            totalFiles: 0,
+            processedFiles: 0,
+            indexedFiles: stats.files,
+            symbols: stats.symbols,
+            message: 'No workspace folder; open a C/C++ file to build an index.',
+          },
+          true,
+        );
+        return;
+      }
+      scanned = await scanFolders(roots, {
+        excludePatterns: this.config.exclude,
+        maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
+        shouldStop: () => this.stopped || runId !== this.runId,
+        onProgress: (progress) => {
+          // 停止后可能还有迟到的进度回调；不能让它把状态栏切回 Scanning。
+          if (this.stopped || runId !== this.runId) {
+            return;
+          }
+          this.emit({
+            phase: 'scanning',
+            totalFiles: progress.files,
+            processedFiles: 0,
+            indexedFiles: stats.files,
+            symbols: stats.symbols,
+            message: `Scanning ${progress.directories} dirs · ${progress.files} files`,
+          });
+        },
+      });
+    } catch (error) {
+      this.emit(
+        {
+          phase: 'error',
+          totalFiles: 0,
+          processedFiles: 0,
+          indexedFiles: stats.files,
+          symbols: stats.symbols,
+          message: error instanceof Error ? error.message : String(error),
+        },
+        true,
+      );
+      return;
+    }
+
+    const scanMs = Date.now() - scanStarted;
+    const cancelled = runId !== this.runId;
+    if (this.stopped) {
+      return;
+    }
+    if (cancelled && scanned.length === 0) {
+      this.options.onLog?.(`scan only stopped before finding files: ${scanMs} ms`);
+      return;
+    }
+    // 停止时也保存已发现的文件，便于随后用 Index Existing Files 继续；
+    // 0 个文件不写，避免用空清单覆盖上一次有效结果。
+    const manifestSaved = await this.saveScanManifest(scanned, cancelled);
+    if (cancelled) {
+      this.options.onLog?.(
+        `scan only stopped: saved ${scanned.length} files as partial manifest` +
+          (manifestSaved ? '' : ' (save failed)'),
+      );
+      return;
+    }
+    const duration = scanMs >= 1000 ? `${(scanMs / 1000).toFixed(1)} s` : `${scanMs} ms`;
+    this.emit(
+      {
+        phase: 'ready',
+        totalFiles: scanned.length,
+        processedFiles: 0,
+        indexedFiles: stats.files,
+        symbols: stats.symbols,
+        message:
+          `Scan only: ${scanned.length} files in ${duration}` +
+          (manifestSaved ? '' : '; file list could not be saved'),
+      },
+      true,
+    );
+  }
+
+  /**
+   * 仅索引已有文件列表。
+   * Index an existing file list without scanning directories.
+   *
+   * 来源优先级：上次扫描清单 → 索引库文件记录。强制重解析，不做 mtime/size 跳过；
+   * 不删除清单之外的记录，避免用过期的清单误删新索引。
+   * Prefers the last scan manifest, falls back to indexed records, and forces a reparse.
+   *
+   * @param runId 本次运行 id / Run id.
+   * @returns 来源与文件数 / Source and file count.
+   */
+  private async indexExisting(runId: number): Promise<IndexExistingResult> {
+    const store = this.store;
+    if (!store || this.stopped || runId !== this.runId) {
+      return { files: 0, source: 'none' };
+    }
+
+    const manifest = await readScanManifest(this.options.cacheDir);
+    let scanned: ScannedFile[];
+    const source: IndexExistingResult['source'] = manifest ? 'manifest' : 'indexed';
+    if (manifest) {
+      scanned = manifest.files;
+      this.options.onLog?.(
+        `index existing: ${manifest.partial ? 'partial ' : ''}scan manifest ${scanned.length} files ` +
+          `(${new Date(manifest.createdAt).toISOString()})`,
+      );
+    } else {
+      scanned = store.listFiles().map((file) => ({
+        path: file.path,
+        mtimeMs: file.mtimeMs,
+        size: file.size,
+      }));
+      this.options.onLog?.(`index existing: no manifest; using ${scanned.length} indexed files`);
+    }
+
+    if (scanned.length === 0) {
+      const stats = store.stats();
+      this.emit(
+        {
+          phase: 'ready',
+          totalFiles: 0,
+          processedFiles: 0,
+          indexedFiles: stats.files,
+          symbols: stats.symbols,
+          message: manifest
+            ? 'Scan manifest is empty; run Scan + Index to refresh.'
+            : 'No indexed files; run Scan + Index first.',
+        },
+        true,
+      );
+      return { files: 0, source, partial: manifest?.partial };
+    }
+
+    await this.fullIndex(true, runId, scanned, { origin: 'existing', removeMissing: false });
+    return { files: scanned.length, source, partial: manifest?.partial };
+  }
+
+  /**
+   * 保存扫描清单；失败只记日志，不影响本次扫描/索引。
+   * Persist the scan manifest; failures are logged and never abort indexing.
+   *
+   * @param scanned 扫描结果 / Scanned files.
+   * @param partial 是否为被停止的不完整扫描 / Whether the scan was stopped early.
+   * @returns 是否成功写入 / Whether the manifest was written.
+   */
+  private async saveScanManifest(scanned: ScannedFile[], partial = false): Promise<boolean> {
+    try {
+      await writeScanManifest(this.options.cacheDir, scanned, partial);
+      return true;
+    } catch (error) {
+      this.options.onLog?.(
+        `scan manifest save failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
    * 全量扫描并索引。
    * Scan the workspace and index changed files.
    *
@@ -904,13 +1136,22 @@ export class IndexerService {
    *
    * @param force 为 true 时忽略增量判定 / Ignore incremental checks when true.
    * @param runId 本次运行 id，用于取消 / Run id used for cancellation.
+   * @param preScanned 已有文件列表；省略时先扫描工作区 / Existing file list; scan when omitted.
+   * @param options 清理策略与来源 / Cleanup policy and origin.
    */
-  private async fullIndex(force: boolean, runId: number): Promise<void> {
+  private async fullIndex(
+    force: boolean,
+    runId: number,
+    preScanned?: ScannedFile[],
+    options: FullIndexOptions = {},
+  ): Promise<void> {
     const store = this.store;
     const parser = this.parser;
     if (!store || !parser || this.stopped || runId !== this.runId) {
       return;
     }
+    const origin = options.origin ?? 'scan';
+    const removeMissing = options.removeMissing ?? origin === 'scan';
     // 全量扫描会重新发现文件；旧的对端/模块映射可能已过期。
     this.rootScans.clear();
     this.moduleMaps.clear();
@@ -919,22 +1160,32 @@ export class IndexerService {
     // 扫描阶段只取一次统计；循环内不再执行 COUNT(*)，否则大库会被拖垮。
     const initialStats = store.stats();
     this.emit(
-      {
-        phase: 'scanning',
-        totalFiles: 0,
-        processedFiles: 0,
-        indexedFiles: initialStats.files,
-        symbols: initialStats.symbols,
-        message: 'Scanning workspace',
-      },
+      preScanned
+        ? {
+            phase: 'indexing',
+            totalFiles: preScanned.length,
+            processedFiles: 0,
+            indexedFiles: initialStats.files,
+            symbols: initialStats.symbols,
+            message: 'Indexing existing files',
+          }
+        : {
+            phase: 'scanning',
+            totalFiles: 0,
+            processedFiles: 0,
+            indexedFiles: initialStats.files,
+            symbols: initialStats.symbols,
+            message: 'Scanning workspace',
+          },
       true,
     );
 
     let scanned: ScannedFile[];
-    try {
-      const roots = await this.fullIndexRoots(store);
-      if (roots.length === 0) {
-        // 单文件模式且没有可推断的项目根：绝不能用一个空扫描去删除已有索引。
+    let scanMs = 0;
+    if (preScanned) {
+      // 仅索引已有文件：不遍历目录，也不删除清单之外的旧记录。
+      scanned = preScanned;
+      if (scanned.length === 0) {
         this.emit(
           {
             phase: 'ready',
@@ -942,60 +1193,108 @@ export class IndexerService {
             processedFiles: 0,
             indexedFiles: initialStats.files,
             symbols: initialStats.symbols,
-            message: 'No workspace folder; open a C/C++ file to build an index.',
+            message: 'No files to index. Run Scan only or Scan + Index first.',
           },
           true,
         );
         return;
       }
-      // 工作区默认全扫，exclude 已在扫描器内剪枝；includePaths 是额外外部根。
-      scanned = await scanFolders(roots, {
-        excludePatterns: this.config.exclude,
-        maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
-        shouldStop: () => this.stopped || runId !== this.runId,
-        onProgress: (progress) => {
-          // 扫描阶段用已发现文件数作为 totalFiles，状态栏从 Scanning 变成 Scanning N。
-          this.emit({
-            phase: 'scanning',
-            totalFiles: progress.files,
+    } else {
+      try {
+        const roots = await this.fullIndexRoots(store);
+        if (roots.length === 0) {
+          // 单文件模式且没有可推断的项目根：绝不能用一个空扫描去删除已有索引。
+          this.emit(
+            {
+              phase: 'ready',
+              totalFiles: 0,
+              processedFiles: 0,
+              indexedFiles: initialStats.files,
+              symbols: initialStats.symbols,
+              message: 'No workspace folder; open a C/C++ file to build an index.',
+            },
+            true,
+          );
+          return;
+        }
+        // 工作区默认全扫，exclude 已在扫描器内剪枝；includePaths 是额外外部根。
+        scanned = await scanFolders(roots, {
+          excludePatterns: this.config.exclude,
+          maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
+          shouldStop: () => this.stopped || runId !== this.runId,
+          onProgress: (progress) => {
+            // 扫描阶段用已发现文件数作为 totalFiles，状态栏从 Scanning 变成 Scanning N。
+            // 停止后迟到的回调直接丢弃，避免状态栏重新显示 Scanning。
+            if (this.stopped || runId !== this.runId) {
+              return;
+            }
+            this.emit({
+              phase: 'scanning',
+              totalFiles: progress.files,
+              processedFiles: 0,
+              indexedFiles: initialStats.files,
+              symbols: initialStats.symbols,
+              message: `Scanning ${progress.directories} dirs · ${progress.files} files`,
+            });
+          },
+        });
+      } catch (error) {
+        // 扫描失败不清空旧索引：错误状态下仍应能搜索上一次的索引结果。
+        this.emit(
+          {
+            phase: 'error',
+            totalFiles: 0,
             processedFiles: 0,
             indexedFiles: initialStats.files,
             symbols: initialStats.symbols,
-            message: `Scanning ${progress.directories} dirs · ${progress.files} files`,
-          });
-        },
-      });
-    } catch (error) {
-      // 扫描失败不清空旧索引：错误状态下仍应能搜索上一次的索引结果。
-      this.emit(
-        {
-          phase: 'error',
-          totalFiles: 0,
-          processedFiles: 0,
-          indexedFiles: initialStats.files,
-          symbols: initialStats.symbols,
-          message: error instanceof Error ? error.message : String(error),
-        },
-        true,
-      );
-      return;
+            message: error instanceof Error ? error.message : String(error),
+          },
+          true,
+        );
+        return;
+      }
+    }
+
+    if (!preScanned) {
+      scanMs = Date.now() - scanStarted;
+      if (this.stopped) {
+        return;
+      }
+      if (runId !== this.runId) {
+        // 用户停止扫描：保存已发现的文件，随后可用 Index Existing Files 继续；
+        // 0 个文件不写，避免覆盖上一次有效清单。
+        if (scanned.length > 0) {
+          const saved = await this.saveScanManifest(scanned, true);
+          this.options.onLog?.(
+            `scan stopped: saved ${scanned.length} files as partial manifest` +
+              (saved ? '' : ' (save failed)'),
+          );
+        } else {
+          this.options.onLog?.(`scan stopped before finding files: ${scanMs} ms`);
+        }
+        return;
+      }
+      this.options.onLog?.(`scan finished: ${scanMs} ms, ${scanned.length} files`);
+      // 清单写入失败只影响“仅索引已有文件”的回退，不影响本次索引。
+      await this.saveScanManifest(scanned);
     }
 
     if (this.stopped || runId !== this.runId) {
       return;
     }
-    const scanMs = Date.now() - scanStarted;
-    this.options.onLog?.(`scan finished: ${scanMs} ms, ${scanned.length} files`);
 
     const existing = new Map(store.listFiles().map((file) => [file.uri, file]));
     const scannedUris = new Set(scanned.map((file) => canonicalFileUri(file.path)));
 
     // 删除已不存在的文件，避免跳转到已被删除的路径。
-    for (const record of existing.values()) {
-      if (!scannedUris.has(record.uri)) {
-        store.removeFile(record.uri);
-        this.saveDirty = true;
-        existing.delete(record.uri);
+    // 已有文件列表可能来自较早的扫描，不能据此删除索引记录。
+    if (removeMissing) {
+      for (const record of existing.values()) {
+        if (!scannedUris.has(record.uri)) {
+          store.removeFile(record.uri);
+          this.saveDirty = true;
+          existing.delete(record.uri);
+        }
       }
     }
 
@@ -1247,9 +1546,10 @@ export class IndexerService {
     await this.flush().catch(() => undefined);
     const finalStats = store.stats();
     const saveNote = this.saveFailed ? '; cache directory is not writable, index kept in memory' : '';
+    const sourceLabel = origin === 'existing' ? 'existing file list' : `scan ${scanMs} ms`;
     const summary = stoppedEarly
       ? `Full index stopped after ${processed}/${total} files (indexed ${indexed})`
-      : `Ready in ${Date.now() - scanStarted} ms (scan ${scanMs} ms, indexed ${indexed})${lastError ? `; ${lastError}` : ''}${saveNote}`;
+      : `Ready in ${Date.now() - scanStarted} ms (${sourceLabel}, indexed ${indexed})${lastError ? `; ${lastError}` : ''}${saveNote}`;
     this.emit(
       {
         phase: 'ready',
@@ -1694,9 +1994,12 @@ export class IndexerService {
    * 返回给调用方的 `next` 仍保留原始 rejection，便于上报错误。
    * The tail swallows errors to keep the queue alive; callers still see the rejection.
    */
-  private enqueue(task: () => Promise<void>): Promise<void> {
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const next = this.tail.then(task);
-    this.tail = next.catch(() => undefined);
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 }

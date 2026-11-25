@@ -1,10 +1,20 @@
-# CodeAtlas C++
+<div align="center">
+<h1>CodeAtlas C++</h1>
+<p>零配置 · Source Insight 风格 · C/C++ 全局符号索引与阅读辅助</p>
+</div>
 
-零配置、Source Insight 风格的 C/C++ 符号索引与阅读辅助（VS Code 扩展）。
+<p align="center">
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.24-brightgreen" />
+<img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
+<img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
+<img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
+</p>
 
-Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
+# 1. 项目描述
 
-## 当前阶段 / Current Stage
+CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号索引与阅读辅助扩展：不读取构建系统，用 Tree-sitter 做语法级解析、SQLite + FTS5 做持久化全局索引，为大型代码库（尤其是 Linux 内核级工程）提供全局符号搜索、跨文件跳转与语法提示，并识别 C++20 Modules 与 C++26 新语法。
+
+对外定位：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
 当前阶段：按需索引 + 语法提示 + L1 配置 + Webview 搜索 + Modules/C++26。
 
@@ -12,7 +22,8 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 打开模块文件时按模块名自动补齐对端：`modules/x.cppm` ↔ `src/x.cpp`，即使文件名不同或不在同一目录。
 - 没有工作区目录时，从打开的文件向上查找 `.git/.hg/.svn/.vscode` 或 `modules/`+`src/` 布局推断项目根，模块对端同样可用。
 - 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。扫描阶段相邻计数显示 `Scanning 已发现文件数`，索引阶段显示 `已处理/总数`；Stop 在扫描阶段也生效，结束后计数自动隐藏。
-- 全量索引采用有界预读：并发最多 8 个文件、预读缓冲最多 16 MB；索引落盘间隔 60 秒，结束强制落盘。
+- 扫描与索引可分开控制：`Scan Only` 只更新文件清单，`Index Existing Files` 不扫描目录直接重索引，`Scan + Index Current File` 只处理当前文件。
+- 全量索引采用有界读取：无解析 Worker 池时批量预读最多 8 个文件 / 16 MB；有解析池时每个 Worker 同时读取一个文件。索引落盘间隔 60 秒，结束强制落盘。
 - 全量索引可启用解析 Worker 池（`parseWorkersThread`，默认 1）：解析并行、SQLite 单写库；超过机器一半 CPU/内存会自动夹紧，结束后释放。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引：优先使用 Node 内置 `node:sqlite`（磁盘库、WAL），旧 Node 自动回退 sql.js；支持前缀搜索、大小写与驼峰/下划线片段匹配。
@@ -29,9 +40,7 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 条件编译的所有分支都参与索引，仅按条件标记降权，不做“活跃宏”判断。
 - 没有工作区目录时仍提供单文件语法高亮、折叠与诊断，并索引打开的源码及其模块对端。
 
-Stage: on-demand indexing plus syntax, modules, and Webview search.
-
-## 使用 / Usage
+# 2. 安装与使用
 
 1. 安装 VSIX（`codeatlas-cpp-*.vsix`）。
 2. 打开包含 C/C++ 源码的工作区；状态栏显示索引进度。
@@ -44,7 +53,32 @@ Stage: on-demand indexing plus syntax, modules, and Webview search.
 9. 命令面板提供 `CodeAtlas: Reindex Workspace`、`CodeAtlas: Show Index Status`、`CodeAtlas: Show Index Health`、`CodeAtlas: Find References (Search)` 与 `CodeAtlas: Refresh Symbol Tree`。
 10. 编辑器右键 `CodeAtlas: Find References (Search)` 会在 VS Code 搜索面板中查找当前标识符的引用；结果是文本级搜索，可能包含注释/宏/重名。
 
-## 定义跳转 / Navigation
+## 2.1 右侧布局
+
+VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Bar。可任选一种方式：
+
+1. 拖动 Activity Bar 的 CodeAtlas 图标到右侧 Secondary Side Bar（推荐，VS Code 会记住布局）。
+2. 点击 CodeAtlas 视图标题栏的 → 按钮，或执行命令 `CodeAtlas: Move Symbols to Right Side`，然后在列表中选择 `Secondary Side Bar`。
+
+移动后如果不再需要左侧图标，可右键 Activity Bar 隐藏 CodeAtlas；视图仍保留在右侧。Webview 搜索面板默认在右侧编辑器组打开。
+
+## 2.2 扫描与索引控制
+
+点击状态栏 CodeAtlas 图标，菜单提供四种入口：
+
+| 入口 | 行为 | 遍历目录 | 修改符号索引 |
+| --- | --- | --- | --- |
+| `Scan + Index` | 扫描工作区，增量索引变化文件；默认入口 | 是 | 是 |
+| `Scan Only` | 只扫描并保存文件清单，不解析符号 | 是 | 否 |
+| `Index Existing Files` | 按上次扫描清单（没有则按索引库文件记录）强制重解析 | 否 | 是 |
+| `Scan + Index Current File` | 重新读取并索引当前编辑器中的 C/C++ 文件及其模块对端 | 否 | 是 |
+
+- `Scan Only` 把清单写入索引目录的 `scan-manifest.json`，不会删除或修改现有符号；扫描失败时保留旧清单，用户停止时则把已发现文件保存为“不完整清单”，可随后用 `Index Existing Files` 继续索引这部分文件。
+- `Index Existing Files` 不发现新增/删除文件：新增文件需要先 `Scan Only`（或 `Scan + Index`），删除记录由 `Scan + Index` 清理。
+- 四种模式都支持运行中 `Stop`；`Index Existing Files` 与 `Scan + Index Current File` 会显示索引进度。
+- 对应命令：`CodeAtlas: Reindex Workspace`、`CodeAtlas: Scan Workspace (No Index)`、`CodeAtlas: Index Existing Files`、`CodeAtlas: Scan + Index Current File`。
+
+# 3. 定义跳转
 
 - `F12` / `Ctrl+Click` 直接跳到 Store 排名最高的候选，不再弹出多候选选择框。
 - **`#include` 跳转**：支持 `#include "quickjs.h"` / `#include <sys/types.h>`。引号形式先相对当前文件，再查工作区、`includePaths`、文件祖先目录；最后按文件名在已扫描工作区中兜底（`third_party/quickjs/quickjs.h` 这类未写入 includePaths 的头文件也能找到）。未索引头文件会先打开，再后台补索引。
@@ -62,7 +96,7 @@ Stage: on-demand indexing plus syntax, modules, and Webview search.
 - 模块对端按**模块名**配对，不依赖文件名：`text_face.cppm` 可以对应 `text_face_ft.cpp`。
 - 需要浏览重载或全部候选时，使用 `Ctrl/Cmd+T` 工作区符号搜索或 Webview 搜索。
 
-## 语法提示 / Syntax Features
+# 4. 语法提示
 
 | 功能 | 当前能力 | 边界 |
 | --- | --- | --- |
@@ -84,16 +118,9 @@ Stage: on-demand indexing plus syntax, modules, and Webview search.
 - 单文件/无工作区模式：高亮、折叠、诊断可用；补全会随打开文件被索引而逐步可用。
 - 写代码时的完整 IntelliSense 建议继续使用 clangd；CodeAtlas 的补全更适合按名字找全局符号/模块导出。
 
-## 右侧布局 / Right Side Layout
+# 5. 设置与项目配置
 
-VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Bar。可任选一种方式：
-
-1. 拖动 Activity Bar 的 CodeAtlas 图标到右侧 Secondary Side Bar（推荐，VS Code 会记住布局）。
-2. 点击 CodeAtlas 视图标题栏的 → 按钮，或执行命令 `CodeAtlas: Move Symbols to Right Side`，然后在列表中选择 `Secondary Side Bar`。
-
-移动后如果不再需要左侧图标，可右键 Activity Bar 隐藏 CodeAtlas；视图仍保留在右侧。Webview 搜索面板默认在右侧编辑器组打开。
-
-## 设置 / Settings
+## 5.1 VS Code 设置
 
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -107,7 +134,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 
 工作区默认全扫；缩小范围用 `exclude`，加入工作区外目录用 `includePaths`。`defines` 只影响条件分支的候选排序，不做活跃分支判断。
 
-## 项目配置文件 / Project Config
+## 5.2 项目配置文件
 
 **配置文件是可选的**：默认扫描整个工作区，并排除 `.git`、`node_modules`、`build`、`out`、`dist`、`cmake-build-*`、`.cache`、`.vscode`、`.vs`、`.idea`、`bazel-*` 等常见目录。
 
@@ -136,7 +163,9 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 
 > 0.1.18 语义修正：旧版本的 `include` 是“工作区内白名单”，现在改为“工作区外扫描根”。旧配置请把工作区内的路径限制改到 `exclude`。
 
-例如在一个 Linux SDK 里只读内核，可以排除其它顶层目录：
+## 5.3 Linux SDK 示例
+
+在一个 Linux SDK 里只读内核，可以排除其它顶层目录：
 
 ```json
 {
@@ -159,20 +188,13 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
     "kernel/scripts/**",
     "kernel/samples/**"
   ],
-  "cacheDir": "C:/codeatlas-cache/tspi"
+  "cacheDir": "C:/codeatlas-cache/sdk"
 }
 ```
 
-内存占用主要由索引库大小决定，而索引库大小主要由 vendored 依赖决定。下表是 0.1.21 之前 sql.js 的实测数据；0.1.22 起优先使用磁盘型 `node:sqlite`，峰值 RSS 明显下降（合成 4000 文件/18 万符号：436 MB → 129 MB），真实工程数据待复测。
-
-| 索引范围 | 索引时间 | 数据库 | 稳定 RSS |
-| --- | --- | --- | --- |
-| 含 `third_party` | ~39–45 s | 78.6 MB | ~444 MB |
-| 排除 `third_party` | ~2.1 s | 2.9 MB | ~94 MB |
-
 如果点击父类跳到了安装目录或其他无关目录的 `.cppm`，把这些目录加入 `exclude`，或只把项目源码目录作为工作区打开。
 
-## 远程与网络路径 / Remote & Network
+# 6. 远程与网络路径
 
 | 场景 | 支持情况 | 说明 |
 | --- | --- | --- |
@@ -197,22 +219,70 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 - **只读共享**：默认缓存目录不可写时，索引仍会在内存中工作，但每次保存失败都会弹出“索引目录没有写入权限”的警告（弹窗未关闭时只写 Output）；关闭窗口后内存索引丢失。请把 `cacheDir` 指到本地可写目录。
 - 大小写敏感共享通过 Windows 映射盘访问时，`Foo.c`/`foo.c` 可能被当成同一文件；这是平台大小写规则的边界。
 
-## 开发 / Development
+# 7. 性能与内存
+
+- 全量索引批量读取：无解析 Worker 池时并发最多 8 个文件、缓冲最多 16 MB；有解析池时每个 Worker 同时读取一个文件。
+- 落盘间隔 60 秒，结束强制落盘；避免每个文件都导出整库。
+- 解析 Worker 池由 `parseWorkersThread` 控制，默认 1；写库始终单线程。
+- 优先使用磁盘型 `node:sqlite`（WAL），不可用时回退 sql.js；回退时整库驻留 WASM 内存。
+- 内存占用主要由索引库大小决定，而索引库大小主要由 vendored 依赖决定；排除 `third_party` / `vendor` 是最有效的降内存手段。
+
+0.1.21 之前 sql.js 的实测数据（kwik-ui）：
+
+| 索引范围 | 索引时间 | 数据库 | 稳定 RSS |
+| --- | --- | --- | --- |
+| 含 `third_party` | ~39–45 s | 78.6 MB | ~444 MB |
+| 排除 `third_party` | ~2.1 s | 2.9 MB | ~94 MB |
+
+0.1.22 起优先使用磁盘型 `node:sqlite`，合成基准（4000 文件 / 18 万符号）峰值 RSS 从 436 MB 降到 129 MB，速度基本持平；真实工程数据待复测。完整基准记录见 [阶段四工作日志](docs/stage-4-worklog.md)。
+
+# 8. 开发与验证
 
 ```bash
 npm install
-npm run check              # typecheck + 注释规范 + 测试
+npm run check              # typecheck + 注释规范 + 单元测试
 npm run acceptance:stage1  # 打包后 Worker 的索引/搜索/跳转验收
 npm run acceptance:stage2  # 语法分析与单文件模式验收
 npm run acceptance:stage3  # L1 配置与搜索响应验收
 npm run acceptance:stage4  # 模块导出/import 图与 C++26 特性验收
 npm run build              # 生成 dist/
-npm run package            # 生成 VSIX
+npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-## 已知限制 / Known Limitations
+- 当前测试基线：16 个测试文件、99 个测试通过。
+- VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
+- 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
+- 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
+
+# 9. 文档
+
+- [文档索引](docs/README.md)
+- [项目构想与架构决策](docs/项目构想.md)
+- [阶段一工作日志](docs/stage-1-worklog.md)
+- [阶段二工作日志](docs/stage-2-worklog.md)
+- [阶段三工作日志](docs/stage-3-worklog.md)
+- [阶段四工作日志](docs/stage-4-worklog.md)
+
+`docs/task-list.md` 是本地规划文档，不纳入版本管理。发布记录以 git 提交历史为准，不单独维护 CHANGELOG。
+
+# 10. 目录结构
+
+```text
+src/
+  core/       Tree-sitter 解析、提取、SQLite/FTS5、符号排序、URI 规范化
+  worker/     索引 Worker 与解析 Worker（worker_threads）
+  extension/  Provider、命令、状态栏、配置、Webview、符号树
+test/         单元测试与 C/C++ 语法夹具
+scripts/      验收、注释检查、打包脚本
+docs/         项目构想、阶段工作日志、本地任务清单
+dist/pack/    打包输出（每次只保留最新 VSIX）
+media/        扩展图标
+```
+
+# 11. 已知限制
 
 - 默认只索引打开或修改过的文件，并自动补齐其模块对端与直接 import；其他跨文件搜索/跳转仍需先打开相关文件或启动全量索引。
+- `Scan Only` / `Index Existing Files` 依赖索引目录中的 `scan-manifest.json`；清单缺失或损坏时回退到索引库文件记录。`Scan Only` 不修改符号索引，`Index Existing Files` 不发现新增/删除文件。
 - 全量索引停止在下一个检查点生效，正在解析的当前文件会完成后再退出。
 - 不做语义分析、重载解析、模板实例化或宏展开；结果以语法名为准。
 - 不读取构建系统信息；跨文件宏配置不影响索引集合。
@@ -236,8 +306,8 @@ npm run package            # 生成 VSIX
 - Webview 搜索尚未在真实 VS Code 窗口中做人工 UI 验收。
 - 索引默认存于工作区 `.vscode/cache/codeatlas/`，可用项目配置 `cacheDir` 改到其他目录；只接受目录，误填 `.db` 文件会回退默认目录。schema 升级后首次打开会重建索引。
 - `cacheDir` 与项目配置一样只读取第一个工作区根目录；修改后 Worker 自动重启，旧目录中的索引不会迁移。
-- SQLite 由 sql.js 运行在 WASM 内存中，索引库越大，稳定内存越高；排除 `third_party/vendor` 是最有效的降内存手段。
+- 回退 sql.js 时整库运行在 WASM 内存中，索引库越大，稳定内存越高；优先 `node:sqlite` 可避免这一限制。
 
-## 许可 / License
+# 12. 许可
 
-MIT，见 `LICENSE`。第三方组件许可见 `dist/licenses/`。
+MIT License，Copyright (c) 2026 CodeAtlas C++ contributors，见 [LICENSE](LICENSE)。第三方组件许可见 `dist/licenses/`。

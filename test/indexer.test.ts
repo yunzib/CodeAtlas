@@ -14,6 +14,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { IndexerService } from '../src/core/indexer';
+import { readScanManifest } from '../src/core/scanManifest';
 import type { IndexConfig, IndexSaveError, IndexStatus } from '../src/core/types';
 import { canonicalFileUri } from '../src/core/uri';
 import { createTempDir, createWasmDir } from './helpers';
@@ -131,6 +132,59 @@ describe('IndexerService', () => {
     await indexer.reindex(true);
     expect(indexer.stats().files).toBe(1);
     expect(indexer.search({ query: 'ExternalType', limit: 10 })).toHaveLength(0);
+  });
+
+  it('indexes existing files and scans without indexing via separate modes', async () => {
+    const localWorkspace = await createTempDir('codeatlas-existing-');
+    const cacheDir = path.join(localWorkspace, '.cache');
+    const onePath = path.join(localWorkspace, 'one.cpp');
+    const twoPath = path.join(localWorkspace, 'two.cpp');
+    await fs.writeFile(onePath, 'int scan_only_one() { return 1; }\n');
+    const service = new IndexerService({
+      folders: [localWorkspace],
+      cacheDir,
+      wasmDir,
+      config,
+    });
+    await service.init();
+    try {
+      // 首次全量索引会顺带写入扫描清单。
+      await service.startFullIndex();
+      expect(service.stats().files).toBe(1);
+      expect(await readScanManifest(cacheDir)).toBeDefined();
+
+      // 新增文件后只扫描：符号索引不变，但清单必须包含新文件。
+      await fs.writeFile(twoPath, 'int scan_only_two() { return 2; }\n');
+      await service.startScanOnly();
+      expect(service.stats().files).toBe(1);
+      const manifest = await readScanManifest(cacheDir);
+      expect(manifest?.files.map((file) => path.basename(file.path)).sort()).toEqual([
+        'one.cpp',
+        'two.cpp',
+      ]);
+
+      // 从清单索引：无需再次遍历目录，新文件进入符号索引。
+      await service.indexExistingFiles();
+      expect(service.stats().files).toBe(2);
+      expect(service.search({ query: 'scan_only_two', limit: 5 })[0]?.name).toBe('scan_only_two');
+
+      // 强制重解析已有清单，文件内容变化会反映到符号表。
+      await fs.writeFile(onePath, 'int scan_only_one_updated() { return 3; }\n');
+      await service.indexExistingFiles();
+      const oneSymbols = service
+        .getSymbolsByFile(canonicalFileUri(onePath), 20)
+        .map((symbol) => symbol.name);
+      expect(oneSymbols).toContain('scan_only_one_updated');
+      expect(oneSymbols).not.toContain('scan_only_one');
+
+      // 清单之外的旧记录不会被误删；删除清理仍由 Scan + Index 负责。
+      await fs.rm(twoPath);
+      await service.indexExistingFiles();
+      expect(service.stats().files).toBe(2);
+    } finally {
+      await service.dispose();
+      await fs.rm(localWorkspace, { recursive: true, force: true });
+    }
   });
 
   it('reports save failures without aborting the in-memory index', async () => {

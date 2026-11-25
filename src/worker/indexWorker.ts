@@ -129,6 +129,16 @@ const rpc = serveWorkerRpc({
     await service?.startFullIndex(force ?? false);
   },
 
+  async scanOnly() {
+    await ready;
+    await service?.startScanOnly();
+  },
+
+  async indexExisting() {
+    await ready;
+    return (await service?.indexExistingFiles()) ?? { files: 0, source: 'none' };
+  },
+
   async stopFullIndex() {
     await ready;
     service?.stopFullIndex();

@@ -40,6 +40,11 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(output, controller, syntax, symbolTree, searchPanel);
   context.subscriptions.push(
     vscode.commands.registerCommand('codeatlas.reindex', () => controller?.reindex()),
+    vscode.commands.registerCommand('codeatlas.scanOnly', () => controller?.scanOnly()),
+    vscode.commands.registerCommand('codeatlas.indexExisting', () => controller?.indexExisting()),
+    vscode.commands.registerCommand('codeatlas.indexCurrentFile', () =>
+      controller?.indexCurrentFile(),
+    ),
     vscode.commands.registerCommand('codeatlas.showStatus', () => controller?.showStatus()),
     vscode.commands.registerCommand('codeatlas.showIndexHealth', () =>
       controller ? showIndexHealth(controller) : undefined,

@@ -19,6 +19,7 @@ import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
 import { canonicalFileUri } from '../core/uri';
 import type {
   FileRecord,
+  IndexExistingResult,
   IndexHealth,
   IndexSaveError,
   IndexStatus,
@@ -255,6 +256,100 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
+   * 仅扫描工作区并保存文件清单，不解析符号。
+   * Scan the workspace and save the file list without indexing.
+   */
+  async scanOnly(): Promise<void> {
+    if (!this.client) {
+      this.start();
+      return;
+    }
+    try {
+      await this.client.request('scanOnly');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[CodeAtlas] scan only failed: ${message}`);
+      void vscode.window.showErrorMessage(`CodeAtlas scan failed: ${message}`);
+    }
+  }
+
+  /**
+   * 仅索引已有文件：不重新扫描工作区。
+   * Index existing files without scanning the workspace.
+   */
+  async indexExisting(): Promise<void> {
+    if (!this.client) {
+      this.start();
+      return;
+    }
+    try {
+      // 先给出即时反馈：停止扫描后队列里可能还有正在收尾的 I/O，命令不一定立刻开始。
+      this.output.appendLine('[CodeAtlas] index existing requested');
+      void vscode.window.setStatusBarMessage('CodeAtlas: indexing existing files…', 3000);
+      const result = (await this.client.request('indexExisting')) as
+        | IndexExistingResult
+        | undefined;
+      if (!result || result.files === 0) {
+        this.output.appendLine('[CodeAtlas] index existing: no files available');
+        void vscode.window.showWarningMessage(
+          'CodeAtlas: no scan manifest or indexed files. Run Scan + Index first.',
+        );
+        return;
+      }
+      const source =
+        result.partial === true
+          ? 'partial scan'
+          : result.source === 'manifest'
+            ? 'last scan'
+            : 'indexed files';
+      this.output.appendLine(`[CodeAtlas] index existing: ${result.files} files from ${source}`);
+      void vscode.window.showInformationMessage(
+        `CodeAtlas: Index Existing processed ${result.files} files from ${source}.`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[CodeAtlas] index existing failed: ${message}`);
+      void vscode.window.showErrorMessage(`CodeAtlas index failed: ${message}`);
+    }
+  }
+
+  /**
+   * 扫描并索引当前编辑器中的 C/C++ 文件。
+   * Scan and index the active C/C++ file.
+   *
+   * 单文件索引会读取当前磁盘内容，并补齐模块对端；不会触发工作区扫描。
+   * Re-reads the file from disk and fills module peers without a workspace scan.
+   */
+  async indexCurrentFile(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (
+      !editor ||
+      editor.document.uri.scheme !== 'file' ||
+      !isSupportedSourceFile(editor.document.uri.fsPath)
+    ) {
+      void vscode.window.showInformationMessage('CodeAtlas: open a C/C++ file to index it.');
+      return;
+    }
+    if (!this.client) {
+      this.start();
+      return;
+    }
+    const filePath = editor.document.uri.fsPath;
+    try {
+      await this.client.request('indexFile', { path: filePath });
+      this.output.appendLine(`[CodeAtlas] indexed current file: ${filePath}`);
+      void vscode.window.setStatusBarMessage(
+        `CodeAtlas: indexed ${path.basename(filePath)}`,
+        3000,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[CodeAtlas] index current file failed: ${message}`);
+      void vscode.window.showErrorMessage(`CodeAtlas index failed: ${message}`);
+    }
+  }
+
+  /**
    * 停止全量索引。
    * Stop the full index.
    *
@@ -273,33 +368,66 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
-   * 状态栏菜单：开始或停止全量索引。
-   * Status-bar menu to start or stop the full index.
+   * 状态栏菜单：选择扫描/索引方式，运行中只提供停止。
+   * Status-bar menu for scan/index modes; only Stop while a run is active.
    */
   async fullIndexMenu(): Promise<void> {
     const running = this.status.phase === 'scanning' || this.status.phase === 'indexing';
-    const action = running ? 'stop' : 'start';
-    const choice = await vscode.window.showQuickPick(
-      [
-        {
-          label: running ? 'Stop full index' : 'Start full index',
-          description: running
-            ? 'Stop after the current file finishes'
-            : 'Scan the workspace and index changed files',
-          action,
-        },
-      ],
-      {
-        placeHolder: running ? 'CodeAtlas full index is running' : 'CodeAtlas indexes opened files only',
-      },
-    );
+    type MenuAction = 'start' | 'scan' | 'existing' | 'current' | 'stop';
+    const items: Array<{ label: string; description: string; action: MenuAction }> = running
+      ? [
+          {
+            label: 'Stop',
+            description: 'Stop after the current file finishes',
+            action: 'stop',
+          },
+        ]
+      : [
+          {
+            label: 'Scan + Index',
+            description: 'Scan the workspace and index changed files',
+            action: 'start',
+          },
+          {
+            label: 'Scan Only',
+            description: 'Scan the workspace and save the file list; do not parse',
+            action: 'scan',
+          },
+          {
+            label: 'Index Existing Files',
+            description: 'Reindex the last scan list without scanning',
+            action: 'existing',
+          },
+          {
+            label: 'Scan + Index Current File',
+            description: 'Reindex the active C/C++ file and its module peers',
+            action: 'current',
+          },
+        ];
+    const choice = await vscode.window.showQuickPick(items, {
+      placeHolder: running
+        ? 'CodeAtlas full index is running'
+        : 'Choose a scan/index action (opened files are indexed automatically)',
+    });
     if (!choice) {
       return;
     }
-    if (choice.action === 'stop') {
-      await this.stopFullIndex();
-    } else {
-      await this.startFullIndex();
+    switch (choice.action) {
+      case 'scan':
+        await this.scanOnly();
+        break;
+      case 'existing':
+        await this.indexExisting();
+        break;
+      case 'current':
+        await this.indexCurrentFile();
+        break;
+      case 'stop':
+        await this.stopFullIndex();
+        break;
+      default:
+        await this.startFullIndex();
+        break;
     }
   }
 

@@ -25,11 +25,26 @@ const outputFile = path.join(outputDir, `codeatlas-cpp-${version}.vsix`);
 await fs.mkdir(outputDir, { recursive: true });
 
 // vsce 会触发 vscode:prepublish（build）；使用本地 CLI 而非 npx，避免网络。
+// GitCode 不在 vsce 自动识别的 GitHub/GitLab 之列，显式给出 README 链接的基地址。
 const vsceCli = path.join(root, 'node_modules', '@vscode', 'vsce', 'vsce');
-execFileSync(process.execPath, [vsceCli, 'package', '--no-dependencies', '--out', outputFile], {
-  cwd: root,
-  stdio: 'inherit',
-});
+execFileSync(
+  process.execPath,
+  [
+    vsceCli,
+    'package',
+    '--no-dependencies',
+    '--baseContentUrl',
+    'https://gitcode.com/metarealm/CodeAtlas/blob/main',
+    '--baseImagesUrl',
+    'https://gitcode.com/metarealm/CodeAtlas/raw/main',
+    '--out',
+    outputFile,
+  ],
+  {
+    cwd: root,
+    stdio: 'inherit',
+  },
+);
 
 // 成功后再清理旧包：打包失败时上一份仍然可用。
 for (const entry of await fs.readdir(outputDir)) {

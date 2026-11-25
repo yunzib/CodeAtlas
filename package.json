@@ -2,9 +2,17 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "publisher": "codeatlas",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://gitcode.com/metarealm/CodeAtlas.git"
+  },
+  "homepage": "https://gitcode.com/metarealm/CodeAtlas#readme",
+  "bugs": {
+    "url": "https://gitcode.com/metarealm/CodeAtlas/issues"
+  },
   "engines": {
     "vscode": "^1.96.0"
   },
@@ -25,6 +33,18 @@
       {
         "command": "codeatlas.reindex",
         "title": "CodeAtlas: Reindex Workspace"
+      },
+      {
+        "command": "codeatlas.scanOnly",
+        "title": "CodeAtlas: Scan Workspace (No Index)"
+      },
+      {
+        "command": "codeatlas.indexExisting",
+        "title": "CodeAtlas: Index Existing Files"
+      },
+      {
+        "command": "codeatlas.indexCurrentFile",
+        "title": "CodeAtlas: Scan + Index Current File"
       },
       {
         "command": "codeatlas.showStatus",

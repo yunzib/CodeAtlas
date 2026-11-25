@@ -300,6 +300,16 @@ export interface IndexStats {
   symbols: number;
 }
 
+/** “仅索引已有文件”的来源与规模 / Source and size of an index-existing run. */
+export interface IndexExistingResult {
+  /** 本次处理的文件数 / Number of files processed. */
+  files: number;
+  /** 文件列表来源 / Source of the file list. */
+  source: 'manifest' | 'indexed' | 'none';
+  /** 清单是否来自未完成的扫描 / Whether the manifest came from an incomplete scan. */
+  partial?: boolean;
+}
+
 /**
  * 索引健康度快照，用于诊断“为什么不跳”。
  * Index health snapshot used to diagnose failed navigation.

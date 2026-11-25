@@ -30,6 +30,23 @@ function assert(condition, message) {
   }
 }
 
+/** 等待指定状态下标之后的 ready / Wait for a ready status after a marker. */
+function waitForReady(client, marker, timeoutMs = 60_000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const status = client.statuses.slice(marker).find((entry) => entry.phase === 'ready');
+      if (status) {
+        clearInterval(timer);
+        resolve(status);
+      } else if (Date.now() - started > timeoutMs) {
+        clearInterval(timer);
+        reject(new Error('Timed out waiting for ready'));
+      }
+    }, 50);
+  });
+}
+
 /** 写入无构建文件的内核子集 / Write a kernel subset without build files. */
 async function writeKernelSubset(workspace) {
   const includeDir = path.join(workspace, 'include', 'linux');
@@ -239,6 +256,38 @@ try {
   if (conditional) {
     assert(conditional.conditional === true, 'CONFIG_SMP symbol should be marked conditional');
   }
+
+  // 只扫描：新文件进入清单但符号索引不变。
+  await fs.writeFile(
+    path.join(workspace, 'kernel', 'sched', 'scan_only.c'),
+    'int scan_only_new(void) { return 0; }\n',
+  );
+  const scanMarker = client.statuses.length;
+  await client.request('scanOnly');
+  const scanReady = await waitForReady(client, scanMarker);
+  const statsAfterScan = await client.request('stats');
+  assert(
+    statsAfterScan.files === stats.files,
+    `scan only must not index files, got ${statsAfterScan.files}`,
+  );
+  assert(scanReady.message.includes('Scan only'), 'scan only summary missing');
+
+  // 仅索引已有文件：从清单索引新文件，不重新扫描目录。
+  const existingMarker = client.statuses.length;
+  await client.request('indexExisting');
+  const existingReady = await waitForReady(client, existingMarker);
+  const statsAfterExisting = await client.request('stats');
+  assert(
+    statsAfterExisting.files === stats.files + 1,
+    `expected one new indexed file, got ${statsAfterExisting.files}`,
+  );
+  const newSymbol = await client.request('search', { query: 'scan_only_new', limit: 10 });
+  assert(
+    newSymbol.some((symbol) => symbol.name === 'scan_only_new'),
+    'scan_only_new not indexed from manifest',
+  );
+  console.log('[acceptance] scan only:', scanReady.message);
+  console.log('[acceptance] index existing:', existingReady.message);
 
   console.log('[acceptance] ready:', ready.message);
   console.log('[acceptance] stats:', JSON.stringify(stats));

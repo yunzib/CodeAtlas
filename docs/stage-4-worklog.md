@@ -675,3 +675,64 @@ npm run package
 - `npm run check`：15 个测试文件、93 个测试通过。
 - `acceptance:stage1..4` 全部通过。
 - 54k 文件实机吞吐对比待用户安装 0.1.23 后执行。
+
+## 23. 0.1.24：扫描与索引独立控制
+
+### 23.1 问题
+
+- 全量索引固定为“扫描 → 索引”：想只确认扫描范围、或配置变化后只重建符号时，也必须等完整目录遍历。
+- 扫描在 SMB 上耗时明显（54k 文件约 118 s），而符号解析与写库是另一段成本，两者没有独立入口。
+- 曾尝试并发目录遍历（16 个 readdir + 32 个全局 stat），在 SMB 上体感变慢、CPU 不升，已回退，不作为 0.1.24 内容。
+- 停止扫描后马上执行 `Index Existing Files` 曾表现为“没有反应”：停止前扫到的文件没有清单，且命令要排在旧扫描的在途 I/O 之后。
+
+### 23.2 新增入口
+
+状态栏菜单与命令面板提供四种模式：
+
+| 入口 | 行为 | 遍历目录 | 改符号索引 |
+| --- | --- | --- | --- |
+| `Scan + Index` | 扫描 + 增量索引；默认入口 | 是 | 是 |
+| `Scan Only` | 只扫描并保存文件清单 | 是 | 否 |
+| `Index Existing Files` | 按清单/索引记录强制重解析 | 否 | 是 |
+| `Scan + Index Current File` | 重新读取并索引当前 C/C++ 文件与模块对端 | 否 | 是 |
+
+对应命令：
+
+- `codeatlas.reindex` / `CodeAtlas: Reindex Workspace`
+- `codeatlas.scanOnly` / `CodeAtlas: Scan Workspace (No Index)`
+- `codeatlas.indexExisting` / `CodeAtlas: Index Existing Files`
+- `codeatlas.indexCurrentFile` / `CodeAtlas: Scan + Index Current File`
+
+### 23.3 扫描清单
+
+- 新增 `src/core/scanManifest.ts`：
+  - 清单路径 `<cacheDir>/scan-manifest.json`；
+  - 紧凑格式 `{ v, t, p?, f: [[path, mtimeMs, size], ...] }`，按路径排序；`p` 表示不完整扫描；
+  - 先写 `.tmp` 再 rename，扫描失败或进程退出不会留下半截清单；
+  - 缺失、JSON 损坏、版本不匹配都返回 undefined。
+- `Scan + Index` 扫描成功后顺带写清单；`Scan Only` 只写清单。
+- 用户停止扫描时：已发现文件 >0 则写入 `partial` 清单，0 个文件不覆盖旧清单；随后 `Index Existing Files` 可直接继续。
+- `Index Existing Files` 优先读清单，缺失时回退 `files` 表；强制重解析，不做 mtime/size 跳过。
+- 清单可能过期：该模式不发现新增/删除文件，也不删除清单外记录；删除清理仍由 `Scan + Index` 负责。
+
+### 23.4 实现
+
+- `IndexerService`：
+  - 新增 `startScanOnly()` / `indexExistingFiles()`，与全量索引共用 `runId` 取消与串行队列；
+  - `fullIndex()` 增加 `preScanned` 来源与 `removeMissing` / `origin` 选项；
+  - `Index Existing Files` 复用同一解析/写库流水线，最终消息标注 `existing file list`；
+  - `Scan + Index Current File` 复用现有 `indexFile()`，包含模块对端补齐。
+- Worker RPC 增加 `scanOnly` / `indexExisting`；控制器与 `package.json` 注册三个新命令。
+- 状态栏菜单运行中只显示 Stop；空闲时显示四个入口。
+- 停止后的迟到扫描进度回调直接丢弃，避免状态栏从 ready 又跳回 Scanning。
+- `Index Existing Files` 返回来源与文件数；控制器立即写 Output/状态栏提示，结束弹信息框，0 文件时弹警告而不是静默返回。
+
+### 23.5 验证
+
+- 新增 `test/scanManifest.test.ts`：写入/读取、排序、部分扫描标记、缺失、损坏、版本不匹配、坏条目跳过。
+- `test/indexer.test.ts` 新增集成测试：
+  - `Scan Only` 不改符号索引，但清单包含新文件；
+  - `Index Existing Files` 从清单索引新文件、强制重解析；
+  - 清单外旧记录不会被误删。
+- `acceptance:stage1` 扩展：打包后 Worker 依次执行 `startFullIndex` → `scanOnly` → `indexExisting`，验证新符号可搜索。
+- `npm run check`：16 个测试文件、99 个测试通过；`acceptance:stage1..4` 全绿。
