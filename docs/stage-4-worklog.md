@@ -439,3 +439,30 @@ npm run package
 - `npm run check` 与 `acceptance:stage1..4` 通过。
 - 新增 URI 测试：映射盘 `Z:`、UNC authority。
 - 仍需人工验证：Windows 映射盘上的读写、保存监听、索引库放本地盘 vs 网络盘；Remote-WSL/SSH 远端安装 smoke。
+
+## 16. 0.1.17：索引保存失败提示
+
+### 16.1 根因
+
+- 防抖落盘的定时器使用 `void this.flush().catch(() => undefined)`，Samba 只读/无权限时 `EPERM` 被静默吞掉。
+- `flush()` 在写入前就把 `saveDirty` 置为 false，失败后不会重试。
+- 用户只能手动执行 `Show Index Health` 才能看到 `(read-only)`。
+
+### 16.2 修复
+
+- `IndexerService` 新增 `onSaveError` 回调：
+  - 保存失败时上报 `IndexSaveError { message, cacheDir }`；
+  - `saveDirty` 保持 true，权限恢复或下次更新时重试；
+  - 全量索引期间的定期/最终落盘失败不再中断索引，状态消息追加 `cache directory is not writable, index kept in memory`。
+- Worker 新增 `saveError` 事件。
+- `IndexController` 每次收到保存失败：
+  - 写 Output（含错误与 cacheDir）；
+  - 弹出一次“索引目录没有写入权限”的警告，提供 `Show Index Health` / `Open Output`；
+  - 若上一个警告仍未关闭，只写 Output，避免弹窗堆叠；关闭后再失败会再次弹出。
+- 索引目录可写时行为不变，不新增启动探测。
+
+### 16.3 验证
+
+- 新增 Indexer 测试：用一个普通文件占住 cacheDir，`flush()` 失败时触发 `onSaveError`，内存索引仍可搜索。
+- `npm run check`：14 个测试文件 86 个测试通过。
+- Samba 只读共享实机提示需安装 0.1.17 确认。

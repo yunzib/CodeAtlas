@@ -14,7 +14,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { IndexerService } from '../src/core/indexer';
-import type { IndexConfig, IndexStatus } from '../src/core/types';
+import type { IndexConfig, IndexSaveError, IndexStatus } from '../src/core/types';
 import { canonicalFileUri } from '../src/core/uri';
 import { createTempDir, createWasmDir } from './helpers';
 
@@ -131,5 +131,37 @@ describe('IndexerService', () => {
     await indexer.reindex(true);
     expect(indexer.stats().files).toBe(1);
     expect(indexer.search({ query: 'ExternalType', limit: 10 })).toHaveLength(0);
+  });
+
+  it('reports save failures without aborting the in-memory index', async () => {
+    const localWorkspace = await createTempDir('codeatlas-save-error-');
+    const blockedRoot = await createTempDir('codeatlas-blocked-cache-');
+    // 用一个普通文件占住 cacheDir，模拟只读共享/无权限目录。
+    const blockedCache = path.join(blockedRoot, 'cache');
+    await fs.writeFile(blockedCache, 'not a directory');
+    await fs.writeFile(path.join(localWorkspace, 'a.cpp'), 'int saved_symbol() { return 1; }\n');
+    const errors: IndexSaveError[] = [];
+
+    const service = new IndexerService({
+      folders: [localWorkspace],
+      cacheDir: blockedCache,
+      wasmDir,
+      config,
+      onSaveError: (error) => errors.push(error),
+    });
+    await service.init();
+    try {
+      await service.indexFile(path.join(localWorkspace, 'a.cpp'));
+      await service.flush().catch(() => undefined);
+
+      expect(errors.length).toBeGreaterThan(0);
+      expect(errors[0]?.cacheDir).toBe(blockedCache);
+      // 落盘失败不影响内存索引。
+      expect(service.search({ query: 'saved_symbol', limit: 5 })[0]?.name).toBe('saved_symbol');
+    } finally {
+      await service.dispose();
+      await fs.rm(localWorkspace, { recursive: true, force: true });
+      await fs.rm(blockedRoot, { recursive: true, force: true });
+    }
   });
 });

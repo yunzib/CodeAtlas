@@ -36,6 +36,7 @@ const rpc = serveWorkerRpc({
     service = new IndexerService({
       ...options,
       onStatus: (status: IndexStatus) => rpc.emit('status', status),
+      onSaveError: (error) => rpc.emit('saveError', error),
     });
     try {
       await service.init();

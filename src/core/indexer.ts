@@ -23,6 +23,7 @@ import type {
   FileRecord,
   IndexConfig,
   IndexHealth,
+  IndexSaveError,
   IndexStats,
   IndexStatus,
   IndexerInitOptions,
@@ -40,7 +41,13 @@ import type {
  * `onStatus` is injected by the worker and forwarded to the host.
  */
 export interface IndexerOptions extends IndexerInitOptions {
+  /** 状态上报 / Status events. */
   onStatus?: (status: IndexStatus) => void;
+  /**
+   * 落盘失败上报；索引仍在内存可用。
+   * Persistence failure; the in-memory index remains usable.
+   */
+  onSaveError?: (error: IndexSaveError) => void;
 }
 
 /** 单文件索引结果 / Result of indexing one file. */
@@ -153,6 +160,8 @@ export class IndexerService {
   private lastSaveAt = 0;
   /** 正在执行的落盘任务，避免两个 export 同时写同一个临时文件 / In-flight save. */
   private saveInFlight: Promise<void> | undefined;
+  /** 最近一次落盘是否失败；用于全量索引完成消息 / Whether the last save failed. */
+  private saveFailed = false;
   /** 按根目录缓存的扫描结果 / Scanned files cached per root. */
   private readonly rootScans = new Map<string, { at: number; files: ScannedFile[] }>();
   /** 模块名到接口/对端文件的映射缓存 / Module-name to interface/peer map cache. */
@@ -472,7 +481,6 @@ export class IndexerService {
    */
   async flush(): Promise<void> {
     this.cancelScheduledSave();
-    this.saveDirty = false;
     this.lastSaveAt = Date.now();
     const store = this.store;
     if (!store) {
@@ -487,6 +495,15 @@ export class IndexerService {
     this.saveInFlight = task;
     try {
       await task;
+      // 只有写入成功才清除脏标记；失败后保留，权限恢复/下次更新时会重试。
+      this.saveDirty = false;
+      this.saveFailed = false;
+    } catch (error) {
+      this.saveDirty = true;
+      this.saveFailed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      this.options.onSaveError?.({ message, cacheDir: this.options.cacheDir });
+      throw error;
     } finally {
       if (this.saveInFlight === task) {
         this.saveInFlight = undefined;
@@ -906,17 +923,19 @@ export class IndexerService {
       // 按时间而不是按文件数落盘：每次 save() 都会导出整库，
       // 文件数阈值在符号量大的工程里会制造频繁的全库复制和内存峰值。
       if (this.saveDirty && Date.now() - this.lastSaveAt >= FULL_INDEX_SAVE_INTERVAL_MS) {
-        await this.flush();
+        // 落盘失败已通过 onSaveError 上报；索引继续在内存中构建。
+        await this.flush().catch(() => undefined);
       }
     }
 
     // 合并 FTS 段并落盘；全量索引完成后只做一次。
     store.optimize();
-    await this.flush();
+    await this.flush().catch(() => undefined);
     const finalStats = store.stats();
+    const saveNote = this.saveFailed ? '; cache directory is not writable, index kept in memory' : '';
     const summary = stoppedEarly
       ? `Full index stopped after ${processed}/${total} files (indexed ${indexed})`
-      : `Ready in ${Date.now() - scanStarted} ms (scan ${scanMs} ms, indexed ${indexed})${lastError ? `; ${lastError}` : ''}`;
+      : `Ready in ${Date.now() - scanStarted} ms (scan ${scanMs} ms, indexed ${indexed})${lastError ? `; ${lastError}` : ''}${saveNote}`;
     this.emit(
       {
         phase: 'ready',

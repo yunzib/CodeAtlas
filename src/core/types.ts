@@ -267,6 +267,20 @@ export interface IndexerInitOptions {
   config: IndexConfig;
 }
 
+/**
+ * 索引落盘失败事件。
+ * Index persistence failure event.
+ *
+ * 保存失败时索引仍在内存可用，但窗口关闭后会丢失；扩展层用该事件提示用户。
+ * The in-memory index stays usable, but it is lost on restart.
+ */
+export interface IndexSaveError {
+  /** 面向用户的错误信息 / User-facing error message. */
+  message: string;
+  /** 索引目录 / Index directory. */
+  cacheDir: string;
+}
+
 /** 索引统计快照 / Aggregate index statistics. */
 export interface IndexStats {
   /** 已索引文件数 / Indexed files. */

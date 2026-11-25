@@ -20,6 +20,7 @@ import { canonicalFileUri } from '../core/uri';
 import type {
   FileRecord,
   IndexHealth,
+  IndexSaveError,
   IndexStatus,
   ModuleInfo,
   SearchOptions,
@@ -70,6 +71,8 @@ export class IndexController implements vscode.Disposable {
   private disposed = false;
   /** 当前 Worker 使用的索引目录；用于检测配置变化并重启 / Active index directory. */
   private cacheDir: string | undefined;
+  /** 是否已有保存失败警告在显示，避免连续失败叠出多个弹窗 / Whether a save warning is showing. */
+  private saveErrorShowing = false;
 
   /**
    * 创建索引控制器。
@@ -139,6 +142,12 @@ export class IndexController implements vscode.Disposable {
         if (error.stack) {
           this.output.appendLine(error.stack);
         }
+      } else if (event === 'saveError') {
+        const error = data as IndexSaveError;
+        this.output.appendLine(
+          `[CodeAtlas] save failed: ${error.message} (cache: ${error.cacheDir})`,
+        );
+        void this.notifySaveError(error);
       }
     });
 
@@ -482,6 +491,36 @@ export class IndexController implements vscode.Disposable {
       return undefined;
     }
     return this.client.request<IndexHealth>('health');
+  }
+
+  /**
+   * 提示索引落盘失败。
+   * Warn about an index persistence failure.
+   *
+   * 每次保存失败都会提示；若上一个警告仍未关闭则只写 Output，避免弹窗堆叠。
+   * Every failure warns unless the previous warning is still open.
+   *
+   * @param error 保存错误 / Save error.
+   */
+  private async notifySaveError(error: IndexSaveError): Promise<void> {
+    if (this.disposed || this.saveErrorShowing) {
+      return;
+    }
+    this.saveErrorShowing = true;
+    try {
+      const action = await vscode.window.showWarningMessage(
+        `CodeAtlas: 索引目录没有写入权限\n${error.cacheDir}\n索引只保存在内存，关闭窗口后会丢失。`,
+        'Show Index Health',
+        'Open Output',
+      );
+      if (action === 'Show Index Health') {
+        await vscode.commands.executeCommand('codeatlas.showIndexHealth');
+      } else if (action === 'Open Output') {
+        this.output.show();
+      }
+    } finally {
+      this.saveErrorShowing = false;
+    }
   }
 
   /** 通过信息提示展示当前索引快照 / Show the current index snapshot as an information message. */
