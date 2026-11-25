@@ -817,12 +817,23 @@ export class IndexerService {
         );
         return;
       }
-      const discovered = await scanFolders(roots, {
+      // 工作区默认全扫，exclude 已在扫描器内剪枝；includePaths 是额外外部根。
+      scanned = await scanFolders(roots, {
         excludePatterns: this.config.exclude,
         maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
+        shouldStop: () => this.stopped || runId !== this.runId,
+        onProgress: (progress) => {
+          // 扫描阶段用已发现文件数作为 totalFiles，状态栏从 Scanning 变成 Scanning N。
+          this.emit({
+            phase: 'scanning',
+            totalFiles: progress.files,
+            processedFiles: 0,
+            indexedFiles: initialStats.files,
+            symbols: initialStats.symbols,
+            message: `Scanning ${progress.directories} dirs · ${progress.files} files`,
+          });
+        },
       });
-      // include 是工作区相对范围；includePaths 的外部文件不受它限制。
-      scanned = discovered.filter((file) => this.isIncluded(file.path));
     } catch (error) {
       // 扫描失败不清空旧索引：错误状态下仍应能搜索上一次的索引结果。
       this.emit(
@@ -964,7 +975,7 @@ export class IndexerService {
   private async indexOne(filePath: string): Promise<FileIndexResult> {
     const store = this.store;
     const parser = this.parser;
-    if (!store || !parser || !isSupportedSourceFile(filePath) || this.isIgnoredPath(filePath) || !this.isIncluded(filePath)) {
+    if (!store || !parser || !isSupportedSourceFile(filePath) || this.isIgnoredPath(filePath)) {
       return { indexed: false, symbols: 0 };
     }
 
@@ -1350,43 +1361,6 @@ export class IndexerService {
   }
 
   /**
-   * 判断文件是否落在 include 限制内。
-   * Whether a file is inside the configured include scope.
-   *
-   * 空 include 表示整个工作区；工作区外的 includePaths 文件始终允许。
-   * 使用工作区相对路径比较，Windows 下忽略大小写。
-   * Empty include means all workspace files; external includePaths are always allowed.
-   *
-   * @param filePath 绝对文件路径 / Absolute file path.
-   * @returns 是否允许索引 / Whether the file may be indexed.
-   */
-  private isIncluded(filePath: string): boolean {
-    if (this.config.include.length === 0) {
-      return true;
-    }
-    for (const folder of this.options.folders) {
-      const relative = path.relative(folder, filePath);
-      if (relative.startsWith('..') || path.isAbsolute(relative)) {
-        continue;
-      }
-      const normalized = relative.replace(/\\/g, '/');
-      const candidate = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-      return this.config.include.some((entry) => {
-        const prefix = entry
-          .replace(/\\/g, '/')
-          .replace(/^\.\//, '')
-          .replace(/\/+$/, '');
-        if (!prefix || prefix === '.') {
-          return true;
-        }
-        const expected = process.platform === 'win32' ? prefix.toLowerCase() : prefix;
-        return candidate === expected || candidate.startsWith(`${expected}/`);
-      });
-    }
-    return true;
-  }
-
-  /**
    * 工作区排除规则判断（用于文件监听事件）。
    * Exclusion check for watcher-triggered files.
    *
@@ -1422,7 +1396,7 @@ export class IndexerService {
 
 /** 兼容旧配置/脚本缺失字段 / Normalize configs from older callers. */
 function normalizeConfig(config: IndexConfig): IndexConfig {
-  return { ...config, include: config.include ?? [] };
+  return { ...config, includePaths: config.includePaths ?? [] };
 }
 
 /**

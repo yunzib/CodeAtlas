@@ -15,11 +15,17 @@ import path from 'node:path';
 
 /** 项目配置文件字段 / Project config file fields. */
 export interface ProjectConfig {
-  /** 仅扫描这些工作区相对路径 / Workspace-relative scan restrictions. */
+  /**
+   * 工作区**外**额外要扫描的目录/文件。
+   * Extra directories/files outside the workspace.
+   *
+   * 工作区本身默认全扫；缩小工作区范围请用 `exclude`。
+   * The workspace is scanned by default; use `exclude` to narrow it.
+   */
   include?: string[];
-  /** 额外排除 glob / Additional exclusion globs. */
+  /** 工作区内排除 glob / Workspace exclusion globs. */
   exclude?: string[];
-  /** 额外扫描根 / Additional scan roots. */
+  /** `include` 的兼容别名，同为外部扫描根 / Alias for external roots, kept for compatibility. */
   includePaths?: string[];
   /** 条件分支排序宏 / Macros used for conditional ranking. */
   defines?: string[];

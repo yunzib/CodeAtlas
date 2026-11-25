@@ -466,3 +466,72 @@ npm run package
 - 新增 Indexer 测试：用一个普通文件占住 cacheDir，`flush()` 失败时触发 `onSaveError`，内存索引仍可搜索。
 - `npm run check`：14 个测试文件 86 个测试通过。
 - Samba 只读共享实机提示需安装 0.1.17 确认。
+
+## 17. 0.1.18：修正 include / exclude 语义
+
+### 17.1 问题
+
+- 旧定义把 `include` 当作“工作区内白名单”，但它只在扫描完成后过滤，扫描器仍遍历整个工作区。
+- 在 Rockchip SDK + SMB 映射盘上，`"include": ["kernel/include"]` 不会减少扫描量，`buildroot`、`prebuilts`、`external`、`IMAGE` 等仍被递归。
+- 正确语义应是：工作区默认全扫；`exclude` 跳过工作区内容；`include` 加入工作区外的额外根。
+
+### 17.2 修复
+
+- `IndexConfig` 删除工作区 `include` 字段；工作区默认全扫。
+- `IndexerService` 删除 `isIncluded()`，`indexOne` 与 `fullIndex` 不再按 include 过滤。
+- 项目配置 `include` 改为外部扫描根；`includePaths` 保留为同义兼容字段。
+- `readIndexConfig()` 合并：
+  - `project.include`
+  - `project.includePaths`
+  - VS Code `codeatlas.index.includePaths`
+- 删除 VS Code 设置 `codeatlas.index.include`；`exclude` 仍为工作区相对 glob，并在扫描器内剪枝。
+- 配置模板更新：`include` 表示工作区外目录，`exclude` 表示工作区内排除；模板不再生成 `includePaths`。
+- README 增加 SDK 排除示例与 0.1.18 迁移说明。
+
+### 17.3 迁移
+
+- 旧配置 `"include": ["src", "kernel"]` 不再限制工作区；请改为：
+  ```json
+  "exclude": ["buildroot", "prebuilts", "external", "u-boot", "IMAGE"]
+  ```
+- 工作区外目录：
+  ```json
+  "include": ["../shared/include"]
+  ```
+
+### 17.4 验证
+
+- 更新 indexer 测试：外部根测试仍走 `includePaths`；移除工作区 `include` 限制。
+- 新增 scanner 测试：裸目录名 `buildroot` 在扫描时被剪枝。
+- `npm run check`：14 个测试文件 86 个测试通过。
+- `acceptance:stage1..4` 全部通过。
+- SDK 全扫是否变快取决于 `exclude` 是否覆盖大目录；扫描进度/取消（P1）仍待做。
+
+## 18. 0.1.19：扫描进度、取消与 SMB stat 并发
+
+### 18.1 问题
+
+- 扫描阶段只在开始时发一次 `Scanning workspace`，`totalFiles` 一直为 0，状态栏只显示 `Scanning`，看起来像卡死。
+- `scanFolders` 不检查取消；Stop 只能在整棵目录树走完后生效（用户实测“停止正常”是因为已经进入索引阶段）。
+- 每个源文件串行 `fs.stat`，SMB 上逐个等待网络往返。
+- 没有目录深度上限，Windows junction/环可能造成极深递归。
+
+### 18.2 修复
+
+- `ScanOptions` 新增：
+  - `onProgress({ directories, files, currentPath })`，200ms 节流；
+  - `shouldStop()`，在目录/文件/批次边界检查；
+  - `maxDepth`，默认 64。
+- 扫描器先递归子目录，再把本层源文件的 `stat` 按 8 个并发批量执行；降低 SMB 延迟放大。
+- `fullIndex` 扫描阶段：
+  - 用已发现文件数作为 `totalFiles`；
+  - 状态栏扫描阶段显示 `Scanning N`，N 持续增长；
+  - Stop 在扫描阶段生效；停止后不删除旧索引。
+- 状态栏：扫描阶段 `Scanning N`，索引阶段 `processed/total`。
+
+### 18.3 验证
+
+- Scanner 测试新增：进度回调、`shouldStop` 立即停止、`maxDepth` 限制。
+- `npm run check`：14 个测试文件 89 个测试通过。
+- `acceptance:stage1..4` 全部通过。
+- 仍需实机确认：SDK `kernel` 子树的扫描速度、状态栏计数增长、扫描阶段 Stop。

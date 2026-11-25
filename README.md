@@ -11,7 +11,7 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 打开 C/C++ 文件时增量索引该文件；默认不再启动全量扫描。
 - 打开模块文件时按模块名自动补齐对端：`modules/x.cppm` ↔ `src/x.cpp`，即使文件名不同或不在同一目录。
 - 没有工作区目录时，从打开的文件向上查找 `.git/.hg/.svn/.vscode` 或 `modules/`+`src/` 布局推断项目根，模块对端同样可用。
-- 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。全量索引期间主图标持续旋转，相邻计数显示 `已处理/总数`，结束后自动隐藏。
+- 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。扫描阶段相邻计数显示 `Scanning 已发现文件数`，索引阶段显示 `已处理/总数`；Stop 在扫描阶段也生效，结束后计数自动隐藏。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引，支持前缀搜索、大小写与驼峰/下划线片段匹配。
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。
@@ -96,14 +96,13 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
 | `codeatlas.index.enabled` | `true` | 启用后台索引 |
-| `codeatlas.index.exclude` | 常见构建/依赖目录 | 不参与索引的 glob |
+| `codeatlas.index.exclude` | 常见构建/依赖目录 | 工作区内不参与索引的 glob；在扫描时剪枝 |
 | `codeatlas.index.maxFileSizeKB` | `4096` | 超过大小的文件跳过 |
-| `codeatlas.index.include` | `[]` | 仅索引这些工作区相对路径；为空表示整个工作区 |
-| `codeatlas.index.includePaths` | `[]` | L1 额外扫描目录，相对工作区根目录或绝对路径 |
+| `codeatlas.index.includePaths` | `[]` | 工作区**外**额外扫描目录，相对工作区根目录或绝对路径 |
 | `codeatlas.index.defines` | `[]` | L1 宏，仅参与条件分支排序 |
 | `codeatlas.search.maxCandidates` | `500` | 单次查询返回上限 |
 
-`codeatlas.index.includePaths` 用于把工作区外的目录纳入扫描；`codeatlas.index.defines` 只影响条件分支的候选排序，不做活跃分支判断。
+工作区默认全扫；缩小范围用 `exclude`，加入工作区外目录用 `includePaths`。`defines` 只影响条件分支的候选排序，不做活跃分支判断。
 
 ## 项目配置文件 / Project Config
 
@@ -113,22 +112,51 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 
 ```json
 {
-  "include": ["src", "include", "kernel"],
+  "include": ["../shared/include"],
   "exclude": ["third_party", "**/generated/**"],
-  "includePaths": ["../shared/include"],
   "defines": ["CONFIG_SMP"],
   "maxFileSizeKB": 4096,
   "cacheDir": ".cache/codeatlas"
 }
 ```
 
-- `include`：只索引这些工作区相对文件/目录；`[]` 表示整个工作区。
-- `exclude`：在 VS Code 设置与默认排除之外追加 glob；`[]` 表示只用默认值。
-- `includePaths` / `defines` / `maxFileSizeKB`：覆盖对应 VS Code 设置。
+- `include`：工作区**外**额外要扫描的目录/文件（相对第一个工作区根目录或绝对路径）；`[]` 表示只扫工作区。**不是**工作区内白名单。
+- `exclude`：工作区内不参与索引的 glob，扫描时直接剪枝；`[]` 表示只用默认值。缩小工作区范围用它。
+- `includePaths`：与 `include` 同义的外部扫描根，保留兼容；项目配置与 VS Code 设置会合并。
+- `defines` / `maxFileSizeKB`：覆盖对应 VS Code 设置。
 - `cacheDir`：索引库**目录**（不是 `index.db` 文件路径）。相对路径按第一个工作区根目录解析，绝对路径直接使用；为空/缺省保持 `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，为后续拆分多个库文件预留。修改后 Worker 会自动重启并使用新目录，新目录从打开文件/手动全量索引开始填充。
 - 文件变化会自动重读并触发全量重建索引。
-- 配置文件目前按第一个工作区根目录读取；多根工作区可先用 `include`/`exclude` 缩小范围。
+- 配置文件目前按第一个工作区根目录读取；多根工作区用 `exclude` 缩小工作区范围，用 `include`/`includePaths` 加入外部根。
 - **生成的配置模板默认排除 `third_party` / `3rdparty` / `vendor` 与 `build-*`**：依赖源码通常是索引体积和内存的主要来源；需要浏览它们时，从 `exclude` 中删除对应条目并重建索引。
+
+> 0.1.18 语义修正：旧版本的 `include` 是“工作区内白名单”，现在改为“工作区外扫描根”。旧配置请把工作区内的路径限制改到 `exclude`。
+
+例如在一个 Linux SDK 里只读内核，可以排除其它顶层目录：
+
+```json
+{
+  "include": [],
+  "exclude": [
+    "buildroot",
+    "prebuilts",
+    "external",
+    "u-boot",
+    "yocto",
+    "rockdev",
+    "IMAGE",
+    "tools",
+    "rkbin",
+    "app",
+    "debian",
+    "device",
+    "kernel/Documentation/**",
+    "kernel/tools/**",
+    "kernel/scripts/**",
+    "kernel/samples/**"
+  ],
+  "cacheDir": "C:/codeatlas-cache/tspi"
+}
+```
 
 内存占用主要由索引库大小决定，而索引库大小主要由 vendored 依赖决定。实测 `kwik-ui`（6466 文件、22 万符号）：
 
@@ -137,7 +165,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 含 `third_party` | ~39–45 s | 78.6 MB | ~444 MB |
 | 排除 `third_party` | ~2.1 s | 2.9 MB | ~94 MB |
 
-如果点击父类跳到了安装目录或其他无关目录的 `.cppm`，用 `include` 把索引限制到项目源码目录，或把这些目录加入 `exclude`。
+如果点击父类跳到了安装目录或其他无关目录的 `.cppm`，把这些目录加入 `exclude`，或只把项目源码目录作为工作区打开。
 
 ## 远程与网络路径 / Remote & Network
 
@@ -160,6 +188,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
   ```
   `cacheDir` 只接受目录；相对路径按第一个工作区根目录解析，绝对路径按**扩展宿主所在机器**解析。Remote-SSH/WSL 中的绝对路径是远端路径，不是客户端本地路径。
 - **文件监听**：SMB/CIFS 的 inotify/文件事件可能不完整，保存后不一定触发增量索引；不可用时手动执行 `Start full index`（未变化文件会按 mtime/size 跳过）。
+- **扫描耗时**：扫描阶段显示 `Scanning 已发现文件数`；SMB 上仍会遍历目录并 `stat` 源文件，大目录建议用 `exclude` 跳过，Stop 可在扫描阶段停止。
 - **只读共享**：默认缓存目录不可写时，索引仍会在内存中工作，但每次保存失败都会弹出“索引目录没有写入权限”的警告（弹窗未关闭时只写 Output）；关闭窗口后内存索引丢失。请把 `cacheDir` 指到本地可写目录。
 - 大小写敏感共享通过 Windows 映射盘访问时，`Foo.c`/`foo.c` 可能被当成同一文件；这是平台大小写规则的边界。
 

@@ -25,7 +25,6 @@ let indexer: IndexerService;
 const statuses: IndexStatus[] = [];
 
 const config: IndexConfig = {
-  include: [],
   exclude: ['**/build/**', '**/node_modules/**'],
   maxFileSizeKB: 1024,
   includePaths: [],
@@ -126,8 +125,8 @@ describe('IndexerService', () => {
     expect(indexer.stats().files).toBe(2);
     expect(indexer.search({ query: 'ExternalType', limit: 10 })[0]?.name).toBe('ExternalType');
 
-    // include 限制工作区范围，并清除范围外与 includePaths 的旧记录。
-    indexer.updateConfig({ ...config, include: ['a.cpp'], includePaths: [] });
+    // 移除外部 includePaths 后，只保留工作区内的文件；工作区默认全扫，不再有 include 过滤。
+    indexer.updateConfig({ ...config, includePaths: [] });
     await indexer.reindex(true);
     expect(indexer.stats().files).toBe(1);
     expect(indexer.search({ query: 'ExternalType', limit: 10 })).toHaveLength(0);

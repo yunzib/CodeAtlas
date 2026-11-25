@@ -23,6 +23,16 @@ export interface ScannedFile {
   size: number;
 }
 
+/** 扫描进度快照 / Scan progress snapshot. */
+export interface ScanProgress {
+  /** 已遍历目录数 / Directories visited. */
+  directories: number;
+  /** 已发现源文件数 / Source files found. */
+  files: number;
+  /** 当前目录 / Current directory. */
+  currentPath: string;
+}
+
 /** 扫描选项 / Scanner options. */
 export interface ScanOptions {
   /** 排除 glob，匹配相对路径 / Exclusion globs matched against relative paths. */
@@ -38,6 +48,27 @@ export interface ScanOptions {
    * Bounds opportunistic scans; full indexing leaves it unset.
    */
   maxFiles?: number;
+  /** 进度回调，按时间节流 / Progress callback, time-throttled. */
+  onProgress?: (progress: ScanProgress) => void;
+  /** 返回 true 时尽快停止扫描 / Return true to stop scanning soon. */
+  shouldStop?: () => boolean;
+  /** 最大目录深度，默认 64；防止 junction/符号链接环 / Maximum depth. */
+  maxDepth?: number;
+}
+
+/** 默认最大目录深度 / Default maximum directory depth. */
+const DEFAULT_MAX_SCAN_DEPTH = 64;
+
+/** 源文件 stat 并发数；SMB 上避免逐个等待网络往返 / Concurrent stat limit. */
+const STAT_CONCURRENCY = 8;
+
+/** 进度回调最小间隔 / Minimum interval between progress callbacks. */
+const PROGRESS_INTERVAL_MS = 200;
+
+/** 扫描过程中的可变状态 / Mutable scan state. */
+interface ScanState {
+  directories: number;
+  lastProgressAt: number;
 }
 
 /**
@@ -55,16 +86,34 @@ export async function scanFolders(folders: string[], options: ScanOptions): Prom
   const seen = new Set<string>();
   const files: ScannedFile[] = [];
   const matchers = options.excludePatterns.map(compileGlob);
+  const state: ScanState = { directories: 0, lastProgressAt: 0 };
+
+  const report = (currentPath: string, force = false): void => {
+    if (!options.onProgress) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - state.lastProgressAt < PROGRESS_INTERVAL_MS) {
+      return;
+    }
+    state.lastProgressAt = now;
+    options.onProgress({
+      directories: state.directories,
+      files: files.length,
+      currentPath,
+    });
+  };
 
   for (const folder of folders) {
-    if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
+    if (options.shouldStop?.() || (options.maxFiles !== undefined && files.length >= options.maxFiles)) {
       break;
     }
     const root = path.resolve(folder);
-    await walk(root, root, options, matchers, seen, files);
+    await walk(root, root, options, matchers, seen, files, 0, state, report);
+    report(root, true);
   }
 
-  return files;
+  return options.maxFiles === undefined ? files : files.slice(0, options.maxFiles);
 }
 
 /**
@@ -149,10 +198,18 @@ async function walk(
   matchers: RegExp[],
   seen: Set<string>,
   out: ScannedFile[],
+  depth: number,
+  state: ScanState,
+  report: (currentPath: string, force?: boolean) => void,
 ): Promise<void> {
-  if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+  if (options.shouldStop?.()) {
     return;
   }
+  const maxDepth = options.maxDepth ?? DEFAULT_MAX_SCAN_DEPTH;
+  if (depth > maxDepth || (options.maxFiles !== undefined && out.length >= options.maxFiles)) {
+    return;
+  }
+
   let entries: import('node:fs').Dirent[];
   try {
     entries = await fs.readdir(current, { withFileTypes: true });
@@ -160,9 +217,14 @@ async function walk(
     // 权限不足或目录在扫描期间被删除时跳过：单个目录失败不应让整次索引失败。
     return;
   }
+  state.directories++;
+  report(current);
 
+  // 先递归子目录，再把本层源文件的 stat 按并发批量执行；
+  // SMB 上逐个等待 stat 会让扫描时间随文件数线性放大。
+  const fileEntries: string[] = [];
   for (const entry of entries) {
-    if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+    if (options.shouldStop?.() || (options.maxFiles !== undefined && out.length >= options.maxFiles)) {
       return;
     }
     const absolute = path.join(current, entry.name);
@@ -175,7 +237,7 @@ async function walk(
 
     if (entry.isDirectory()) {
       if (!isExcluded(`${relative}/`, matchers)) {
-        await walk(absolute, root, options, matchers, seen, out);
+        await walk(absolute, root, options, matchers, seen, out, depth + 1, state, report);
       }
       continue;
     }
@@ -183,25 +245,40 @@ async function walk(
     if (!entry.isFile() || isExcluded(relative, matchers) || !isSupportedSourceFile(entry.name)) {
       continue;
     }
+    fileEntries.push(absolute);
+  }
 
-    let stat: import('node:fs').Stats;
-    try {
-      stat = await fs.stat(absolute);
-    } catch {
-      // readdir 与 stat 之间文件可能被删除，属于正常竞态。
-      continue;
+  for (let index = 0; index < fileEntries.length; index += STAT_CONCURRENCY) {
+    if (options.shouldStop?.() || (options.maxFiles !== undefined && out.length >= options.maxFiles)) {
+      return;
     }
-    if (stat.size > options.maxFileSizeBytes) {
-      // 超大文件多由生成代码或压缩数据造成，解析成本高且导航价值低。
-      continue;
-    }
+    const batch = fileEntries.slice(index, index + STAT_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (absolute) => {
+        if (options.shouldStop?.()) {
+          return;
+        }
+        let stat: import('node:fs').Stats;
+        try {
+          stat = await fs.stat(absolute);
+        } catch {
+          // readdir 与 stat 之间文件可能被删除，属于正常竞态。
+          return;
+        }
+        if (stat.size > options.maxFileSizeBytes) {
+          // 超大文件多由生成代码或压缩数据造成，解析成本高且导航价值低。
+          return;
+        }
 
-    // Windows 文件系统不区分大小写，同一文件可能经不同大小写路径进入两次。
-    const key = process.platform === 'win32' ? absolute.toLowerCase() : absolute;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    out.push({ path: absolute, mtimeMs: stat.mtimeMs, size: stat.size });
+        // Windows 文件系统不区分大小写，同一文件可能经不同大小写路径进入两次。
+        const key = process.platform === 'win32' ? absolute.toLowerCase() : absolute;
+        if (seen.has(key)) {
+          return;
+        }
+        seen.add(key);
+        out.push({ path: absolute, mtimeMs: stat.mtimeMs, size: stat.size });
+      }),
+    );
+    report(current);
   }
 }

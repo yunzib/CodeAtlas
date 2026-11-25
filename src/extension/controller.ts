@@ -648,7 +648,6 @@ export class IndexController implements vscode.Disposable {
     try {
       await this.client.request('updateConfig', readIndexConfig());
       if (
-        event.affectsConfiguration('codeatlas.index.include') ||
         event.affectsConfiguration('codeatlas.index.exclude') ||
         event.affectsConfiguration('codeatlas.index.maxFileSizeKB') ||
         event.affectsConfiguration('codeatlas.index.includePaths') ||

@@ -25,7 +25,6 @@ let noWorkspaceRoot: string;
 let noWorkspaceCache: string;
 
 const config: IndexConfig = {
-  include: [],
   exclude: [],
   maxFileSizeKB: 1024,
   includePaths: [],

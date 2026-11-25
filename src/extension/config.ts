@@ -74,9 +74,9 @@ export function readIndexCacheDir(): string | undefined {
  * 读取索引配置。
  * Read the index configuration.
  *
- * 项目配置文件优先于对应 VS Code 设置；`exclude` 采用“设置 + 项目文件”合并，
- * 这样项目文件可以进一步缩小范围，但不能意外取消默认保护目录。
- * Project file values override settings; exclude lists are merged.
+ * 工作区默认全扫；`exclude` 合并设置与项目配置，`include` 与 `includePaths`
+ * 合并为工作区外的扫描根。项目文件可以缩小/扩展范围，但不能取消默认保护目录。
+ * The workspace is scanned by default; excludes are merged and external roots are combined.
  *
  * @returns 当前生效的索引配置 / The effective index configuration.
  */
@@ -89,11 +89,18 @@ export function readIndexConfig(): IndexConfig {
       ...(project.exclude ?? []),
     ]),
   ];
+  // include 与 includePaths 都是工作区外扫描根；合并去重后交给索引器。
+  const includePaths = [
+    ...new Set([
+      ...(project.include ?? []),
+      ...(project.includePaths ?? []),
+      ...configuration.get<string[]>('index.includePaths', []),
+    ]),
+  ];
   return {
-    include: project.include ?? configuration.get<string[]>('index.include', []),
     exclude,
     maxFileSizeKB: project.maxFileSizeKB ?? configuration.get<number>('index.maxFileSizeKB', 4096),
-    includePaths: project.includePaths ?? configuration.get<string[]>('index.includePaths', []),
+    includePaths,
     defines: project.defines ?? configuration.get<string[]>('index.defines', []),
     maxCandidates: configuration.get<number>('search.maxCandidates', 500),
   };
@@ -136,12 +143,12 @@ export async function createProjectConfig(): Promise<vscode.Uri | undefined> {
   } catch {
     const template = {
       _comment:
-        'include=[] scans the whole workspace; add files/dirs to restrict. exclude adds globs; vendored dependencies are the usual memory driver. cacheDir is a directory (relative to this workspace or absolute); empty keeps .vscode/cache/codeatlas.',
+        'The workspace is scanned by default; exclude removes workspace-relative paths. include adds directories OUTSIDE the workspace. cacheDir is a directory (relative to this workspace or absolute); empty keeps .vscode/cache/codeatlas.',
+      // 工作区外的额外扫描根；工作区内缩小范围请用 exclude。
       include: [],
       // 依赖源码（third_party/vendor）通常占索引体积和内存的绝大部分；
       // 需要浏览它们时，从这里删除对应条目即可。
       exclude: ['third_party', '3rdparty', 'vendor', '**/build-*/**'],
-      includePaths: [],
       defines: [],
       // 只配置目录，不配置 index.db 文件名；未来拆分多个库文件时仍兼容。
       cacheDir: '',

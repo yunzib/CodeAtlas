@@ -87,9 +87,12 @@ export class StatusBar implements vscode.Disposable {
     }
 
     if (running) {
+      // 扫描阶段显示已发现文件数；索引进度显示 processed/total。
       const progress =
-        status.totalFiles === 0
-          ? 'Scanning'
+        status.phase === 'scanning'
+          ? status.totalFiles > 0
+            ? `Scanning ${status.totalFiles}`
+            : 'Scanning'
           : `${status.processedFiles}/${status.totalFiles}`;
       if (progress !== this.lastProgressText) {
         this.progressItem.text = progress;

@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.17",
+  "version": "0.1.19",
   "publisher": "codeatlas",
   "license": "MIT",
   "engines": {
@@ -141,15 +141,7 @@
             "**/.idea/**",
             "**/bazel-*/**"
           ],
-          "description": "Glob patterns to exclude from indexing. / 不参与索引的 glob 模式。"
-        },
-        "codeatlas.index.include": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [],
-          "description": "Workspace-relative files/directories to index; empty means the whole workspace. / 仅索引这些工作区相对路径；为空表示整个工作区。"
+          "description": "Workspace-relative globs to exclude from indexing. / 工作区内不参与索引的 glob 模式。"
         },
         "codeatlas.index.maxFileSizeKB": {
           "type": "number",
@@ -170,7 +162,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "L1: extra directories to scan, relative to the workspace root or absolute. / L1：额外扫描目录，相对工作区根目录或绝对路径。"
+          "description": "Extra directories OUTSIDE the workspace to scan, relative to a workspace root or absolute. / 工作区外额外扫描目录，相对工作区根目录或绝对路径。"
         },
         "codeatlas.index.defines": {
           "type": "array",

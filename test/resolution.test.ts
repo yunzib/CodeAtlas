@@ -24,7 +24,6 @@ let workspace: string;
 let indexer: IndexerService;
 
 const config: IndexConfig = {
-  include: [],
   exclude: [],
   maxFileSizeKB: 1024,
   includePaths: ['include'],

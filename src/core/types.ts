@@ -174,18 +174,22 @@ export interface FileMeta {
  * 索引配置，来自 VS Code 设置。
  * Index configuration received from VS Code settings.
  *
- * `includePaths`/`defines` 属于 L1 显式配置，阶段一只做透传与持久化，
- * 尚未参与解析或排序；不要据此宣称支持构建系统。
- * L1 fields are carried through but not yet applied in stage one.
+ * 工作区默认全扫，`exclude` 用于跳过工作区内目录；`includePaths` 用于加入
+ * 工作区外的目录。不要据此宣称支持构建系统。
+ * The workspace is scanned by default; exclude prunes it, includePaths adds external roots.
  */
 export interface IndexConfig {
-  /** 仅扫描这些工作区相对目录/文件；为空表示整个工作区 / Restrict workspace scanning; empty means all. */
-  include: string[];
-  /** 排除 glob，相对工作区根目录 / Exclusion globs relative to each workspace root. */
+  /** 工作区内排除 glob，相对每个扫描根 / Workspace exclusion globs relative to each scan root. */
   exclude: string[];
   /** 单文件大小上限（KB），超过则跳过 / Per-file size cap in KB. */
   maxFileSizeKB: number;
-  /** L1：额外扫描/索引目录，相对工作区根目录或绝对路径 / L1 extra scan roots, relative or absolute. */
+  /**
+   * 额外扫描根（工作区外/相对工作区根或绝对路径）。
+   * External scan roots, relative to a workspace root or absolute.
+   *
+   * 项目配置的 `include` 与 `includePaths` 都会合并到这里。
+   * Project-config `include` and `includePaths` are merged into this list.
+   */
   includePaths: string[];
   /** L1：用户宏，仅用于条件分支排序 / L1 macros used only for conditional ranking. */
   defines: string[];

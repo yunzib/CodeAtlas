@@ -21,10 +21,12 @@ beforeAll(async () => {
   workspace = await createTempDir('codeatlas-scan-');
   await fs.mkdir(path.join(workspace, 'src'), { recursive: true });
   await fs.mkdir(path.join(workspace, 'build'), { recursive: true });
+  await fs.mkdir(path.join(workspace, 'buildroot'), { recursive: true });
   await fs.writeFile(path.join(workspace, 'src', 'a.cpp'), 'int a;\n');
   await fs.writeFile(path.join(workspace, 'src', 'b.hpp'), 'int b;\n');
   await fs.writeFile(path.join(workspace, 'src', 'notes.txt'), 'ignore me\n');
   await fs.writeFile(path.join(workspace, 'build', 'generated.cpp'), 'int generated;\n');
+  await fs.writeFile(path.join(workspace, 'buildroot', 'vendor.cpp'), 'int vendor_value;\n');
   await fs.writeFile(path.join(workspace, 'big.cpp'), 'x'.repeat(500));
 });
 
@@ -35,12 +37,55 @@ afterAll(async () => {
 describe('scanFolders', () => {
   it('returns supported sources, applies exclusions, and skips large files', async () => {
     const files = await scanFolders([workspace], {
-      excludePatterns: ['**/build/**'],
+      // 裸目录名应按任意层级目录处理，例如 SDK 的 buildroot/prebuilts。
+      excludePatterns: ['**/build/**', 'buildroot'],
       maxFileSizeBytes: 200,
     });
     const names = files.map((file) => path.basename(file.path)).sort();
 
     expect(names).toEqual(['a.cpp', 'b.hpp']);
+  });
+});
+
+describe('scan progress and cancellation', () => {
+  it('reports directory/file progress while scanning', async () => {
+    const progress: Array<{ directories: number; files: number }> = [];
+    await scanFolders([workspace], {
+      excludePatterns: [],
+      maxFileSizeBytes: 1000,
+      onProgress: (snapshot) => progress.push(snapshot),
+    });
+
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.some((snapshot) => snapshot.directories > 0)).toBe(true);
+    expect(progress.at(-1)?.files).toBeGreaterThanOrEqual(4);
+  });
+
+  it('stops immediately when shouldStop is true', async () => {
+    const files = await scanFolders([workspace], {
+      excludePatterns: [],
+      maxFileSizeBytes: 1000,
+      shouldStop: () => true,
+    });
+
+    expect(files).toEqual([]);
+  });
+
+  it('does not descend past maxDepth', async () => {
+    const deepRoot = await createTempDir('codeatlas-scan-depth-');
+    await fs.mkdir(path.join(deepRoot, 'a', 'b', 'c'), { recursive: true });
+    await fs.writeFile(path.join(deepRoot, 'root.cpp'), 'int root;\n');
+    await fs.writeFile(path.join(deepRoot, 'a', 'b', 'c', 'deep.cpp'), 'int deep;\n');
+    try {
+      const files = await scanFolders([deepRoot], {
+        excludePatterns: [],
+        maxFileSizeBytes: 1000,
+        maxDepth: 1,
+      });
+      expect(files.map((file) => path.basename(file.path))).toEqual(['root.cpp']);
+    } finally {
+      await fs.rm(deepRoot, { recursive: true, force: true });
+    }
   });
 });
 
