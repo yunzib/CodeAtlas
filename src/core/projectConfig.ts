@@ -31,6 +31,8 @@ export interface ProjectConfig {
   defines?: string[];
   /** 单文件大小上限 / Per-file size cap. */
   maxFileSizeKB?: number;
+  /** 解析 Worker 线程数；默认 1，按 CPU/内存夹紧 / Parse worker threads. */
+  parseWorkersThread?: number;
   /**
    * 索引库所在目录（不是文件路径）。
    * Directory that holds the index database(s), not a file path.
@@ -84,6 +86,13 @@ export function parseProjectConfig(text: string): ProjectConfig {
   }
   if (typeof record.cacheDir === 'string' && record.cacheDir.trim()) {
     config.cacheDir = record.cacheDir.trim();
+  }
+  if (
+    typeof record.parseWorkersThread === 'number' &&
+    Number.isFinite(record.parseWorkersThread) &&
+    record.parseWorkersThread > 0
+  ) {
+    config.parseWorkersThread = Math.floor(record.parseWorkersThread);
   }
   return config;
 }

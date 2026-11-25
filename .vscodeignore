@@ -11,7 +11,8 @@ tsconfig.json
 esbuild.mjs
 vitest.config.mts
 package-lock.json
-*.vsix
+**/*.vsix
+dist/pack/**
 **/*.map
 **/*.ts
 !dist/**/*.js

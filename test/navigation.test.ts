@@ -29,6 +29,7 @@ const config: IndexConfig = {
   includePaths: [],
   defines: [],
   maxCandidates: 100,
+  parseWorkersThread: 1,
 };
 
 const LAZY_CPPM = `export module kwik.lazy;

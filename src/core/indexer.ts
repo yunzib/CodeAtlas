@@ -15,6 +15,12 @@ import path from 'node:path';
 import { canonicalFileUri } from './uri';
 import { CppParser } from './parser';
 import { extractSymbols } from './extractor';
+import type { ExtractionResult } from './extractor';
+import {
+  ParseWorkerPool,
+  resolveParseWorkersThread,
+  type ParseTaskResult,
+} from './parsePool';
 import { compileGlob, isExcluded, isSupportedSourceFile, scanFolders, ScannedFile } from './scanner';
 import { SqliteStore } from './store';
 import { GRAMMAR_VERSION, SCHEMA_VERSION } from './constants';
@@ -186,6 +192,14 @@ export class IndexerService {
   private readonly rootScans = new Map<string, { at: number; files: ScannedFile[] }>();
   /** 模块名到接口/对端文件的映射缓存 / Module-name to interface/peer map cache. */
   private readonly moduleMaps = new Map<string, { at: number; modules: Map<string, ModulePeerEntry> }>();
+  /** 解析 Worker 池；未配置路径时不启用 / Parse worker pool, disabled without a path. */
+  private parsePool: ParseWorkerPool | undefined;
+  /** 解析池配置键，用于配置变化时重建 / Pool config key used to rebuild on changes. */
+  private parsePoolKey = '';
+  /** 实际解析 Worker 数 / Active parse worker count. */
+  private parseWorkers = 0;
+  /** 配置的解析 Worker 数 / Configured parse worker count. */
+  private parseWorkersConfigured = 0;
 
   /**
    * 创建索引服务。
@@ -376,11 +390,22 @@ export class IndexerService {
    * @param config 新的索引配置 / New index configuration.
    */
   updateConfig(config: IndexConfig): void {
+    const previous = this.config;
     this.config = normalizeConfig(config);
     this.excludeMatchers = this.config.exclude.map(compileGlob);
     // 扫描根、排除规则或 includePaths 变化后，旧的对端缓存不再可信。
     this.rootScans.clear();
     this.moduleMaps.clear();
+    if (
+      previous.parseWorkersThread !== this.config.parseWorkersThread ||
+      previous.maxFileSizeKB !== this.config.maxFileSizeKB ||
+      previous.defines.join('\u0000') !== this.config.defines.join('\u0000')
+    ) {
+      // 解析池的 workerData/大小上限已过期；下次全量索引重建。
+      this.parsePool?.dispose();
+      this.parsePool = undefined;
+      this.parsePoolKey = '';
+    }
   }
 
   /**
@@ -474,6 +499,8 @@ export class IndexerService {
       cacheDir: this.options.cacheDir,
       cacheWritable,
       backend: store?.backendName ?? 'none',
+      parseWorkers: this.parseWorkers,
+      parseWorkersConfigured: this.parseWorkersConfigured || this.config.parseWorkersThread,
       processRssBytes: process.memoryUsage().rss,
       schemaVersion: SCHEMA_VERSION,
       grammarVersion: GRAMMAR_VERSION,
@@ -779,12 +806,92 @@ export class IndexerService {
   async dispose(): Promise<void> {
     this.stopped = true;
     this.cancelScheduledSave();
+    this.parsePool?.dispose();
+    this.parsePool = undefined;
     await this.tail.catch(() => undefined);
     await this.flush().catch(() => undefined);
     this.parser?.dispose();
     this.store?.close();
     this.parser = undefined;
     this.store = undefined;
+  }
+
+  /**
+   * 创建或复用解析 Worker 池。
+   * Create or reuse the parse worker pool.
+   *
+   * 池数量按配置与机器资源夹紧；defines/文件大小上限变化时重建。
+   * The pool is clamped by CPU/memory and rebuilt when parsing inputs change.
+   *
+   * @returns 解析池；未配置入口路径时为 undefined / Pool, or undefined when not configured.
+   */
+  private ensureParsePool(): ParseWorkerPool | undefined {
+    const workerPath = this.options.parseWorkerPath;
+    if (!workerPath) {
+      return undefined;
+    }
+    const resolved = resolveParseWorkersThread(this.config.parseWorkersThread);
+    this.parseWorkers = resolved.count;
+    this.parseWorkersConfigured = resolved.configured;
+    const key = `${workerPath}|${resolved.count}|${this.config.maxFileSizeKB}|${this.config.defines.join('\u0000')}`;
+    if (this.parsePool && this.parsePoolKey === key) {
+      return this.parsePool;
+    }
+    this.parsePool?.dispose();
+    this.parsePool = new ParseWorkerPool(
+      workerPath,
+      {
+        runtimeWasm: path.join(this.options.wasmDir, 'web-tree-sitter.wasm'),
+        grammarWasm: path.join(this.options.wasmDir, 'tree-sitter-cpp.wasm'),
+        defines: this.config.defines,
+        maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
+      },
+      resolved.count,
+    );
+    this.parsePoolKey = key;
+    this.options.onLog?.(
+      `parse workers: ${resolved.count} (configured ${resolved.configured}, ` +
+        `cpu half=${resolved.cpuHalf}, memory cap=${resolved.memoryHalf})`,
+    );
+    return this.parsePool;
+  }
+
+  /**
+   * 把已解析结果写入存储。
+   * Persist an already parsed extraction result.
+   *
+   * @param uri 规范 URI / Canonical URI.
+   * @param filePath 文件路径 / File path.
+   * @param mtimeMs 文件 mtime / File mtime.
+   * @param size 文件大小 / File size.
+   * @param result 提取结果 / Extraction result.
+   * @returns 写入结果 / Index result.
+   */
+  private writeExtraction(
+    uri: string,
+    filePath: string,
+    mtimeMs: number,
+    size: number,
+    result: ExtractionResult,
+  ): FileIndexResult {
+    const store = this.store;
+    if (!store) {
+      return { indexed: false, symbols: 0 };
+    }
+    const meta: FileMeta = {
+      uri,
+      path: filePath,
+      mtimeMs,
+      size,
+      moduleName: result.moduleName,
+      imports: result.imports,
+      includes: result.includes,
+      symbolCount: result.symbols.length,
+      parseErrors: result.parseErrors,
+    };
+    store.upsertFile(meta, result.symbols);
+    this.saveDirty = true;
+    return { indexed: true, symbols: result.symbols.length };
   }
 
   /**
@@ -934,8 +1041,33 @@ export class IndexerService {
       }
     };
 
-    // 并发读取一批文件，解析/写库仍按顺序执行（Parser 不可重入）。
-    // 批次同时受文件数（8）和字节预算（16 MB）限制；大文件自动降低并发。
+    const parsePool = this.ensureParsePool();
+    try {
+    const batchConcurrency = parsePool ? parsePool.size : READ_CONCURRENCY;
+
+    /** 应用单文件索引结果到计数与旧记录删除 / Apply a per-file result to counters. */
+    const applyIndexResult = (item: PendingIndexFile, result: FileIndexResult): void => {
+      if (result.indexed) {
+        indexed++;
+        // 文件级替换：先扣旧符号，再累加新符号；首次出现的文件才增加文件数。
+        if (item.previous) {
+          dbSymbols -= item.previous.symbolCount;
+        } else {
+          dbFiles++;
+        }
+        dbSymbols += result.symbols;
+      } else if (item.previous) {
+        // 文件已变成二进制或被大小上限排除：保留旧记录会让跳转指向失效内容。
+        store.removeFile(item.uri);
+        this.saveDirty = true;
+        existing.delete(item.uri);
+        dbFiles--;
+        dbSymbols -= item.previous.symbolCount;
+      }
+    };
+
+    // 有解析池时，由池并发解析，索引 Worker 只负责顺序写库；
+    // 没有池时退回批量预读 + 单线程解析（测试/单文件环境）。
     const processPending = async (): Promise<void> => {
       if (pending.length === 0) {
         return;
@@ -943,6 +1075,71 @@ export class IndexerService {
       const batch = pending;
       pending = [];
       pendingBytes = 0;
+
+      if (parsePool) {
+        const parses = await Promise.all(
+          batch.map(async (item) => {
+            try {
+              return {
+                item,
+                parsed: await parsePool.parse({
+                  path: item.file.path,
+                  mtimeMs: item.file.mtimeMs,
+                  size: item.file.size,
+                }),
+              };
+            } catch (error) {
+              return { item, error };
+            }
+          }),
+        );
+
+        for (const entry of parses) {
+          if (this.stopped) {
+            aborted = true;
+            return;
+          }
+          if (runId !== this.runId) {
+            stoppedEarly = true;
+            aborted = true;
+            return;
+          }
+          processed++;
+          if ('error' in entry) {
+            lastError = `${path.basename(entry.item.file.path)}: ${
+              entry.error instanceof Error ? entry.error.message : String(entry.error)
+            }`;
+          } else if (!entry.parsed.ok) {
+            if (entry.parsed.skipped) {
+              applyIndexResult(entry.item, { indexed: false, symbols: 0 });
+            } else {
+              lastError = `${path.basename(entry.item.file.path)}: ${
+                entry.parsed.message ?? 'parse failed'
+              }`;
+            }
+          } else {
+            try {
+              const result = this.writeExtraction(
+                entry.item.uri,
+                entry.item.file.path,
+                entry.item.file.mtimeMs,
+                entry.parsed.size,
+                entry.parsed.result,
+              );
+              applyIndexResult(entry.item, result);
+            } catch (error) {
+              lastError = `${path.basename(entry.item.file.path)}: ${
+                error instanceof Error ? error.message : String(error)
+              }`;
+            }
+          }
+          emitIndexing();
+          await maybeFlush();
+        }
+        return;
+      }
+
+      // 无解析池：并发读取一批文件，解析/写库仍按顺序执行。
       const reads = await Promise.all(
         batch.map(async (item) => {
           try {
@@ -974,23 +1171,7 @@ export class IndexerService {
               mtimeMs: read.item.file.mtimeMs,
               size: read.item.file.size,
             });
-            if (result.indexed) {
-              indexed++;
-              // 文件级替换：先扣旧符号，再累加新符号；首次出现的文件才增加文件数。
-              if (read.item.previous) {
-                dbSymbols -= read.item.previous.symbolCount;
-              } else {
-                dbFiles++;
-              }
-              dbSymbols += result.symbols;
-            } else if (read.item.previous) {
-              // 文件已变成二进制或被大小上限排除：保留旧记录会让跳转指向失效内容。
-              store.removeFile(read.item.uri);
-              this.saveDirty = true;
-              existing.delete(read.item.uri);
-              dbFiles--;
-              dbSymbols -= read.item.previous.symbolCount;
-            }
+            applyIndexResult(read.item, result);
           } catch (error) {
             // 单文件失败继续处理其余文件，旧索引保持不变。
             lastError = `${path.basename(read.item.file.path)}: ${
@@ -1026,8 +1207,9 @@ export class IndexerService {
         continue;
       }
 
-      const wouldExceedCount = pending.length >= READ_CONCURRENCY;
-      const wouldExceedBudget = pending.length > 0 && pendingBytes + file.size > READ_BUDGET_BYTES;
+      const wouldExceedCount = pending.length >= batchConcurrency;
+      const wouldExceedBudget =
+        !parsePool && pending.length > 0 && pendingBytes + file.size > READ_BUDGET_BYTES;
       if (wouldExceedCount || wouldExceedBudget) {
         await processPending();
         if (aborted) {
@@ -1037,7 +1219,10 @@ export class IndexerService {
 
       pending.push({ file, uri, previous });
       pendingBytes += file.size;
-      if (pending.length >= READ_CONCURRENCY || pendingBytes >= READ_BUDGET_BYTES) {
+      if (
+        pending.length >= batchConcurrency ||
+        (!parsePool && pendingBytes >= READ_BUDGET_BYTES)
+      ) {
         await processPending();
         if (aborted) {
           break;
@@ -1047,6 +1232,14 @@ export class IndexerService {
 
     if (!aborted) {
       await processPending();
+    }
+    } finally {
+      // 全量索引结束后释放解析 Worker，避免空闲线程长期占用内存；
+      // 下次全量索引会重新创建池。
+      this.parsePool?.dispose();
+      this.parsePool = undefined;
+      this.parsePoolKey = '';
+      this.parseWorkers = 0;
     }
 
     // 合并 FTS 段并落盘；全量索引完成后只做一次。
@@ -1125,20 +1318,7 @@ export class IndexerService {
     const tree = parser.parse(source);
     try {
       const result = extractSymbols(tree, uri, this.config.defines);
-      const meta: FileMeta = {
-        uri,
-        path: filePath,
-        mtimeMs,
-        size,
-        moduleName: result.moduleName,
-        imports: result.imports,
-        includes: result.includes,
-        symbolCount: result.symbols.length,
-        parseErrors: result.parseErrors,
-      };
-      store.upsertFile(meta, result.symbols);
-      this.saveDirty = true;
-      return { indexed: true, symbols: result.symbols.length };
+      return this.writeExtraction(uri, filePath, mtimeMs, size, result);
     } finally {
       tree.delete();
     }
@@ -1523,7 +1703,11 @@ export class IndexerService {
 
 /** 兼容旧配置/脚本缺失字段 / Normalize configs from older callers. */
 function normalizeConfig(config: IndexConfig): IndexConfig {
-  return { ...config, includePaths: config.includePaths ?? [] };
+  return {
+    ...config,
+    includePaths: config.includePaths ?? [],
+    parseWorkersThread: config.parseWorkersThread ?? 1,
+  };
 }
 
 /**

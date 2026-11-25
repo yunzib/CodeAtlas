@@ -30,6 +30,7 @@ const config: IndexConfig = {
   includePaths: [],
   defines: [],
   maxCandidates: 100,
+  parseWorkersThread: 1,
 };
 
 /** 找到某次索引之后的第一条 ready 状态 / Find the first ready status after a marker. */

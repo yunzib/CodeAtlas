@@ -195,6 +195,11 @@ export interface IndexConfig {
   defines: string[];
   /** 返回给视图的最大候选数 / Maximum candidates returned to views. */
   maxCandidates: number;
+  /**
+   * 解析 Worker 线程数；默认 1，按 CPU/内存上限夹紧。
+   * Parse worker thread count; default 1, clamped by CPU/memory limits.
+   */
+  parseWorkersThread: number;
 }
 
 /** 索引阶段 / Indexing phases exposed to the status bar. */
@@ -268,6 +273,8 @@ export interface IndexerInitOptions {
   cacheDir: string;
   /** WASM 资源目录（dist/wasm）/ Directory containing the WASM assets. */
   wasmDir: string;
+  /** 解析 Worker 入口路径（dist/parseWorker.js）；省略时禁用解析池 / Parse worker entry path. */
+  parseWorkerPath?: string;
   config: IndexConfig;
 }
 
@@ -313,6 +320,10 @@ export interface IndexHealth extends IndexStats {
   cacheWritable: boolean;
   /** SQL 后端：node:sqlite 或 sql.js / SQL backend: node:sqlite or sql.js. */
   backend: string;
+  /** 实际解析 Worker 数 / Active parse worker count. */
+  parseWorkers: number;
+  /** 配置的解析 Worker 数 / Configured parse worker count. */
+  parseWorkersConfigured: number;
   /** Worker 所在进程的 RSS / RSS of the process hosting the worker. */
   processRssBytes: number;
   /** 当前 schema 版本 / Current schema version. */

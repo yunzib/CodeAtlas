@@ -1,7 +1,9 @@
 node_modules/
-dist/
+dist/*
+!dist/pack/
 out/
 *.vsix
+!dist/pack/*.vsix
 .vscode-test/
 coverage/
 .vscode/cache/

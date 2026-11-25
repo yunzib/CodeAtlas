@@ -23,6 +23,7 @@ describe('parseProjectConfig', () => {
         defines: ['CONFIG_SMP'],
         maxFileSizeKB: 2048,
         cacheDir: ' .cache/codeatlas ',
+        parseWorkersThread: 2.9,
       }),
     );
     expect(config).toEqual({
@@ -32,6 +33,7 @@ describe('parseProjectConfig', () => {
       defines: ['CONFIG_SMP'],
       maxFileSizeKB: 2048,
       cacheDir: '.cache/codeatlas',
+      parseWorkersThread: 2,
     });
   });
 

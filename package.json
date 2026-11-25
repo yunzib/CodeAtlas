@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.22",
+  "version": "0.1.23",
   "publisher": "codeatlas",
   "license": "MIT",
   "engines": {
@@ -171,6 +171,12 @@
           },
           "default": [],
           "description": "L1: macros used only to rank conditional branches; no active-branch inference. / L1：仅用于条件分支排序的宏，不推断活跃分支。"
+        },
+        "codeatlas.index.parseWorkersThread": {
+          "type": "number",
+          "default": 1,
+          "minimum": 1,
+          "description": "Parse worker threads; default 1, clamped to half of CPU/memory. / 解析 Worker 线程数；默认 1，超过机器一半 CPU/内存会自动夹紧。"
         }
       }
     }
@@ -188,7 +194,7 @@
     "acceptance:stage4": "npm run build && node scripts/acceptance-stage4.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
-    "package": "vsce package --no-dependencies"
+    "package": "node scripts/package.mjs"
   },
   "dependencies": {
     "@willbooster/tree-sitter-cpp": "44.0.0",

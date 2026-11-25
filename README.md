@@ -13,6 +13,7 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 没有工作区目录时，从打开的文件向上查找 `.git/.hg/.svn/.vscode` 或 `modules/`+`src/` 布局推断项目根，模块对端同样可用。
 - 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。扫描阶段相邻计数显示 `Scanning 已发现文件数`，索引阶段显示 `已处理/总数`；Stop 在扫描阶段也生效，结束后计数自动隐藏。
 - 全量索引采用有界预读：并发最多 8 个文件、预读缓冲最多 16 MB；索引落盘间隔 60 秒，结束强制落盘。
+- 全量索引可启用解析 Worker 池（`parseWorkersThread`，默认 1）：解析并行、SQLite 单写库；超过机器一半 CPU/内存会自动夹紧，结束后释放。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引：优先使用 Node 内置 `node:sqlite`（磁盘库、WAL），旧 Node 自动回退 sql.js；支持前缀搜索、大小写与驼峰/下划线片段匹配。
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。
@@ -101,6 +102,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.maxFileSizeKB` | `4096` | 超过大小的文件跳过 |
 | `codeatlas.index.includePaths` | `[]` | 工作区**外**额外扫描目录，相对工作区根目录或绝对路径 |
 | `codeatlas.index.defines` | `[]` | L1 宏，仅参与条件分支排序 |
+| `codeatlas.index.parseWorkersThread` | `1` | 全量索引的解析 Worker 数；超过机器一半 CPU/内存会自动夹紧 |
 | `codeatlas.search.maxCandidates` | `500` | 单次查询返回上限 |
 
 工作区默认全扫；缩小范围用 `exclude`，加入工作区外目录用 `includePaths`。`defines` 只影响条件分支的候选排序，不做活跃分支判断。
@@ -117,7 +119,8 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
   "exclude": ["third_party", "**/generated/**"],
   "defines": ["CONFIG_SMP"],
   "maxFileSizeKB": 4096,
-  "cacheDir": ".cache/codeatlas"
+  "cacheDir": ".cache/codeatlas",
+  "parseWorkersThread": 1
 }
 ```
 
@@ -126,6 +129,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 - `includePaths`：与 `include` 同义的外部扫描根，保留兼容；项目配置与 VS Code 设置会合并。
 - `defines` / `maxFileSizeKB`：覆盖对应 VS Code 设置。
 - `cacheDir`：索引库**目录**（不是 `index.db` 文件路径）。相对路径按第一个工作区根目录解析，绝对路径直接使用；为空/缺省保持 `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，为后续拆分多个库文件预留。修改后 Worker 会自动重启并使用新目录，新目录从打开文件/手动全量索引开始填充。
+- `parseWorkersThread`：全量索引使用的解析 Worker 数，默认 `1`。超过当前机器一半 CPU 或一半可用内存时自动压到上限；每个 Worker 同时只处理一个文件，SQLite 仍只有一个写库线程。全量索引结束后解析池会释放，避免空闲内存占用。
 - 文件变化会自动重读并触发全量重建索引。
 - 配置文件目前按第一个工作区根目录读取；多根工作区用 `exclude` 缩小工作区范围，用 `include`/`includePaths` 加入外部根。
 - **生成的配置模板默认排除 `third_party` / `3rdparty` / `vendor` 与 `build-*`**：依赖源码通常是索引体积和内存的主要来源；需要浏览它们时，从 `exclude` 中删除对应条目并重建索引。
@@ -226,6 +230,7 @@ npm run package            # 生成 VSIX
 - Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；Shift+F12 语义引用尚未实现。
 - 索引 schema 9：`file_local` 与 `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
 - 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。
+- `parseWorkersThread` 只加速全量索引的解析阶段；SQLite 写库仍是单线程。每个解析 Worker 约 80–150 MB（大生成头文件更高），4 GB 内存建议保持默认 `1`。
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。
 - 符号树最多展示 5000 个文件、每文件 5000 个符号；尚无虚拟化分页。
 - Webview 搜索尚未在真实 VS Code 窗口中做人工 UI 验收。

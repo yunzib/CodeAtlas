@@ -29,6 +29,7 @@ const config: IndexConfig = {
   includePaths: ['include'],
   defines: [],
   maxCandidates: 100,
+  parseWorkersThread: 1,
 };
 
 const MODULE_CPPM = `export module demo.core;

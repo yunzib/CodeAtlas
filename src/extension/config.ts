@@ -103,6 +103,8 @@ export function readIndexConfig(): IndexConfig {
     includePaths,
     defines: project.defines ?? configuration.get<string[]>('index.defines', []),
     maxCandidates: configuration.get<number>('search.maxCandidates', 500),
+    parseWorkersThread:
+      project.parseWorkersThread ?? configuration.get<number>('index.parseWorkersThread', 1),
   };
 }
 
@@ -152,6 +154,8 @@ export async function createProjectConfig(): Promise<vscode.Uri | undefined> {
       defines: [],
       // 只配置目录，不配置 index.db 文件名；未来拆分多个库文件时仍兼容。
       cacheDir: '',
+      // 解析 Worker 数；默认 1，超过机器一半 CPU/内存会被自动夹紧。
+      parseWorkersThread: 1,
     };
     try {
       await vscode.workspace.fs.createDirectory(directory);

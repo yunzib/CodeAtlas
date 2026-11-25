@@ -70,6 +70,11 @@ const builds = [
     entryPoints: [path.join(root, 'src', 'worker', 'indexWorker.ts')],
     outfile: path.join(dist, 'indexWorker.js'),
   },
+  {
+    ...shared,
+    entryPoints: [path.join(root, 'src', 'worker', 'parseWorker.ts')],
+    outfile: path.join(dist, 'parseWorker.js'),
+  },
 ];
 
 /**

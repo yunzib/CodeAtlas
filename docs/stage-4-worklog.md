@@ -631,3 +631,47 @@ npm run package
 - `npm run check`：14 个测试文件、90 个测试通过。
 - `acceptance:stage1..4` 全部通过。
 - 54k 文件实机对比待用户安装 0.1.22 后执行（首次索引需删除/更换 index.db）。
+
+## 22. 0.1.23：可配置解析 Worker 池
+
+### 22.1 配置
+
+- 项目配置 `parseWorkersThread`，默认 `1`：
+  ```json
+  { "parseWorkersThread": 1 }
+  ```
+- VS Code 设置 `codeatlas.index.parseWorkersThread`，默认 `1`。
+- 实际数量按机器资源夹紧：
+  - CPU 上限：`floor(逻辑核数 / 2)`；
+  - 内存上限：`floor(min(物理内存一半, 当前可用内存) / 256 MB)`；
+  - 最终 `max(1, min(配置值, cpuHalf, memoryHalf))`。
+- 4 GB 机器通常最多 2 个解析 Worker；默认仍为 1。
+
+### 22.2 架构
+
+- 索引 Worker（唯一 SQLite 写库）按配置创建 `ParseWorkerPool`；
+- 每个解析 Worker：
+  - 加载独立 Tree-sitter Parser；
+  - 读取一个文件、解析、提取符号；
+  - 返回 `ExtractionResult`；
+- 写库 Worker 收到结果后调用 `writeExtraction()` 顺序写 SQLite；
+- 每个 Worker 同时只处理一个文件，批次大小 = Worker 数，形成有界背压；
+- 全量索引结束后解析池立即释放，避免空闲 Worker 长期占用内存；
+- 没有 `parseWorkerPath`（单元测试/嵌入）时退回原批量预读 + 单线程解析。
+
+### 22.3 可观测性
+
+- 全量索引开始时 Output：
+  ```
+  [CodeAtlas] parse workers: 2 (configured 2, cpu half=4, memory cap=23)
+  ```
+- `Show Index Health` 增加 `Parse workers`（实际/配置值）。
+
+### 22.4 验证
+
+- 新增 `test/parsePool.test.ts`：默认值、非法值、CPU/内存夹紧。
+- 新增 projectConfig 解析 `parseWorkersThread` 测试。
+- 后台 Worker 实测 20 文件、配置 2：Output 打印 2 个解析 Worker，索引完成；结束后池释放。
+- `npm run check`：15 个测试文件、93 个测试通过。
+- `acceptance:stage1..4` 全部通过。
+- 54k 文件实机吞吐对比待用户安装 0.1.23 后执行。

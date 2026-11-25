@@ -9,6 +9,7 @@
  * - 不依赖 vscode；不直接操作 Webview 或 StatusBar。
  */
 
+import path from 'node:path';
 import { IndexerService } from '../core/indexer';
 import { serveWorkerRpc } from '../core/rpc';
 import { emptySyntaxSnapshot, SyntaxService } from '../core/syntax';
@@ -35,6 +36,8 @@ const rpc = serveWorkerRpc({
     const options = params as IndexerInitOptions;
     service = new IndexerService({
       ...options,
+      // 打包后 parseWorker.js 与 indexWorker.js 同目录；测试/嵌入可显式覆盖。
+      parseWorkerPath: options.parseWorkerPath ?? path.join(__dirname, 'parseWorker.js'),
       onStatus: (status: IndexStatus) => rpc.emit('status', status),
       onSaveError: (error) => rpc.emit('saveError', error),
       onLog: (message) => rpc.emit('log', { message }),
