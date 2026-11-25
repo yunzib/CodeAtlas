@@ -520,6 +520,30 @@ describe('SqliteStore search', () => {
     expect(store.databaseFilePath()).toBeUndefined();
   });
 
+  it('falls back to sql.js when forced', async () => {
+    const previous = process.env.CODEATLAS_SQL_BACKEND;
+    process.env.CODEATLAS_SQL_BACKEND = 'sqljs';
+    const fallback = await SqliteStore.open({
+      wasmPath: sqliteWasm,
+      schemaVersion: 1,
+      grammarVersion: 'test-grammar',
+    });
+    try {
+      expect(fallback.backendName).toBe('sql.js');
+      const uri = 'file:///fallback.cpp';
+      const symbols = [makeSymbol({ uri, name: 'fallback_symbol', qualifiedName: 'fallback_symbol' })];
+      fallback.upsertFile(makeMeta(uri, symbols), symbols);
+      expect(fallback.search({ query: 'fallback', limit: 5 })[0]?.name).toBe('fallback_symbol');
+    } finally {
+      fallback.close();
+      if (previous === undefined) {
+        delete process.env.CODEATLAS_SQL_BACKEND;
+      } else {
+        process.env.CODEATLAS_SQL_BACKEND = previous;
+      }
+    }
+  });
+
   it('removes all symbols of a file', () => {
     const uri = 'file:///a.cpp';
     const symbols = [makeSymbol({ uri, name: 'gone', qualifiedName: 'gone' })];

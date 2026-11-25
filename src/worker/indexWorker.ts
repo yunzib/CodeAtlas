@@ -37,6 +37,7 @@ const rpc = serveWorkerRpc({
       ...options,
       onStatus: (status: IndexStatus) => rpc.emit('status', status),
       onSaveError: (error) => rpc.emit('saveError', error),
+      onLog: (message) => rpc.emit('log', { message }),
     });
     try {
       await service.init();

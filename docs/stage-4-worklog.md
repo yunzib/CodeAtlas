@@ -535,3 +535,99 @@ npm run package
 - `npm run check`：14 个测试文件 89 个测试通过。
 - `acceptance:stage1..4` 全部通过。
 - 仍需实机确认：SDK `kernel` 子树的扫描速度、状态栏计数增长、扫描阶段 Stop。
+
+## 19. 0.1.20：索引阶段批量预读与低内存提速
+
+### 19.1 问题
+
+- 54k 文件首次索引时，`indexOne` 逐个 `fs.stat` + `fs.readFile`，SMB 往返被完全串行化。
+- 扫描阶段已经拿到 mtime/size，索引阶段又 stat 一次，额外 54k 次网络往返。
+- 每 15 秒导出整库一次，数据库增长后重复复制/写盘成本明显。
+
+### 19.2 修复
+
+- `indexOne` 支持预读源码：
+  - 全量索引把扫描得到的 mtime/size 与已读 Buffer 传入；
+  - 不再重复 `fs.stat`/`fs.readFile`；
+  - watcher/单文件索引保持原有路径。
+- 全量索引批量预读：
+  - 并发读取文件，最多 **8 个**；
+  - 同时受 **16 MB 预读预算**限制，大文件自动降低并发，单个超大文件单独读；
+  - Parser 仍串行解析，写入 SQLite 仍按顺序，解析树不并发叠加。
+- 全量索引落盘间隔 15 秒 → 60 秒，结束仍强制落盘；减少整库导出次数和峰值。
+- 扫描阶段源文件 `stat` 并发 8 → 16。
+
+### 19.3 内存边界
+
+- 预读 Buffer 额外峰值约 16 MB（默认 4 MB 单文件上限下，最多 4 个大文件并发；小文件最多 8 个）。
+- 解析树仍同时只存在一个。
+- 稳定 RSS 仍由 sql.js 索引库大小决定，这批优化不改变存储模型。
+
+### 19.4 验证
+
+- `npm run check`：14 个测试文件 89 个测试通过。
+- `acceptance:stage1..4` 全部通过。
+- 首次索引对比需删除/更换 `index.db` 后重跑；增量索引会跳过未变化文件，不能直接对比。
+
+## 20. 0.1.21：扫描完成即输出耗时
+
+### 20.1 改动
+
+- `IndexerService` 新增 `onLog` 回调，Worker 转发 `log` 事件到扩展输出面板。
+- 扫描阶段刚结束时立即写 Output：
+  ```
+  [CodeAtlas] scan finished: 12345 ms, 54000 files
+  ```
+- 索引阶段状态消息带上扫描耗时：
+  ```
+  Indexed N file(s) · scan 12.3 s
+  ```
+- 最终 `Ready in ... (scan ... ms, indexed ...)` 保持不变。
+
+### 20.2 验证
+
+- `npm run check`：14 个测试文件、89 个测试通过。
+- 不再需要等完整索引结束才能判断扫描耗时；扫描结束即可在 `CodeAtlas C++` 输出面板看到。
+
+## 21. 0.1.22：优先使用 Node 内置 node:sqlite
+
+### 21.1 背景
+
+- 当前 sql.js 是 SQLite WASM + 整库内存 + `db.export()` 全库导出；54k 文件时内存和保存成本高。
+- VS Code 1.147 / Electron 43.8.9 / Node 24.22.1 已内置 `node:sqlite`，实测 FTS5 可用：
+  - 用 VS Code 自带 `Code.exe` 以 `ELECTRON_RUN_AS_NODE=1` 执行探测，`DatabaseSync` 与 `CREATE VIRTUAL TABLE ... fts5` 均成功。
+- Node 24 仍将 `node:sqlite` 标为 experimental，需保留回退。
+
+### 21.2 实现
+
+- 新增 `src/core/sqlBackend.ts`：
+  - `SqlBackend` 接口：exec/run/query/prepare/export/checkpoint/close；
+  - `NodeSqliteBackend`：`DatabaseSync`，磁盘库，WAL，提交即落盘；
+  - `SqlJsBackend`：包装现有 sql.js Database，保持整库导出；
+  - `createNodeSqliteBackend` 动态 require + FTS5 探测，失败返回 undefined。
+- `SqliteStore.open`：
+  - 优先 node:sqlite；schema/grammar 不匹配时删除主库/WAL/SHM 后重建；
+  - 不可用时回退 sql.js；
+  - `CODEATLAS_SQL_BACKEND=sqljs` 可强制回退（测试/排障）。
+- `save()`：
+  - node:sqlite 只做 `PRAGMA wal_checkpoint(TRUNCATE)`，不再整库导出；
+  - sql.js 保持原原子导出逻辑。
+- `close()` 先 checkpoint 再关闭；`removeDatabaseFiles` 清理 `index.db-wal/-shm`。
+- `Show Index Health` 增加 `Backend` 字段；DB 体积计入 `-wal`。
+- 现有 schema 9、FTS5、SQL 查询不变；旧 sql.js 数据库可直接打开。
+
+### 21.3 验证
+
+- 新增 Store 测试：强制 `CODEATLAS_SQL_BACKEND=sqljs` 时回退可用。
+- 后台 Worker 实测：`backend=node:sqlite`，索引 1 文件后 DB 0.22 MB、RSS 59.5 MB，缓存目录生成 `index.db`/`-wal`/`-shm`。
+- 合成基准（4000 文件 / 18 万符号，同一脚本）：
+
+  | 后端 | 索引时间 | DB | 峰值 RSS |
+  | --- | --- | --- | --- |
+  | sql.js（旧） | 30.8 s | 81.3 MB | 435.9 MB |
+  | node:sqlite（0.1.22） | 29.9 s | 80.8 MB | 128.8 MB |
+
+  node:sqlite 使用 32 MB 页缓存 + WAL + `wal_autocheckpoint=4000`；速度持平，峰值内存约降到 1/3.4。
+- `npm run check`：14 个测试文件、90 个测试通过。
+- `acceptance:stage1..4` 全部通过。
+- 54k 文件实机对比待用户安装 0.1.22 后执行（首次索引需删除/更换 index.db）。

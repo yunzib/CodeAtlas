@@ -311,6 +311,8 @@ export interface IndexHealth extends IndexStats {
   cacheDir: string;
   /** 索引目录是否可写；网络盘/只读共享时为 false / Whether the cache directory is writable. */
   cacheWritable: boolean;
+  /** SQL 后端：node:sqlite 或 sql.js / SQL backend: node:sqlite or sql.js. */
+  backend: string;
   /** Worker 所在进程的 RSS / RSS of the process hosting the worker. */
   processRssBytes: number;
   /** 当前 schema 版本 / Current schema version. */

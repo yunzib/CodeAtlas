@@ -105,6 +105,7 @@ async function showIndexHealth(controller: IndexController): Promise<void> {
     `Parse errors: ${health.parseErrorFiles}`,
     `DB: ${formatBytes(health.databaseBytes)}`,
     `Cache: ${health.cacheDir}${health.cacheWritable ? '' : ' (read-only)'}`,
+    `Backend: ${health.backend}`,
     `Process RSS: ${formatBytes(health.processRssBytes)}`,
     `Schema: v${health.schemaVersion}`,
     `Grammar: ${health.grammarVersion}`,

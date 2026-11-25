@@ -48,6 +48,8 @@ export interface IndexerOptions extends IndexerInitOptions {
    * Persistence failure; the in-memory index remains usable.
    */
   onSaveError?: (error: IndexSaveError) => void;
+  /** 运行日志，转发到扩展输出面板 / Runtime log forwarded to the output channel. */
+  onLog?: (message: string) => void;
 }
 
 /** 单文件索引结果 / Result of indexing one file. */
@@ -57,6 +59,24 @@ interface FileIndexResult {
   /** 写入的符号数 / Number of symbols written. */
   symbols: number;
 }
+
+/** 批量预读的源码 / Source preloaded by the full-index read pipeline. */
+interface PreloadedSource {
+  buffer: Buffer;
+  mtimeMs: number;
+  size: number;
+}
+
+/**
+ * 索引阶段预读并发与内存预算。
+ * Read-ahead concurrency and memory budget during indexing.
+ *
+ * 实际并发取“最多 8 个文件”和“16 MB 预算”两者更严格的一个；
+ * 大文件会自动降低并发，解析仍然一次只处理一个文件。
+ * Concurrency is capped by both 8 files and a 16 MB buffer budget.
+ */
+const READ_CONCURRENCY = 8;
+const READ_BUDGET_BYTES = 16 * 1024 * 1024;
 
 /**
  * 增量保存防抖时间。
@@ -72,11 +92,11 @@ const INCREMENTAL_SAVE_DELAY_MS = 2000;
  * 全量索引期间的落盘间隔。
  * Flush interval during a full index.
  *
- * 每 50 个文件导出一次在 50 万符号以上会把索引时间翻倍；改为按时间节流，
- * 崩溃时最多丢失约 15 秒的索引工作（可重建）。
- * Time-based flushing caps memory spikes during large indexing runs.
+ * 每次导出都会复制整个数据库；大库上过于频繁会把索引时间成倍放大。
+ * 60 秒一次 + 结束强制落盘，崩溃时最多丢失约一分钟索引工作（可重建）。
+ * Time-based flushing caps memory spikes and full-database export overhead.
  */
-const FULL_INDEX_SAVE_INTERVAL_MS = 15_000;
+const FULL_INDEX_SAVE_INTERVAL_MS = 60_000;
 
 /** 模块接口扩展名 / Module interface extensions. */
 const MODULE_INTERFACE_PATTERN = /\.(cppm|ixx|mpp|ccm|cxxm)$/i;
@@ -428,10 +448,13 @@ export class IndexerService {
     let databaseBytes = 0;
     const databasePath = store?.databaseFilePath();
     if (databasePath) {
-      try {
-        databaseBytes = (await fs.stat(databasePath)).size;
-      } catch {
-        databaseBytes = 0;
+      // node:sqlite 使用 WAL；未 checkpoint 的数据在 -wal 文件里，也要计入体积。
+      for (const suffix of ['', '-wal']) {
+        try {
+          databaseBytes += (await fs.stat(`${databasePath}${suffix}`)).size;
+        } catch {
+          // 文件不存在或尚未落盘。
+        }
       }
     }
     let cacheWritable = false;
@@ -450,6 +473,7 @@ export class IndexerService {
       databaseBytes,
       cacheDir: this.options.cacheDir,
       cacheWritable,
+      backend: store?.backendName ?? 'none',
       processRssBytes: process.memoryUsage().rss,
       schemaVersion: SCHEMA_VERSION,
       grammarVersion: GRAMMAR_VERSION,
@@ -853,6 +877,8 @@ export class IndexerService {
     if (this.stopped || runId !== this.runId) {
       return;
     }
+    const scanMs = Date.now() - scanStarted;
+    this.options.onLog?.(`scan finished: ${scanMs} ms, ${scanned.length} files`);
 
     const existing = new Map(store.listFiles().map((file) => [file.uri, file]));
     const scannedUris = new Set(scanned.map((file) => canonicalFileUri(file.path)));
@@ -875,9 +901,107 @@ export class IndexerService {
     let lastError = '';
     let stoppedEarly = false;
     const total = scanned.length;
-    const scanMs = Date.now() - scanStarted;
     // 以扫描完成时刻为落盘节流基准，避免第一个文件就触发一次全库导出。
     this.lastSaveAt = Date.now();
+
+    interface PendingIndexFile {
+      file: ScannedFile;
+      uri: string;
+      previous: FileRecord | undefined;
+    }
+    let pending: PendingIndexFile[] = [];
+    let pendingBytes = 0;
+    let aborted = false;
+
+    const scanLabel = scanMs >= 1000 ? `${(scanMs / 1000).toFixed(1)} s` : `${scanMs} ms`;
+    const emitIndexing = (): void => {
+      this.emit({
+        phase: 'indexing',
+        totalFiles: total,
+        processedFiles: processed,
+        indexedFiles: dbFiles,
+        symbols: dbSymbols,
+        message: lastError || `Indexed ${indexed} file(s) · scan ${scanLabel}`,
+      });
+    };
+
+    const maybeFlush = async (): Promise<void> => {
+      // 按时间而不是按文件数落盘：每次 save() 都会导出整库，
+      // 文件数阈值在符号量大的工程里会制造频繁的全库复制和内存峰值。
+      if (this.saveDirty && Date.now() - this.lastSaveAt >= FULL_INDEX_SAVE_INTERVAL_MS) {
+        // 落盘失败已通过 onSaveError 上报；索引继续在内存中构建。
+        await this.flush().catch(() => undefined);
+      }
+    };
+
+    // 并发读取一批文件，解析/写库仍按顺序执行（Parser 不可重入）。
+    // 批次同时受文件数（8）和字节预算（16 MB）限制；大文件自动降低并发。
+    const processPending = async (): Promise<void> => {
+      if (pending.length === 0) {
+        return;
+      }
+      const batch = pending;
+      pending = [];
+      pendingBytes = 0;
+      const reads = await Promise.all(
+        batch.map(async (item) => {
+          try {
+            return { item, buffer: await fs.readFile(item.file.path) };
+          } catch (error) {
+            return { item, error };
+          }
+        }),
+      );
+
+      for (const read of reads) {
+        if (this.stopped) {
+          aborted = true;
+          return;
+        }
+        if (runId !== this.runId) {
+          stoppedEarly = true;
+          aborted = true;
+          return;
+        }
+        processed++;
+        if (!('buffer' in read) || !read.buffer) {
+          const message = read.error instanceof Error ? read.error.message : String(read.error);
+          lastError = `${path.basename(read.item.file.path)}: ${message}`;
+        } else {
+          try {
+            const result = await this.indexOne(read.item.file.path, {
+              buffer: read.buffer,
+              mtimeMs: read.item.file.mtimeMs,
+              size: read.item.file.size,
+            });
+            if (result.indexed) {
+              indexed++;
+              // 文件级替换：先扣旧符号，再累加新符号；首次出现的文件才增加文件数。
+              if (read.item.previous) {
+                dbSymbols -= read.item.previous.symbolCount;
+              } else {
+                dbFiles++;
+              }
+              dbSymbols += result.symbols;
+            } else if (read.item.previous) {
+              // 文件已变成二进制或被大小上限排除：保留旧记录会让跳转指向失效内容。
+              store.removeFile(read.item.uri);
+              this.saveDirty = true;
+              existing.delete(read.item.uri);
+              dbFiles--;
+              dbSymbols -= read.item.previous.symbolCount;
+            }
+          } catch (error) {
+            // 单文件失败继续处理其余文件，旧索引保持不变。
+            lastError = `${path.basename(read.item.file.path)}: ${
+              error instanceof Error ? error.message : String(error)
+            }`;
+          }
+        }
+        emitIndexing();
+        await maybeFlush();
+      }
+    };
 
     for (const file of scanned) {
       if (this.stopped) {
@@ -887,7 +1011,6 @@ export class IndexerService {
         stoppedEarly = true;
         break;
       }
-      processed++;
       const uri = canonicalFileUri(file.path);
       const previous = existing.get(uri);
       const unchanged =
@@ -896,47 +1019,34 @@ export class IndexerService {
         previous.size === file.size &&
         Math.abs(previous.mtimeMs - file.mtimeMs) < 1;
 
-      if (!unchanged) {
-        try {
-          const result = await this.indexOne(file.path);
-          if (result.indexed) {
-            indexed++;
-            // 文件级替换：先扣旧符号，再累加新符号；首次出现的文件才增加文件数。
-            if (previous) {
-              dbSymbols -= previous.symbolCount;
-            } else {
-              dbFiles++;
-            }
-            dbSymbols += result.symbols;
-          } else if (previous) {
-            // 文件已变成二进制或被大小上限排除：保留旧记录会让跳转指向失效内容。
-            store.removeFile(uri);
-            this.saveDirty = true;
-            existing.delete(uri);
-            dbFiles--;
-            dbSymbols -= previous.symbolCount;
-          }
-        } catch (error) {
-          // 单文件失败继续处理其余文件，旧索引保持不变。
-          lastError = `${path.basename(file.path)}: ${error instanceof Error ? error.message : String(error)}`;
+      if (unchanged) {
+        processed++;
+        emitIndexing();
+        await maybeFlush();
+        continue;
+      }
+
+      const wouldExceedCount = pending.length >= READ_CONCURRENCY;
+      const wouldExceedBudget = pending.length > 0 && pendingBytes + file.size > READ_BUDGET_BYTES;
+      if (wouldExceedCount || wouldExceedBudget) {
+        await processPending();
+        if (aborted) {
+          break;
         }
       }
 
-      this.emit({
-        phase: 'indexing',
-        totalFiles: total,
-        processedFiles: processed,
-        indexedFiles: dbFiles,
-        symbols: dbSymbols,
-        message: lastError || `Indexed ${indexed} file(s)`,
-      });
-
-      // 按时间而不是按文件数落盘：每次 save() 都会导出整库，
-      // 文件数阈值在符号量大的工程里会制造频繁的全库复制和内存峰值。
-      if (this.saveDirty && Date.now() - this.lastSaveAt >= FULL_INDEX_SAVE_INTERVAL_MS) {
-        // 落盘失败已通过 onSaveError 上报；索引继续在内存中构建。
-        await this.flush().catch(() => undefined);
+      pending.push({ file, uri, previous });
+      pendingBytes += file.size;
+      if (pending.length >= READ_CONCURRENCY || pendingBytes >= READ_BUDGET_BYTES) {
+        await processPending();
+        if (aborted) {
+          break;
+        }
       }
+    }
+
+    if (!aborted) {
+      await processPending();
     }
 
     // 合并 FTS 段并落盘；全量索引完成后只做一次。
@@ -969,23 +1079,40 @@ export class IndexerService {
    * Expected skips return false; unexpected failures throw to the caller.
    *
    * @param filePath 源文件绝对路径 / Absolute source path.
+   * @param preloaded 扫描阶段预读的源码与元数据；省略时自行 stat/read / Preloaded source, optional.
    * @returns 是否写入以及写入的符号数 / Whether rows were written and how many.
    * @throws 当文件读取、解析或 SQL 写入失败时抛出 / On read/parse/SQL failure.
    */
-  private async indexOne(filePath: string): Promise<FileIndexResult> {
+  private async indexOne(filePath: string, preloaded?: PreloadedSource): Promise<FileIndexResult> {
     const store = this.store;
     const parser = this.parser;
     if (!store || !parser || !isSupportedSourceFile(filePath) || this.isIgnoredPath(filePath)) {
       return { indexed: false, symbols: 0 };
     }
 
-    const stat = await fs.stat(filePath);
-    if (!stat.isFile() || stat.size > this.config.maxFileSizeKB * 1024) {
-      // 监听事件可能在扫描之后到达；这里按最新大小再判一次。
-      return { indexed: false, symbols: 0 };
+    const maxBytes = this.config.maxFileSizeKB * 1024;
+    let buffer: Buffer;
+    let mtimeMs: number;
+    let size: number;
+    if (preloaded) {
+      // 扫描刚读过 mtime/size，不再为每个文件重复 SMB stat；
+      // 以实际读到的字节数作为 size，防止扫描后文件继续增长。
+      if (preloaded.size > maxBytes || preloaded.buffer.length > maxBytes) {
+        return { indexed: false, symbols: 0 };
+      }
+      buffer = preloaded.buffer;
+      mtimeMs = preloaded.mtimeMs;
+      size = buffer.length;
+    } else {
+      const stat = await fs.stat(filePath);
+      if (!stat.isFile() || stat.size > maxBytes) {
+        // 监听事件可能在扫描之后到达；这里按最新大小再判一次。
+        return { indexed: false, symbols: 0 };
+      }
+      buffer = await fs.readFile(filePath);
+      mtimeMs = stat.mtimeMs;
+      size = stat.size;
     }
-
-    const buffer = await fs.readFile(filePath);
     // 简单二进制探测：前 8 KiB 出现 NUL 视为非文本。
     // 只检查头部，避免为了判定类型而扫描整个大文件。
     const probe = buffer.subarray(0, Math.min(buffer.length, 8192));
@@ -1001,8 +1128,8 @@ export class IndexerService {
       const meta: FileMeta = {
         uri,
         path: filePath,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
+        mtimeMs,
+        size,
         moduleName: result.moduleName,
         imports: result.imports,
         includes: result.includes,

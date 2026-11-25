@@ -148,6 +148,11 @@ export class IndexController implements vscode.Disposable {
           `[CodeAtlas] save failed: ${error.message} (cache: ${error.cacheDir})`,
         );
         void this.notifySaveError(error);
+      } else if (event === 'log') {
+        const log = data as { message?: string };
+        if (log.message) {
+          this.output.appendLine(`[CodeAtlas] ${log.message}`);
+        }
       }
     });
 

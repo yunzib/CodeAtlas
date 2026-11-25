@@ -12,12 +12,13 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 打开模块文件时按模块名自动补齐对端：`modules/x.cppm` ↔ `src/x.cpp`，即使文件名不同或不在同一目录。
 - 没有工作区目录时，从打开的文件向上查找 `.git/.hg/.svn/.vscode` 或 `modules/`+`src/` 布局推断项目根，模块对端同样可用。
 - 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。扫描阶段相邻计数显示 `Scanning 已发现文件数`，索引阶段显示 `已处理/总数`；Stop 在扫描阶段也生效，结束后计数自动隐藏。
+- 全量索引采用有界预读：并发最多 8 个文件、预读缓冲最多 16 MB；索引落盘间隔 60 秒，结束强制落盘。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
-- SQLite + FTS5 持久化索引，支持前缀搜索、大小写与驼峰/下划线片段匹配。
+- SQLite + FTS5 持久化索引：优先使用 Node 内置 `node:sqlite`（磁盘库、WAL），旧 Node 自动回退 sql.js；支持前缀搜索、大小写与驼峰/下划线片段匹配。
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。
 - `static` / 匿名 namespace 的 file-local 标记：源文件私有符号不会跨文件误跳；头文件 `static inline` 保持可跳转。
 - `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
-- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、进程 RSS 与 schema/grammar 版本。
+- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
 - 诊断、悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
@@ -158,7 +159,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 }
 ```
 
-内存占用主要由索引库大小决定，而索引库大小主要由 vendored 依赖决定。实测 `kwik-ui`（6466 文件、22 万符号）：
+内存占用主要由索引库大小决定，而索引库大小主要由 vendored 依赖决定。下表是 0.1.21 之前 sql.js 的实测数据；0.1.22 起优先使用磁盘型 `node:sqlite`，峰值 RSS 明显下降（合成 4000 文件/18 万符号：436 MB → 129 MB），真实工程数据待复测。
 
 | 索引范围 | 索引时间 | 数据库 | 稳定 RSS |
 | --- | --- | --- | --- |
@@ -224,6 +225,7 @@ npm run package            # 生成 VSIX
 - `import` 具名模块解析到模块文件；`import <header>;` 按 include 解析；`import std;` 保持不跳转。
 - Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；Shift+F12 语义引用尚未实现。
 - 索引 schema 9：`file_local` 与 `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
+- 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。
 - 符号树最多展示 5000 个文件、每文件 5000 个符号；尚无虚拟化分页。
 - Webview 搜索尚未在真实 VS Code 窗口中做人工 UI 验收。

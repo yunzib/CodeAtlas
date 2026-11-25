@@ -60,7 +60,7 @@ export interface ScanOptions {
 const DEFAULT_MAX_SCAN_DEPTH = 64;
 
 /** 源文件 stat 并发数；SMB 上避免逐个等待网络往返 / Concurrent stat limit. */
-const STAT_CONCURRENCY = 8;
+const STAT_CONCURRENCY = 16;
 
 /** 进度回调最小间隔 / Minimum interval between progress callbacks. */
 const PROGRESS_INTERVAL_MS = 200;

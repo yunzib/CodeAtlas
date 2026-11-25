@@ -13,6 +13,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { Database } from 'fts5-sql-bundle';
+import { createNodeSqliteBackend, SqlBackend, SqlJsBackend } from './sqlBackend';
 import type {
   ExtractedSymbol,
   FileMeta,
@@ -41,15 +42,25 @@ export interface StoreOpenOptions {
   grammarVersion: string;
 }
 
-/** 数据库行 / Untyped row returned by sql.js. */
+/** 数据库行 / Untyped row returned by the backend. */
 type Row = Record<string, unknown>;
+
+/**
+ * 删除数据库主文件与 WAL/SHM 附属文件。
+ * Remove the main database file and its WAL/SHM sidecars.
+ */
+async function removeDatabaseFiles(dbPath: string): Promise<void> {
+  for (const suffix of ['', '-wal', '-shm']) {
+    await fs.rm(`${dbPath}${suffix}`, { force: true }).catch(() => undefined);
+  }
+}
 
 /** SQLite 索引存储 / SQLite-backed index store. */
 export class SqliteStore {
-  private readonly db: Database;
+  private readonly db: SqlBackend;
 
   private constructor(
-    db: Database,
+    db: SqlBackend,
     private readonly dbPath: string | undefined,
     private readonly schemaVersion: number,
     private readonly grammarVersion: string,
@@ -58,18 +69,55 @@ export class SqliteStore {
   }
 
   /**
+   * 当前 SQL 后端名称（node:sqlite / sql.js）。
+   * Active SQL backend name.
+   *
+   * @returns 后端标识 / Backend identifier.
+   */
+  get backendName(): string {
+    return this.db.kind;
+  }
+
+  /**
    * 打开或创建索引数据库。schema/grammar 版本不匹配时重建空库。
    * Open or create the index database, rebuilding an empty one on version mismatch.
    *
-   * sql.js 会把整个数据库读入内存，因此这里不做增量迁移：版本不符时直接丢弃旧库，
-   * 让下一次全量索引重建，避免为一次性升级编写易错的迁移代码。
-   * sql.js loads the whole database into memory, so version mismatch rebuilds instead of migrating.
+   * 优先使用 Node 内置 node:sqlite（磁盘库）；不可用时回退 sql.js。
+   * 版本不符时直接丢弃旧库，让下一次全量索引重建，避免易错的迁移代码。
+   * Prefers Node's built-in node:sqlite; falls back to sql.js on older runtimes.
    *
    * @param options WASM 路径、版本与可选的落盘路径 / WASM path, versions, optional file path.
    * @returns 已完成 schema 初始化的存储实例 / Store with an initialized schema.
-   * @throws 当 SQLite WASM 无法初始化时抛出 / If the SQLite WASM cannot initialize.
+   * @throws 当可用的 SQLite 后端无法初始化时抛出 / If no backend can initialize.
    */
   static async open(options: StoreOpenOptions): Promise<SqliteStore> {
+    if (options.dbPath) {
+      // node:sqlite 直接打开文件，目录必须已存在；sql.js 回退也会在 save 时创建。
+      await fs.mkdir(path.dirname(options.dbPath), { recursive: true }).catch(() => undefined);
+    }
+
+    const nodeBackend = createNodeSqliteBackend(options.dbPath);
+    if (nodeBackend) {
+      const store = new SqliteStore(nodeBackend, options.dbPath, options.schemaVersion, options.grammarVersion);
+      if (store.isCompatible() || !options.dbPath) {
+        // 兼容库或纯内存测试库：初始化仅做 CREATE IF NOT EXISTS。
+        return store.initialize();
+      }
+      // 版本不匹配：关闭、清理主库与 WAL/SHM，再建空库。
+      nodeBackend.close();
+      await removeDatabaseFiles(options.dbPath);
+      const freshBackend = createNodeSqliteBackend(options.dbPath);
+      if (freshBackend) {
+        return new SqliteStore(
+          freshBackend,
+          options.dbPath,
+          options.schemaVersion,
+          options.grammarVersion,
+        ).initialize();
+      }
+      // FTS5 探测失败等极端情况：继续回退 sql.js。
+    }
+
     const SQL = await initSqlJs({ locateFile: () => options.wasmPath });
     let db: Database | undefined;
     let loaded = false;
@@ -88,11 +136,24 @@ export class SqliteStore {
     }
     db ??= new SQL.Database();
 
-    const store = new SqliteStore(db, options.dbPath, options.schemaVersion, options.grammarVersion);
+    const store = new SqliteStore(
+      new SqlJsBackend(db),
+      options.dbPath,
+      options.schemaVersion,
+      options.grammarVersion,
+    );
     if (loaded && !store.isCompatible()) {
       db.close();
+      if (options.dbPath) {
+        await removeDatabaseFiles(options.dbPath);
+      }
       const fresh = new SQL.Database();
-      return new SqliteStore(fresh, options.dbPath, options.schemaVersion, options.grammarVersion).initialize();
+      return new SqliteStore(
+        new SqlJsBackend(fresh),
+        options.dbPath,
+        options.schemaVersion,
+        options.grammarVersion,
+      ).initialize();
     }
     return store.initialize();
   }
@@ -813,19 +874,26 @@ export class SqliteStore {
   }
 
   /**
-   * 导出并原子写入数据库文件。
-   * Export and atomically write the database file.
+   * 保存数据库。
+   * Persist the database.
    *
-   * sql.js 是内存数据库，只有 export() 才能得到完整字节；先写临时文件再 rename，
-   * 避免写入中途崩溃留下半截数据库。没有 `dbPath` 时是纯内存模式，直接跳过。
-   * Write to a temp file then rename so a crash cannot leave a truncated database.
+   * node:sqlite 提交即落盘，只做 WAL checkpoint；sql.js 需要整库导出，
+   * 先写临时文件再 rename，避免崩溃留下半截数据库。
+   * node:sqlite only checkpoints WAL; sql.js exports the whole database atomically.
    */
   async save(): Promise<void> {
     if (!this.dbPath) {
       return;
     }
+    if (this.db.persistent) {
+      this.db.checkpoint();
+      return;
+    }
     await fs.mkdir(path.dirname(this.dbPath), { recursive: true });
-    const data = this.db.export();
+    const data = this.db.exportBytes();
+    if (!data) {
+      return;
+    }
     const temporary = `${this.dbPath}.tmp`;
     // export() 已经返回 Uint8Array；再 Buffer.from(data) 会复制整库，直接写入即可。
     await fs.writeFile(temporary, data);
@@ -872,17 +940,7 @@ export class SqliteStore {
 
   /** 查询多行 / Query multiple rows. */
   private queryAll(sql: string, params: unknown[] = []): Row[] {
-    const statement = this.db.prepare(sql);
-    try {
-      statement.bind(params);
-      const rows: Row[] = [];
-      while (statement.step()) {
-        rows.push(statement.getAsObject() as Row);
-      }
-      return rows;
-    } finally {
-      statement.free();
-    }
+    return this.db.queryAll(sql, params);
   }
 
   /** 查询一行 / Query one row. */
