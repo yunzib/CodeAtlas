@@ -1219,9 +1219,9 @@ export class IndexerService {
   /** 状态上报，按时间节流 / Emit status, throttled by time. */
   private emit(status: IndexStatus, force = false): void {
     const now = Date.now();
-    // 每个文件一次 postMessage 会把主线程淹没；100ms 足够状态栏流畅，
-    // 阶段切换与完成事件使用 force 保证不被节流吞掉。
-    if (!force && now - this.lastStatusAt < 100) {
+    // 每个文件一次 postMessage 会把主线程淹没；250ms 足够进度计数可读，
+    // 也减少状态栏文本/tooltip 的刷新次数。阶段切换与完成事件 force 不受限制。
+    if (!force && now - this.lastStatusAt < 250) {
       return;
     }
     this.lastStatusAt = now;

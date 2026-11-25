@@ -269,4 +269,25 @@ npm run package
 ### 10.5 已知限制
 
 - include 解析不读取构建系统；宏形式 include 不支持；引号 include 的按文件名兜底受 `exclude` 限制，首次可能触发一次工作区元数据扫描。
-- `import <header>;` 与 `import std;` 保持不跳转。
+- `import <header>;` 按 header unit 解析；`import std;` 保持不跳转。
+
+## 11. 0.1.13：状态栏进度与索引触发决策
+
+### 11.1 修复
+
+- 状态栏拆成两个 item：
+  - 主 item 文本固定为 `$(sync~spin) CodeAtlas`，索引期间不再重写，旋转动画不会重启。
+  - 相邻进度 item 显示 `已处理/总数`（扫描阶段显示 `Scanning`），索引结束自动隐藏。
+- tooltip 只在阶段或最终统计变化时重建；索引期间不再随每个文件刷新，悬停提示不再闪动。
+- 索引状态上报节流从 100 ms 调整为 250 ms，减少状态栏刷新频率。
+- 索引触发方式确定：保持手动全量索引 + 打开文件/模块对端增量索引，不做自动全量索引。
+
+### 11.2 文档
+
+- 新增本地规划文档 `docs/task-list.md`，加入 `.gitignore`，不纳入版本管理。
+- 任务清单按“日常使用优先级”重排：static/file-local → Find References → include-aware 排序 → 健康度 → 搜索/诊断。
+
+### 11.3 验证
+
+- `npm run check`：14 个测试文件 73 个测试通过。
+- 状态栏进度/悬停行为需安装 VSIX 人工确认。

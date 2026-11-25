@@ -21,12 +21,23 @@ import type { IndexStatus } from '../core/types';
  */
 export class StatusBar implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
-  /** 上次写入的文本；重复赋值会让 `~spin` 动画重新开始，看起来像抖动。 */
+  private readonly progressItem: vscode.StatusBarItem;
+  /** 上次写入的主文本；重复赋值会让 `~spin` 动画重新开始，看起来像抖动。 */
   private lastText = '';
+  /** 上次写入的进度文本 / Last progress text. */
+  private lastProgressText = '';
+  /** 上次写入的 tooltip 内容标识；高频更新会让悬停提示闪动。 */
+  private lastTooltipKey = '';
+  /** 进度项是否可见 / Whether the progress item is visible. */
+  private progressVisible = false;
 
   /**
    * 创建并显示状态栏项。
    * Create and show the status bar item.
+   *
+   * 动画图标与进度数字拆成两个 item：图标文本保持稳定才能持续旋转；
+   * 进度数字单独更新，既保留进度显示又不会重启动画。
+   * The animated icon and the counter are separate items so the spin never restarts.
    *
    * @param command 点击状态栏时执行的命令 / Command executed on click.
    */
@@ -38,14 +49,23 @@ export class StatusBar implements vscode.Disposable {
     this.item.text = '$(circle-slash) CodeAtlas';
     this.item.tooltip = 'CodeAtlas: not started';
     this.item.show();
+    this.lastText = this.item.text;
+
+    // 右侧一格显示 `123/456` 或 `Scanning`，无动画，不会影响主图标。
+    this.progressItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+    this.progressItem.name = 'CodeAtlas Index Progress';
+    this.progressItem.command = command;
+    this.progressItem.text = '0/0';
+    this.progressItem.tooltip = 'CodeAtlas: indexing progress';
   }
 
   /**
    * 从索引状态事件更新状态栏。
    * Update the status bar from an index status event.
    *
-   * 只有扫描/索引阶段显示进度计数；idle/ready 显示播放图标，点击可启动全量索引。
-   * Progress counts appear only while running; idle/ready show a play icon.
+   * 索引期间主图标文本保持完全不变，进度在相邻 item 显示；
+   * tooltip 只在阶段/最终统计变化时重建，避免悬停时闪动。
+   * The icon text stays constant while running; tooltips are rebuilt only on phase changes.
    *
    * @param status Worker 推送的状态快照 / Status snapshot pushed by the worker.
    */
@@ -60,25 +80,52 @@ export class StatusBar implements vscode.Disposable {
             ? '$(circle-slash)'
             : '$(play)';
 
-    // 索引期间文本保持完全不变：每次重写 `$(...~spin)` 都会重启动画，
-    // 高频状态更新就会表现为“抖动”而不是持续旋转。进度放到 tooltip。
     const text = `${icon} CodeAtlas`;
     if (text !== this.lastText) {
       this.item.text = text;
       this.lastText = text;
     }
 
+    if (running) {
+      const progress =
+        status.totalFiles === 0
+          ? 'Scanning'
+          : `${status.processedFiles}/${status.totalFiles}`;
+      if (progress !== this.lastProgressText) {
+        this.progressItem.text = progress;
+        this.lastProgressText = progress;
+      }
+      if (!this.progressVisible) {
+        this.progressItem.show();
+        this.progressVisible = true;
+      }
+    } else if (this.progressVisible) {
+      this.progressItem.hide();
+      this.progressVisible = false;
+      this.lastProgressText = '';
+    }
+
+    // 运行中只用阶段作为 key：每文件 message/计数变化不应重写 tooltip，
+    // 否则鼠标悬停在状态栏上时提示会反复关闭/重开。
+    const tooltipKey = running
+      ? `running:${status.phase}`
+      : `${status.phase}|${status.indexedFiles}|${status.totalFiles}|${status.symbols}|${status.message ?? ''}`;
+    if (tooltipKey === this.lastTooltipKey) {
+      return;
+    }
+    this.lastTooltipKey = tooltipKey;
+
     const tooltip = new vscode.MarkdownString();
     tooltip.appendMarkdown(`**CodeAtlas C++**\n\n`);
     tooltip.appendMarkdown(`Status: ${status.phase}\n\n`);
-    if (running) {
-      tooltip.appendMarkdown(`Progress: ${status.processedFiles}/${status.totalFiles}\n\n`);
-    }
     tooltip.appendMarkdown(`Files: ${status.indexedFiles}/${status.totalFiles}\n\n`);
     tooltip.appendMarkdown(`Symbols: ${status.symbols}`);
-    tooltip.appendMarkdown(
-      running ? `\n\nClick to stop the full index.` : `\n\nClick to start a full index.`,
-    );
+    if (running) {
+      tooltip.appendMarkdown(`\n\nProgress is shown in the counter next to this icon.`);
+      tooltip.appendMarkdown(`\n\nClick to stop the full index.`);
+    } else {
+      tooltip.appendMarkdown(`\n\nClick to start a full index.`);
+    }
     if (status.message) {
       // message 可能包含文件名与错误信息，MarkdownString 默认不转义，
       // 这里只用于本扩展生成的文本，不拼接外部 HTML。
@@ -87,8 +134,9 @@ export class StatusBar implements vscode.Disposable {
     this.item.tooltip = tooltip;
   }
 
-  /** 释放状态栏项 / Dispose the status bar item. */
+  /** 释放状态栏项 / Dispose the status bar items. */
   dispose(): void {
     this.item.dispose();
+    this.progressItem.dispose();
   }
 }

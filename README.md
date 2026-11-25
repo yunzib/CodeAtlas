@@ -11,7 +11,7 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 打开 C/C++ 文件时增量索引该文件；默认不再启动全量扫描。
 - 打开模块文件时按模块名自动补齐对端：`modules/x.cppm` ↔ `src/x.cpp`，即使文件名不同或不在同一目录。
 - 没有工作区目录时，从打开的文件向上查找 `.git/.hg/.svn/.vscode` 或 `modules/`+`src/` 布局推断项目根，模块对端同样可用。
-- 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。
+- 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。全量索引期间主图标持续旋转，相邻计数显示 `已处理/总数`，结束后自动隐藏。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引，支持前缀搜索、大小写与驼峰/下划线片段匹配。
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。

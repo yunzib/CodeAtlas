@@ -6,3 +6,6 @@ out/
 coverage/
 .vscode/cache/
 *.log
+
+# 本地规划文档（放在 docs/，不纳入版本管理）
+docs/task-list.md
