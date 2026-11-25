@@ -170,3 +170,103 @@ npm run package
 - 版本从 `0.0.1` 升到 `0.1.0`，再升到 `0.1.1`，避免同版本 VSIX 不覆盖旧安装。
 - 0.1.2：前向声明改为 `declaration`；`findDefinitions` 定义优先于同文件声明；DefinitionProvider 只返回最佳候选，避免 Ctrl+Click 弹出选择框。索引版本升到 4，旧缓存自动重建。
 - 0.1.3：DefinitionProvider 先用语义标记限定符号种类（基类名只匹配类型，变量名只匹配变量），避免同名变量抢占父类；`findDefinitions` 支持 `kinds` 过滤且不再回退到跨种类前缀搜索。
+- 0.1.4：新增 `.vscode/codeatlas.json` 项目配置（include/exclude/includePaths/defines），文件变化自动重建索引；函数/变量上下文补充宏回退；修复无法跳转到宏式函数定义的问题。
+- 0.1.5：扩大默认排除目录；新增 `CodeAtlas: Create Project Config` 一键生成配置模板（不自动覆盖），明确空 include/ exclude 的默认语义。
+- 0.1.6：DefinitionProvider 跳过光标所在的同一符号，修复从 `.cpp` 的 `Class::method()` 实现跳回自身、无法跳到 `.cppm` 类内声明的问题。
+- 0.1.7：定义查询加入光标前的限定作用域（`Button::` / `ui::Button::`），作用域后缀匹配并优先精确作用域；类外定义合并外层 namespace，修复同名方法跳到其他类实现的问题。
+- 0.1.8：用光标所在定义自身的完整 scope 再收敛候选，修复 namespace 内 `Button::method()` 与其他 namespace 同名类混淆。索引版本升到 5，旧缓存自动重建。
+- 0.1.9：修复指针返回函数声明 `View *findById(...)` 被误判为变量的问题；`pointer_declarator → function_declarator` 现在继续下钻，函数指针变量仍保持变量。索引版本升到 6，双向跳转恢复。
+- 0.1.10：定义候选优先其他文件的对应声明，并优先模块接口 `.cppm/.ixx/.mpp`，修复 `.cpp` 本地重复声明/头文件声明压过 `.cppm` 的问题。
+- 0.2.0：索引触发模式改为“打开/修改文件增量索引”；启动时不再自动全量扫描。状态栏点击可选择开始/停止全量索引；停止通过 runId 在安全点生效。验收脚本与单元测试改为显式启动全量索引。
+- 0.2.1：定义候选加入同模块优先，修复 `kwik.element.button` 这类多模块工程中 `.cppm`/`.cpp` 同名方法跨模块乱跳；结合自身 scope 过滤后，`Button::effectBounds` 等实现可回到对应模块声明。
+- 0.1.11：导航正确性与内存修复（见第 9 节）。按用户要求，版本序列回到 `0.1.x`；`0.2.0/0.2.1` 的未发布改动并入本版本。
+
+## 9. 0.1.11：导航正确性与内存修复
+
+### 9.1 根因
+
+1. **Windows URI 不一致**：VS Code `Uri.toString()` 为 `file:///c%3A/...`，索引用 `pathToFileURL()` 存成 `file:///C:/...`。`self` 永远识别不到，`selectDefinitionCandidates` 提前返回，`.cpp` 实现只能选中自身；同文件排序、大纲 `symbolsByFile` 查询也一起失效。
+2. **定义查询回退到 FTS 前缀搜索**：点击 `view` 时若只有 `namespace kwik::view`，前缀搜索命中所有限定名含 `view` 的符号，再按行号距离排序，跳到 `onMeasure` 之类无关函数。
+3. **排序键与 C++ 语义不匹配**：`name = ? COLLATE NOCASE` 让 `view` 与 `View` 混淆；跨文件比较 `ABS(line)` 没有意义；硬种类过滤在语义标记误判时直接“不跳”。
+4. **模块对端缺失**：`modules/element/button.cppm` 与 `src/element/button.cpp` 分属不同目录；按需索引只收打开的那一份。实现文件还可能叫 `text_face_ft.cpp`，与接口 `text_face.cppm` 不同名。
+5. **内存**：sql.js 每次 `save()` 导出整库；打开时 Buffer→Uint8Array 再复制；签名 240 字符、`symbols.module_name` 冗余；每分钟/每 50 文件落盘制造全库复制峰值。真实工程 `kwik-ui` 的 6466 文件中约 6200 个来自 `third_party`。
+
+### 9.2 修复
+
+- 新增 `src/core/uri.ts`：统一规范 URI；Windows 盘符小写、冒号编码为 `%3A`，扩展宿主与 Worker 使用同一函数。
+- Schema 升到 7：新增整体声明范围 `range_end_line/character`；移除 `symbols.module_name`（改由 `files` join）；新增大小写敏感名字索引；签名上限 160。
+- 定义查询：
+  - 大小写敏感精确同名；**删除前缀回退**；
+  - 排序改为 模块/import → 光标容器 scope → 语法种类偏好 → 定义优先 → 同文件 → 条件分支/defines → 同文件行距；
+  - 通过整体声明范围计算光标所在容器，同名方法按类/命名空间收敛；
+  - 语义种类只做排序偏好，不再硬过滤。
+- 提取器：嵌套 `namespace kwik::view` 逐级索引；`namespace view = ...` 别名索引；类外限定函数标记为 `method`；记录整体范围。
+- 模块对端：
+  - 只打开一个文件时，按模块名扫描 `.cppm/.ixx/.mpp` 头部建立映射；实现文件按模块名补挂，支持不同名实现；
+  - 补齐接口、同名实现与直接 import 的模块（深度 1，单次上限 40 文件）；
+  - 无 workspace folder 时，从文件向上用 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 推断项目根；
+  - 无工作区的全量索引从已索引文件反推项目根，且只接受 VCS 标记或 modules 布局，避免空扫描清库或扫描用户主目录；
+  - 对端扫描有 3 万文件上限与 5 分钟缓存，避免误落用户主目录时全盘遍历。
+- 内存/IO：
+  - 打开库时复用 Buffer 内存；`save()` 直接写 `Uint8Array`，去掉 `Buffer.from` 整库复制；
+  - 增量保存 2 秒防抖并串行化；全量索引改为 15 秒时间节流 + 结束一次；
+  - 全量索引结束执行 FTS optimize；`startFullIndex` 默认增量，只有配置变化 force；
+  - 项目配置模板默认排除 `third_party/3rdparty/vendor/build-*`。
+
+### 9.3 实测（kwik-ui，Windows，219,932 符号）
+
+| 索引范围 | 索引时间 | 数据库 | 稳定 RSS |
+| --- | --- | --- | --- |
+| 含 `third_party` | 39–45 s | 78.6 MB | 443.8 MB |
+| 排除 `third_party` | 2.1 s | 2.9 MB | 93.7 MB |
+
+按需打开 `src/element/button.cpp`：639 ms 内索引 41 个文件（含 `button.cppm`、`view.cppm`、`view.cpp` 与直接 import 模块），`onMeasure` 候选顺序为 `button.cpp` 定义 → `button.cppm` 声明 → `view.cpp` 定义 → `view.cppm` 声明。
+
+### 9.4 验证
+
+- `npm run check`：typecheck、注释规范、12 个测试文件 63 个测试通过。
+- `acceptance:stage1..4` 全部通过；stage1 的 `currentUri` 改为使用索引返回的 URI。
+- 新增 `test/navigation.test.ts`（`.cpp ↔ .cppm`、跨模块同名、`view` 精确命中、无前缀回退）与 `test/modulePeers.test.ts`（不同名实现、无工作区项目根推断）。
+
+### 9.5 已知限制
+
+- 模块对端只读文件头 16 KiB；实现文件在 2000 个之后或被排除目录中时可能漏挂。
+- sql.js 在 WASM 中持有整库，索引库大小决定稳定内存；排除 vendored 依赖是最有效的降内存方式。
+- 索引 schema 升到 7，旧库会自动重建，需要重新全量索引一次。
+
+## 10. 0.1.12：include/import 跳转与状态栏动画
+
+### 10.1 问题
+
+1. 索引期间状态栏 `$(sync~spin)` 每 100 ms 被重写一次文本，动画不断重启，看起来是“抖动”而不是旋转。
+2. `#include "quickjs.h"` 位于 `module;` 全局模块片段内，未建立任何跳转；`import kwik.engine.js_value;` 的模块名会落到普通同名符号，产生误跳。
+
+### 10.2 修复
+
+- `src/extension/status.ts`：索引期间文本固定为 `$(sync~spin) CodeAtlas`，只在图标状态变化时赋值；进度移入 tooltip，动画不再重启。
+- 新增 `src/core/directives.ts`：单行识别 `#include`、`import`、`module`，返回完整目标名与光标命中范围；忽略 `//` 注释、`import <header>;` 与 `module;`。
+- 定义跳转在普通符号查询之前拦截指令：
+  - `#include`：`IndexerService.resolveInclude` 按当前目录 → 工作区/`includePaths` → 祖先目录 → 索引路径后缀 → 引号 include 的工作区文件名兜底解析；找到后立即返回位置，未索引文件后台补索引。
+  - `import` / `module`：`IndexerService.resolveModule` 先查已索引模块文件，再按模块名映射查找；优先非当前的 `.cppm/.ixx/.mpp`，点击接口自身时优先跳到实现。
+  - `import <header>;` / `import "x.h";`：识别为 header unit，按 include 方式解析；`import std;` 不跳转。
+  - 指令识别失败时返回空，不再回退到同名符号。
+- 新增 Worker RPC `resolveInclude` / `resolveModule` 与控制器方法。
+
+### 10.3 实测（kwik-ui）
+
+- `resolveInclude(modules/engine/js_value.cppm, "quickjs.h")` → `third_party/quickjs/quickjs.h`，10 ms（扫描缓存已由模块对端建立）。
+- `resolveModule("kwik.core.types")` → `modules/core/types.cppm`，4 ms。
+- `resolveModule("kwik.engine.js_value")` 在接口自身 → `src/engine/js_value.cpp`，145 ms。
+- `resolveModule("std")` → 空（不误跳）。
+- 按需索引 `js_value.cppm`：1.1 s 内索引 6 个文件，并后台补索引 `quickjs.h`。
+
+### 10.4 验证
+
+- 新增 `test/directives.test.ts`（6 个）与 `test/resolution.test.ts`（4 个）。
+- `npm run check`：14 个测试文件 73 个测试通过。
+- 状态栏动画为 VS Code UI 行为，需安装 VSIX 人工确认。
+
+### 10.5 已知限制
+
+- include 解析不读取构建系统；宏形式 include 不支持；引号 include 的按文件名兜底受 `exclude` 限制，首次可能触发一次工作区元数据扫描。
+- `import <header>;` 与 `import std;` 保持不跳转。

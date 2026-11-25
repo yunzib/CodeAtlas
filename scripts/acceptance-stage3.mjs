@@ -15,7 +15,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -136,6 +136,7 @@ int selected(void) { return 0; }
       maxCandidates: 100,
     },
   });
+  await client.request('startFullIndex');
 
   const files = await waitForFiles(client, 2);
   assert(
@@ -149,7 +150,8 @@ int selected(void) { return 0; }
     'ExternalType not found after includePaths indexing',
   );
 
-  const mainUri = pathToFileURL(path.join(workspace, 'main.c')).href;
+  const mainUri = files.find((file) => file.path.replace(/\\/g, '/').endsWith('/main.c'))?.uri;
+  assert(mainUri, 'main.c was not indexed');
   const definitions = await client.request('definitions', {
     query: 'selected',
     limit: 10,

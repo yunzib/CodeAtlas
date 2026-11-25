@@ -138,6 +138,7 @@ try {
   const workspaceClient = createClient();
   clients.push(workspaceClient);
   await initialize(workspaceClient, [workspace], cacheDir);
+  await workspaceClient.request('startFullIndex');
   const files = await waitForFiles(workspaceClient, 1);
   assert(files.length >= 1, 'expected at least one indexed file');
   const symbols = await workspaceClient.request('symbolsByFile', { uri: files[0].uri });

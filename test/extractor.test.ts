@@ -102,6 +102,68 @@ describe('extractSymbols', () => {
     expect(definition?.scope).toBe('outer::Widget');
   });
 
+  it('emits every component of a nested namespace and namespace aliases', async () => {
+    const result = await extractFixture('nested_namespace.cppm');
+    const namespaces = result.symbols.filter((symbol) => symbol.kind === 'namespace');
+
+    const kwik = namespaces.find((symbol) => symbol.name === 'kwik');
+    const view = namespaces.find((symbol) => symbol.name === 'view' && symbol.scope === 'kwik');
+    const alias = namespaces.find((symbol) => symbol.name === 'view' && symbol.scope === '');
+
+    expect(kwik?.qualifiedName).toBe('kwik');
+    expect(view?.qualifiedName).toBe('kwik::view');
+    // `namespace view = kwik::view;` 是可点击的真实定义位置，必须进入索引。
+    expect(alias).toBeDefined();
+  });
+
+  it('treats qualified out-of-class functions as methods and records their full range', async () => {
+    const result = await extractFixture('nested_namespace.cppm');
+    const declaration = result.symbols.find(
+      (symbol) => symbol.qualifiedName === 'kwik::view::LazyListRow::onMeasure' && symbol.role === 'declaration',
+    );
+    const definition = result.symbols.find(
+      (symbol) => symbol.qualifiedName === 'kwik::view::LazyListRow::onMeasure' && symbol.role === 'definition',
+    );
+    const classSymbol = result.symbols.find((symbol) => symbol.name === 'LazyListRow');
+
+    expect(declaration?.kind).toBe('method');
+    expect(definition?.kind).toBe('method');
+    expect(definition?.scope).toBe('kwik::view::LazyListRow');
+    // 类/函数的整体范围必须覆盖到闭合括号，供光标容器判断使用。
+    expect(classSymbol?.rangeEndLine).toBeGreaterThan(classSymbol?.line ?? 0);
+    expect(definition?.rangeEndLine).toBeGreaterThan(definition?.line ?? 0);
+  });
+
+  it('prefixes enclosing namespaces for out-of-class definitions', async () => {
+    const result = await extractFixture('namespace_definition.cpp');
+    const definition = result.symbols.find(
+      (symbol) => symbol.qualifiedName === 'ui::Button::effectBounds' && symbol.role === 'definition',
+    );
+    const declaration = result.symbols.find(
+      (symbol) => symbol.qualifiedName === 'ui::Button::effectBounds' && symbol.role === 'declaration',
+    );
+
+    expect(definition?.scope).toBe('ui::Button');
+    expect(declaration?.scope).toBe('ui::Button');
+  });
+
+  it('distinguishes pointer-return functions from function pointers', async () => {
+    const result = await extractFixture('pointer_function.hpp');
+    const functionSymbol = result.symbols.find(
+      (symbol) => symbol.name === 'findById' && symbol.scope === '',
+    );
+    const memberSymbol = result.symbols.find(
+      (symbol) => symbol.name === 'findById' && symbol.scope === 'Holder',
+    );
+    const callback = result.symbols.find((symbol) => symbol.name === 'callback');
+
+    expect(functionSymbol?.kind).toBe('function');
+    expect(functionSymbol?.role).toBe('declaration');
+    expect(memberSymbol?.kind).toBe('method');
+    expect(memberSymbol?.role).toBe('declaration');
+    expect(callback?.kind).toBe('variable');
+  });
+
   it('marks forward declarations as declarations', async () => {
     const result = await extractFixture('forward.hpp');
     for (const name of ['ForwardClass', 'ForwardStruct', 'ForwardEnum']) {

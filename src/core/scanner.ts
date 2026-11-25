@@ -29,6 +29,15 @@ export interface ScanOptions {
   excludePatterns: string[];
   /** 单文件大小上限（字节）/ Per-file size cap in bytes. */
   maxFileSizeBytes: number;
+  /**
+   * 最大返回文件数；达到后停止遍历。
+   * Maximum files to return; traversal stops when reached.
+   *
+   * 用于“向上推断项目根”这类可能落到用户主目录的扫描，避免为补一个模块对端
+   * 而遍历整块磁盘。全量索引不设置该上限。
+   * Bounds opportunistic scans; full indexing leaves it unset.
+   */
+  maxFiles?: number;
 }
 
 /**
@@ -48,6 +57,9 @@ export async function scanFolders(folders: string[], options: ScanOptions): Prom
   const matchers = options.excludePatterns.map(compileGlob);
 
   for (const folder of folders) {
+    if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
+      break;
+    }
     const root = path.resolve(folder);
     await walk(root, root, options, matchers, seen, files);
   }
@@ -138,6 +150,9 @@ async function walk(
   seen: Set<string>,
   out: ScannedFile[],
 ): Promise<void> {
+  if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+    return;
+  }
   let entries: import('node:fs').Dirent[];
   try {
     entries = await fs.readdir(current, { withFileTypes: true });
@@ -147,6 +162,9 @@ async function walk(
   }
 
   for (const entry of entries) {
+    if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+      return;
+    }
     const absolute = path.join(current, entry.name);
     const relative = path.relative(root, absolute).replace(/\\/g, '/');
 

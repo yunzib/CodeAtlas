@@ -54,6 +54,8 @@ function makeSymbol(
     character: 0,
     endLine: 0,
     endCharacter: 1,
+    rangeEndLine: 0,
+    rangeEndCharacter: 1,
     scope: '',
     moduleName: '',
     conditional: false,
@@ -222,6 +224,130 @@ describe('SqliteStore search', () => {
     expect(
       store.findDefinitions({ query: 'SameName', limit: 10, kinds: [] }),
     ).toEqual([]);
+  });
+
+  it('filters definitions by qualified scope', () => {
+    const buttonUri = 'file:///button.cpp';
+    const widgetUri = 'file:///widget.cpp';
+    const button = makeSymbol({
+      uri: buttonUri,
+      name: 'effectBounds',
+      qualifiedName: 'ui::Button::effectBounds',
+      kind: 'method',
+      scope: 'ui::Button',
+      role: 'definition',
+      line: 10,
+    });
+    const widget = makeSymbol({
+      uri: widgetUri,
+      name: 'effectBounds',
+      qualifiedName: 'Widget::effectBounds',
+      kind: 'method',
+      scope: 'Widget',
+      role: 'definition',
+      line: 20,
+    });
+    store.upsertFile(makeMeta(buttonUri, [button]), [button]);
+    store.upsertFile(makeMeta(widgetUri, [widget]), [widget]);
+
+    const scoped = store.findDefinitions({
+      query: 'effectBounds',
+      limit: 10,
+      currentUri: 'file:///other.cpp',
+      kinds: ['function', 'method'],
+      scope: 'Button',
+    });
+    expect(scoped.map((record) => record.uri)).toEqual([buttonUri]);
+
+    const nested = store.findDefinitions({
+      query: 'effectBounds',
+      limit: 10,
+      currentUri: 'file:///other.cpp',
+      kinds: ['function', 'method'],
+      scope: 'ui::Button',
+    });
+    expect(nested.map((record) => record.uri)).toEqual([buttonUri]);
+  });
+
+  it('matches exact names case-sensitively and never falls back to prefixes', () => {
+    const uri = 'file:///ui.cppm';
+    const symbols = [
+      makeSymbol({ uri, name: 'kwik::view', qualifiedName: 'kwik::view', kind: 'namespace' }),
+      makeSymbol({ uri, name: 'View', qualifiedName: 'View', kind: 'class' }),
+    ];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    // 旧实现会退化为 FTS 前缀搜索，把 `view` 命中所有限定名含 view 的符号。
+    expect(store.findDefinitions({ query: 'view', limit: 10 })).toEqual([]);
+    expect(store.findDefinitions({ query: 'View', limit: 10 }).map((record) => record.name)).toEqual([
+      'View',
+    ]);
+  });
+
+  it('ranks candidates inside the cursor scope first', () => {
+    const uri = 'file:///a.cppm';
+    const inside = makeSymbol({
+      uri,
+      name: 'measure',
+      qualifiedName: 'A::measure',
+      kind: 'method',
+      scope: 'A',
+      line: 0,
+      rangeEndLine: 20,
+    });
+    const outside = makeSymbol({
+      uri,
+      name: 'measure',
+      qualifiedName: 'B::measure',
+      kind: 'method',
+      scope: 'B',
+      line: 30,
+      rangeEndLine: 40,
+    });
+    store.upsertFile(makeMeta(uri, [inside, outside]), [inside, outside]);
+
+    const ranked = store.findDefinitions({
+      query: 'measure',
+      limit: 10,
+      currentUri: uri,
+      currentLine: 10,
+    });
+    expect(ranked[0]?.qualifiedName).toBe('A::measure');
+  });
+
+  it('prefers the current module over same-named symbols in other modules', () => {
+    const fileA = 'file:///module-a.cppm';
+    const fileB = 'file:///module-b.cppm';
+    const symbolA = makeSymbol({
+      uri: fileA,
+      name: 'onMeasure',
+      qualifiedName: 'A::onMeasure',
+      kind: 'method',
+      scope: 'A',
+      moduleName: 'mod.a',
+      line: 80,
+      rangeEndLine: 90,
+    });
+    const symbolB = makeSymbol({
+      uri: fileB,
+      name: 'onMeasure',
+      qualifiedName: 'B::onMeasure',
+      kind: 'method',
+      scope: 'B',
+      moduleName: 'mod.b',
+      line: 1,
+      rangeEndLine: 10,
+    });
+    store.upsertFile(makeMeta(fileA, [symbolA], { moduleName: 'mod.a' }), [symbolA]);
+    store.upsertFile(makeMeta(fileB, [symbolB], { moduleName: 'mod.b' }), [symbolB]);
+
+    const ranked = store.findDefinitions({
+      query: 'onMeasure',
+      limit: 10,
+      currentUri: fileA,
+      currentLine: 80,
+    });
+    expect(ranked[0]?.qualifiedName).toBe('A::onMeasure');
   });
 
   it('ranks definitions over same-file forward declarations', () => {

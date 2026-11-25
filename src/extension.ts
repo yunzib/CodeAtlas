@@ -10,6 +10,7 @@
  */
 
 import * as vscode from 'vscode';
+import { createProjectConfig } from './extension/config';
 import { IndexController } from './extension/controller';
 import { registerProviders } from './extension/providers';
 import { SearchPanel } from './extension/searchPanel';
@@ -40,6 +41,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('codeatlas.reindex', () => controller?.reindex()),
     vscode.commands.registerCommand('codeatlas.showStatus', () => controller?.showStatus()),
     vscode.commands.registerCommand('codeatlas.openSearch', () => searchPanel.show()),
+    vscode.commands.registerCommand('codeatlas.createProjectConfig', () => createProjectConfig()),
+    vscode.commands.registerCommand('codeatlas.fullIndexMenu', () => controller?.fullIndexMenu()),
     vscode.commands.registerCommand('codeatlas.refreshSymbols', () => symbolTree.refresh()),
     vscode.commands.registerCommand('codeatlas.moveToRightSide', async () => {
       try {

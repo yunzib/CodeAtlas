@@ -152,6 +152,23 @@ template <typename T> concept C = requires(T t) { t.foo(); };
       (token) => token.line === 1 && token.tokenType === 'type' && token.length === 4,
     );
     expect(baseToken).toBeDefined();
+
+    const call = syntax.analyze(
+      'file:///call.cpp',
+      'int add(int a, int b) { return a + b; }\nint main() { return add(1, 2); }\n',
+      1,
+    );
+    expect(call.tokens.some((token) => token.line === 1 && token.tokenType === 'function')).toBe(true);
+
+    const methodDefinition = syntax.analyze(
+      'file:///method.cpp',
+      'struct Button { Rect effectBounds() const; };\nRect Button::effectBounds() const { return {}; }\n',
+      1,
+    );
+    const nameToken = methodDefinition.tokens.find(
+      (token) => token.line === 1 && token.tokenType === 'function' && token.length === 'effectBounds'.length,
+    );
+    expect(nameToken).toBeDefined();
   });
 
   it('reuses the cached snapshot for the same URI and version', () => {

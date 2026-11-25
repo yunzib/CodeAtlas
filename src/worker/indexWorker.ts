@@ -82,6 +82,18 @@ const rpc = serveWorkerRpc({
     return service?.getModuleInfo(name) ?? { name, files: [], imports: [], exports: [] };
   },
 
+  async resolveInclude(params: unknown) {
+    await ready;
+    const { path, name, quoted } = params as { path: string; name: string; quoted?: boolean };
+    return service?.resolveInclude(path, name, quoted === true);
+  },
+
+  async resolveModule(params: unknown) {
+    await ready;
+    const { path, name } = params as { path: string; name: string };
+    return service?.resolveModule(name, path);
+  },
+
   async syntax(params: unknown) {
     await ready;
     const { uri, text, version } = params as { uri: string; text: string; version: number };
@@ -103,7 +115,18 @@ const rpc = serveWorkerRpc({
   async reindex(params: unknown) {
     await ready;
     const { force } = params as { force?: boolean };
-    await service?.reindex(force ?? true);
+    await service?.startFullIndex(force ?? true);
+  },
+
+  async startFullIndex(params: unknown) {
+    await ready;
+    const { force } = (params ?? {}) as { force?: boolean };
+    await service?.startFullIndex(force ?? false);
+  },
+
+  async stopFullIndex() {
+    await ready;
+    service?.stopFullIndex();
   },
 
   async updateConfig(params: unknown) {

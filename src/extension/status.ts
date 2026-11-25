@@ -21,6 +21,8 @@ import type { IndexStatus } from '../core/types';
  */
 export class StatusBar implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
+  /** 上次写入的文本；重复赋值会让 `~spin` 动画重新开始，看起来像抖动。 */
+  private lastText = '';
 
   /**
    * 创建并显示状态栏项。
@@ -42,32 +44,41 @@ export class StatusBar implements vscode.Disposable {
    * 从索引状态事件更新状态栏。
    * Update the status bar from an index status event.
    *
-   * 只有扫描/索引阶段显示进度计数；ready 阶段显示总数会让状态栏长期占用宽度。
-   * Progress counts appear only while scanning/indexing to save status bar space.
+   * 只有扫描/索引阶段显示进度计数；idle/ready 显示播放图标，点击可启动全量索引。
+   * Progress counts appear only while running; idle/ready show a play icon.
    *
    * @param status Worker 推送的状态快照 / Status snapshot pushed by the worker.
    */
   update(status: IndexStatus): void {
-    const progress =
-      status.phase === 'indexing' || status.phase === 'scanning'
-        ? ` ${status.processedFiles}/${status.totalFiles}`
-        : '';
+    const running = status.phase === 'scanning' || status.phase === 'indexing';
     const icon =
-      status.phase === 'ready'
-        ? '$(check)'
+      running
+        ? '$(sync~spin)'
         : status.phase === 'error'
           ? '$(warning)'
           : status.phase === 'disabled'
             ? '$(circle-slash)'
-            : '$(sync~spin)';
+            : '$(play)';
 
-    this.item.text = `${icon} CodeAtlas${progress}`;
+    // 索引期间文本保持完全不变：每次重写 `$(...~spin)` 都会重启动画，
+    // 高频状态更新就会表现为“抖动”而不是持续旋转。进度放到 tooltip。
+    const text = `${icon} CodeAtlas`;
+    if (text !== this.lastText) {
+      this.item.text = text;
+      this.lastText = text;
+    }
 
     const tooltip = new vscode.MarkdownString();
     tooltip.appendMarkdown(`**CodeAtlas C++**\n\n`);
     tooltip.appendMarkdown(`Status: ${status.phase}\n\n`);
+    if (running) {
+      tooltip.appendMarkdown(`Progress: ${status.processedFiles}/${status.totalFiles}\n\n`);
+    }
     tooltip.appendMarkdown(`Files: ${status.indexedFiles}/${status.totalFiles}\n\n`);
     tooltip.appendMarkdown(`Symbols: ${status.symbols}`);
+    tooltip.appendMarkdown(
+      running ? `\n\nClick to stop the full index.` : `\n\nClick to start a full index.`,
+    );
     if (status.message) {
       // message 可能包含文件名与错误信息，MarkdownString 默认不转义，
       // 这里只用于本扩展生成的文本，不拼接外部 HTML。

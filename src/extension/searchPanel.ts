@@ -126,7 +126,7 @@ export class SearchPanel implements vscode.Disposable {
       try {
         const records = await this.controller.search(
           query,
-          editor?.document.uri.toString(),
+          editor?.document.uri,
           editor?.selection.active.line,
         );
         await this.panel?.webview.postMessage({

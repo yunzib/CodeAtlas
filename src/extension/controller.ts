@@ -14,10 +14,30 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import { SOURCE_GLOB } from '../core/constants';
 import { IndexWorkerClient } from '../core/rpc';
+import { isSupportedSourceFile } from '../core/scanner';
 import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
-import type { FileRecord, IndexStatus, ModuleInfo, SearchOptions, SymbolKind, SymbolRecord } from '../core/types';
+import { canonicalFileUri } from '../core/uri';
+import type {
+  FileRecord,
+  IndexStatus,
+  ModuleInfo,
+  SearchOptions,
+  SourceLocation,
+  SymbolKind,
+  SymbolRecord,
+} from '../core/types';
 import { isIndexEnabled, maxCandidates, readIndexConfig } from './config';
 import { StatusBar } from './status';
+
+/**
+ * 定义跳转的候选上限。
+ * Candidate cap for go-to-definition.
+ *
+ * 跳转只需要少量候选；沿用搜索的 500 上限会让每次 F12 把数百条完整记录
+ * 序列化到扩展宿主，既慢又占内存。100 条足够覆盖同名重载与多模块声明。
+ * Navigation needs only a handful of candidates; 100 covers overloads and module declarations.
+ */
+const DEFINITION_LIMIT = 100;
 
 /**
  * 索引控制器。
@@ -30,10 +50,11 @@ import { StatusBar } from './status';
 export class IndexController implements vscode.Disposable {
   private client: IndexWorkerClient | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
+  private configWatcher: vscode.FileSystemWatcher | undefined;
   private clientEvents: { dispose(): void } | undefined;
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly disposables: vscode.Disposable[] = [];
-  private readonly statusBar = new StatusBar('codeatlas.showStatus');
+  private readonly statusBar = new StatusBar('codeatlas.fullIndexMenu');
   private readonly statusEmitter = new vscode.EventEmitter<IndexStatus>();
   /** 状态事件；侧边栏在索引完成后刷新 / Status events used by the sidebar tree. */
   readonly onDidChangeStatus = this.statusEmitter.event;
@@ -65,6 +86,7 @@ export class IndexController implements vscode.Disposable {
           void this.onConfigurationChanged(event);
         }
       }),
+      vscode.workspace.onDidOpenTextDocument((document) => this.indexOpenedDocument(document)),
     );
   }
 
@@ -125,6 +147,17 @@ export class IndexController implements vscode.Disposable {
       this.watcher.onDidCreate((uri) => this.scheduleIndex(uri));
       this.watcher.onDidChange((uri) => this.scheduleIndex(uri));
       this.watcher.onDidDelete((uri) => this.removeIndex(uri));
+
+      // 项目配置文件变化需要立即重读并重建索引。
+      this.configWatcher = vscode.workspace.createFileSystemWatcher(
+        '**/.vscode/{codeatlas,cppindex}.json',
+      );
+      const reload = (): void => {
+        void this.reloadProjectConfig();
+      };
+      this.configWatcher.onDidCreate(reload);
+      this.configWatcher.onDidChange(reload);
+      this.configWatcher.onDidDelete(reload);
     }
 
     // init 在后台完成首次索引；不 await，避免激活流程被大工作区阻塞。
@@ -147,27 +180,86 @@ export class IndexController implements vscode.Disposable {
           message,
         });
       });
+
+    // 恢复的已打开文档可能早于监听器注册，这里补一次打开文件索引。
+    for (const document of vscode.workspace.textDocuments) {
+      this.indexOpenedDocument(document);
+    }
   }
 
   /**
-   * 重新扫描工作区。
-   * Rescan the workspace.
+   * 启动全量索引。
+   * Start a full workspace index.
    *
-   * 没有活动 Worker 时退化为启动流程；否则强制重解析全部文件。
+   * 没有活动 Worker 时退化为启动流程。
    * Falls back to start() when no worker is running.
    */
-  async reindex(): Promise<void> {
+  async startFullIndex(): Promise<void> {
     if (!this.client) {
       this.start();
       return;
     }
     try {
-      await this.client.request('reindex', { force: true });
+      await this.client.request('startFullIndex');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.output.appendLine(`[CodeAtlas] reindex failed: ${message}`);
-      void vscode.window.showErrorMessage(`CodeAtlas reindex failed: ${message}`);
+      this.output.appendLine(`[CodeAtlas] start full index failed: ${message}`);
+      void vscode.window.showErrorMessage(`CodeAtlas full index failed: ${message}`);
     }
+  }
+
+  /**
+   * 停止全量索引。
+   * Stop the full index.
+   *
+   * Worker 会在当前文件解析完成后退出，不会强杀 WASM 或中断事务。
+   * The worker exits at the next safe checkpoint.
+   */
+  async stopFullIndex(): Promise<void> {
+    if (!this.client) {
+      return;
+    }
+    try {
+      await this.client.request('stopFullIndex');
+    } catch (error) {
+      this.output.appendLine(`[CodeAtlas] stop full index failed: ${String(error)}`);
+    }
+  }
+
+  /**
+   * 状态栏菜单：开始或停止全量索引。
+   * Status-bar menu to start or stop the full index.
+   */
+  async fullIndexMenu(): Promise<void> {
+    const running = this.status.phase === 'scanning' || this.status.phase === 'indexing';
+    const action = running ? 'stop' : 'start';
+    const choice = await vscode.window.showQuickPick(
+      [
+        {
+          label: running ? 'Stop full index' : 'Start full index',
+          description: running
+            ? 'Stop after the current file finishes'
+            : 'Scan the workspace and index changed files',
+          action,
+        },
+      ],
+      {
+        placeHolder: running ? 'CodeAtlas full index is running' : 'CodeAtlas indexes opened files only',
+      },
+    );
+    if (!choice) {
+      return;
+    }
+    if (choice.action === 'stop') {
+      await this.stopFullIndex();
+    } else {
+      await this.startFullIndex();
+    }
+  }
+
+  /** 重新扫描工作区 / Rescan the workspace. */
+  async reindex(): Promise<void> {
+    await this.startFullIndex();
   }
 
   /**
@@ -179,13 +271,15 @@ export class IndexController implements vscode.Disposable {
    * @param currentLine 当前行（0-based），用于距离排序 / Current 0-based line.
    * @returns 已排序的候选符号 / Ranked candidates.
    */
-  async search(query: string, currentUri?: string, currentLine?: number): Promise<SymbolRecord[]> {
+  async search(query: string, currentUri?: vscode.Uri, currentLine?: number): Promise<SymbolRecord[]> {
     if (!this.client || query.trim().length === 0) {
       return [];
     }
     const options: SearchOptions = { query, limit: maxCandidates() };
     if (currentUri) {
-      options.currentUri = currentUri;
+      // 必须与 Worker 写入索引时使用同一套 URI 规范化；直接用 Uri.toString()
+      // 在 Windows 上会得到 `%3A` 盘符，和索引里的 `C:` 永远不相等。
+      options.currentUri = canonicalFileUri(currentUri.fsPath);
       options.currentLine = currentLine;
     }
     return this.client.request<SymbolRecord[]>('search', options);
@@ -197,26 +291,31 @@ export class IndexController implements vscode.Disposable {
    *
    * @param word 光标处的标识符 / Identifier under the cursor.
    * @param currentUri 当前文件 URI，用于同文件优先 / Current file URI for same-file preference.
-   * @param currentLine 当前行（0-based），用于距离排序 / Current 0-based line for proximity.
-   * @param kinds 语法上下文限定的符号种类 / Symbol kinds allowed by the syntax context.
+   * @param currentLine 当前行（0-based），用于上下文与距离排序 / Cursor line for context ranking.
+   * @param scope 光标前的限定作用域 / Qualifier before the cursor.
+   * @param preferredKinds 语法上下文倾向的符号种类 / Kind preference from the syntax context.
    * @returns 已排序的候选符号 / Ranked candidates.
    */
   async findDefinitions(
     word: string,
-    currentUri: string,
+    currentUri: vscode.Uri,
     currentLine: number,
-    kinds?: SymbolKind[],
+    scope?: string,
+    preferredKinds?: SymbolKind[],
   ): Promise<SymbolRecord[]> {
     if (!this.client || word.trim().length === 0) {
       return [];
     }
     const options: SearchOptions = {
       query: word,
-      limit: maxCandidates(),
-      currentUri,
+      limit: DEFINITION_LIMIT,
+      currentUri: canonicalFileUri(currentUri.fsPath),
       currentLine,
-      kinds,
+      preferredKinds,
     };
+    if (scope) {
+      options.scope = scope;
+    }
     return this.client.request<SymbolRecord[]>('definitions', options);
   }
 
@@ -255,13 +354,16 @@ export class IndexController implements vscode.Disposable {
    * Symbols of one file.
    *
    * @param uri 文件 URI / File URI.
-   * @returns 符号记录；Worker 未启动时为空数组 / Symbols, or [].
+   * @returns 符号记录；Worker 未启动时为空数组 / Symbol records, or [].
    */
-  async getSymbolsByFile(uri: string): Promise<SymbolRecord[]> {
+  async getSymbolsByFile(uri: vscode.Uri): Promise<SymbolRecord[]> {
     if (!this.client) {
       return [];
     }
-    return this.client.request<SymbolRecord[]>('symbolsByFile', { uri, limit: 5000 });
+    return this.client.request<SymbolRecord[]>('symbolsByFile', {
+      uri: canonicalFileUri(uri.fsPath),
+      limit: 5000,
+    });
   }
 
   /**
@@ -290,6 +392,51 @@ export class IndexController implements vscode.Disposable {
       return { name, files: [], imports: [], exports: [] };
     }
     return this.client.request<ModuleInfo>('moduleInfo', { name });
+  }
+
+  /**
+   * 解析 `#include` 目标。
+   * Resolve an include target.
+   *
+   * @param document 当前文档 / Current document.
+   * @param name include 目标原文 / Raw include target.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @returns 目标位置；无法解析时为 undefined / Target location, or undefined.
+   */
+  async resolveInclude(
+    document: vscode.TextDocument,
+    name: string,
+    quoted: boolean,
+  ): Promise<SourceLocation | undefined> {
+    if (!this.client || !name.trim()) {
+      return undefined;
+    }
+    return this.client.request<SourceLocation | undefined>('resolveInclude', {
+      path: document.uri.fsPath,
+      name,
+      quoted,
+    });
+  }
+
+  /**
+   * 解析 `import` / `module` 声明中的模块名。
+   * Resolve an imported or declared module name.
+   *
+   * @param document 当前文档 / Current document.
+   * @param name 完整模块名 / Full module name.
+   * @returns 模块文件位置；无法解析时为 undefined / Module location, or undefined.
+   */
+  async resolveModule(
+    document: vscode.TextDocument,
+    name: string,
+  ): Promise<SourceLocation | undefined> {
+    if (!this.client || !name.trim()) {
+      return undefined;
+    }
+    return this.client.request<SourceLocation | undefined>('resolveModule', {
+      path: document.uri.fsPath,
+      name,
+    });
   }
 
   /** 通过信息提示展示当前索引快照 / Show the current index snapshot as an information message. */
@@ -326,12 +473,33 @@ export class IndexController implements vscode.Disposable {
     this.clientEvents = undefined;
     this.watcher?.dispose();
     this.watcher = undefined;
+    this.configWatcher?.dispose();
+    this.configWatcher = undefined;
     this.client?.dispose();
     this.client = undefined;
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
     this.disposables.length = 0;
+  }
+
+  /**
+   * 打开文件时增量索引该文件。
+   * Index an opened file incrementally.
+   *
+   * 默认模式不再全量扫描工作区；打开 C/C++ 文件先刷新它自身，保证搜索/跳转立即有数据。
+   * No workspace-wide scan by default; opening a source file refreshes that file.
+   *
+   * @param document 打开的文档 / Opened document.
+   */
+  private indexOpenedDocument(document: vscode.TextDocument): void {
+    if (!isIndexEnabled() || document.uri.scheme !== 'file') {
+      return;
+    }
+    if (!isSupportedSourceFile(document.uri.fsPath)) {
+      return;
+    }
+    this.scheduleIndex(document.uri);
   }
 
   /**
@@ -396,6 +564,7 @@ export class IndexController implements vscode.Disposable {
     try {
       await this.client.request('updateConfig', readIndexConfig());
       if (
+        event.affectsConfiguration('codeatlas.index.include') ||
         event.affectsConfiguration('codeatlas.index.exclude') ||
         event.affectsConfiguration('codeatlas.index.maxFileSizeKB') ||
         event.affectsConfiguration('codeatlas.index.includePaths') ||
@@ -405,6 +574,22 @@ export class IndexController implements vscode.Disposable {
       }
     } catch (error) {
       this.output.appendLine(`[CodeAtlas] config update failed: ${String(error)}`);
+    }
+  }
+
+  /**
+   * 项目配置文件变化后重读并重建索引。
+   * Reload project config and rebuild the index after config file changes.
+   */
+  private async reloadProjectConfig(): Promise<void> {
+    if (!this.client) {
+      return;
+    }
+    try {
+      await this.client.request('updateConfig', readIndexConfig());
+      await this.client.request('reindex', { force: true });
+    } catch (error) {
+      this.output.appendLine(`[CodeAtlas] project config reload failed: ${String(error)}`);
     }
   }
 
@@ -420,6 +605,8 @@ export class IndexController implements vscode.Disposable {
     this.clientEvents = undefined;
     this.watcher?.dispose();
     this.watcher = undefined;
+    this.configWatcher?.dispose();
+    this.configWatcher = undefined;
     this.client?.dispose();
     this.client = undefined;
     this.updateStatus({

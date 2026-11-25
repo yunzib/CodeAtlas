@@ -147,6 +147,7 @@ try {
       maxCandidates: 100,
     },
   });
+  await client.request('startFullIndex');
 
   const files = await waitForFiles(client, 2);
   const demoUri = files.find((file) => file.path.endsWith('demo.cppm'))?.uri;

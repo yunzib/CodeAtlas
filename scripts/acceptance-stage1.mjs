@@ -16,7 +16,7 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -205,14 +205,13 @@ try {
       defines: [],
       maxCandidates: 100,
     },
-  }).catch((error) => {
-    console.error('[init failed]', error);
-    throw error;
   });
 
+  // 默认不再自动全量索引；验收显式启动。
+  await client.request('startFullIndex');
+
   const ready = await client.ready;
-  const stats = await client.request('stats');
-  assert(stats.files >= 3, `expected at least 3 indexed files, got ${stats.files}`);
+  const stats = await client.request('stats');  assert(stats.files >= 3, `expected at least 3 indexed files, got ${stats.files}`);
   assert(stats.symbols >= 8, `expected at least 8 symbols, got ${stats.symbols}`);
 
   const search = await client.request('search', { query: 'task_str', limit: 10 });
@@ -221,7 +220,10 @@ try {
   const schedule = await client.request('search', { query: 'schedule', limit: 10 });
   assert(schedule.some((symbol) => symbol.name === 'schedule'), 'schedule not found');
 
-  const coreUri = pathToFileURL(path.join(workspace, 'kernel', 'sched', 'core.c')).href;
+  // 用索引返回的 URI，验证扩展宿主当前文件 URI 与存储格式一致。
+  const files = await client.request('files');
+  const coreUri = files.find((file) => file.path.replace(/\\/g, '/').endsWith('/kernel/sched/core.c'))?.uri;
+  assert(coreUri, 'core.c was not indexed');
   const definitions = await client.request('definitions', {
     query: 'task_struct',
     limit: 10,

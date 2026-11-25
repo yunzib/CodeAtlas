@@ -186,7 +186,7 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
       return [];
     }
     if (element.type === 'file') {
-      const symbols = await this.controller.getSymbolsByFile(element.file.uri);
+      const symbols = await this.controller.getSymbolsByFile(vscode.Uri.parse(element.file.uri));
       return this.groupByKind(element.file, symbols.slice(0, MAX_SYMBOLS_PER_FILE));
     }
     if (element.type === 'kind') {

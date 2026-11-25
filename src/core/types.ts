@@ -8,6 +8,23 @@
  * - 不包含运行时逻辑，不依赖 vscode。
  */
 
+/**
+ * 文件内位置，用于 include/module 跳转结果。
+ * A file location used by include/module resolution.
+ *
+ * 与 SymbolRecord 不同，它不要求目标已建立符号索引；`#include "x.h"` 可以
+ * 直接跳到尚未索引的头文件。
+ * Unlike SymbolRecord, the target need not be symbol-indexed.
+ */
+export interface SourceLocation {
+  /** 规范文件 URI / Canonical file URI. */
+  uri: string;
+  /** 行（0-based）/ 0-based line. */
+  line: number;
+  /** 列（0-based）/ 0-based character. */
+  character: number;
+}
+
 /** 符号种类 / Symbol kinds indexed by the extractor. */
 export type SymbolKind =
   | 'function'
@@ -52,6 +69,13 @@ export interface ExtractedSymbol {
   endLine: number;
   /** 名字结束列（0-based）/ Zero-based end column of the name token. */
   endCharacter: number;
+  /**
+   * 声明/定义整体结束行（0-based），用于判断光标位于哪个容器内。
+   * End line of the whole declaration/definition, used for enclosing-scope lookup.
+   */
+  rangeEndLine: number;
+  /** 整体结束列（0-based）/ End column of the whole declaration/definition. */
+  rangeEndCharacter: number;
   /** 外层命名空间/类作用域，不含自身名字 / Enclosing scope, excluding the symbol itself. */
   scope: string;
   /** C++20 模块名；非模块文件为空串 / Module name, empty for non-module files. */
@@ -121,6 +145,8 @@ export interface FileMeta {
  * L1 fields are carried through but not yet applied in stage one.
  */
 export interface IndexConfig {
+  /** 仅扫描这些工作区相对目录/文件；为空表示整个工作区 / Restrict workspace scanning; empty means all. */
+  include: string[];
   /** 排除 glob，相对工作区根目录 / Exclusion globs relative to each workspace root. */
   exclude: string[];
   /** 单文件大小上限（KB），超过则跳过 / Per-file size cap in KB. */
@@ -177,6 +203,17 @@ export interface SearchOptions {
   currentLine?: number;
   /** 仅在这些符号种类中查找；空数组表示不返回候选 / Restrict to these kinds; [] yields none. */
   kinds?: SymbolKind[];
+  /**
+   * 优先返回的符号种类；不匹配的候选仍保留，只在排序中靠后。
+   * Preferred kinds are ranked first but never remove candidates.
+   *
+   * 语法高亮的种类判断可能出错；硬过滤会让可跳转的符号直接消失，
+   * 因此这里只做排序偏好，把“宁可不跳”改成“宁可排后”。
+   * Token classification can be wrong, so this must not hard-filter.
+   */
+  preferredKinds?: SymbolKind[];
+  /** 光标前的限定作用域，例如 `Button` 或 `ui::Button` / Qualifier before the cursor. */
+  scope?: string;
 }
 
 /**

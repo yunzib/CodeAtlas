@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.3",
+  "version": "0.1.12",
   "publisher": "codeatlas",
   "license": "MIT",
   "engines": {
@@ -41,6 +41,16 @@
         "command": "codeatlas.moveToRightSide",
         "title": "CodeAtlas: Move Symbols to Right Side",
         "icon": "$(arrow-right)"
+      },
+      {
+        "command": "codeatlas.createProjectConfig",
+        "title": "CodeAtlas: Create Project Config",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "codeatlas.fullIndexMenu",
+        "title": "CodeAtlas: Start/Stop Full Index",
+        "icon": "$(play)"
       }
     ],
     "viewsContainers": {
@@ -63,7 +73,7 @@
     "viewsWelcome": [
       {
         "view": "codeatlas.symbols",
-        "contents": "No indexed symbols yet. Open a folder with C/C++ sources to build the index.\n[Open Folder](command:vscode.openFolder)\n[Search Symbols](command:codeatlas.openSearch)"
+        "contents": "No indexed symbols yet. Open a folder with C/C++ sources to build the index.\n[Open Folder](command:vscode.openFolder)\n[Create Project Config](command:codeatlas.createProjectConfig)\n[Search Symbols](command:codeatlas.openSearch)"
       }
     ],
     "menus": {
@@ -100,13 +110,28 @@
           },
           "default": [
             "**/.git/**",
+            "**/.svn/**",
+            "**/.hg/**",
             "**/node_modules/**",
             "**/build/**",
             "**/out/**",
             "**/dist/**",
-            "**/.vscode/**"
+            "**/cmake-build-*/**",
+            "**/.cache/**",
+            "**/.vscode/**",
+            "**/.vs/**",
+            "**/.idea/**",
+            "**/bazel-*/**"
           ],
           "description": "Glob patterns to exclude from indexing. / 不参与索引的 glob 模式。"
+        },
+        "codeatlas.index.include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Workspace-relative files/directories to index; empty means the whole workspace. / 仅索引这些工作区相对路径；为空表示整个工作区。"
         },
         "codeatlas.index.maxFileSizeKB": {
           "type": "number",

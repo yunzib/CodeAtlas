@@ -12,7 +12,7 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { canonicalFileUri } from './uri';
 import { CppParser } from './parser';
 import { extractSymbols } from './extractor';
 import { compileGlob, isExcluded, isSupportedSourceFile, scanFolders, ScannedFile } from './scanner';
@@ -27,6 +27,7 @@ import type {
   IndexerInitOptions,
   ModuleInfo,
   SearchOptions,
+  SourceLocation,
   SymbolRecord,
 } from './types';
 
@@ -50,6 +51,79 @@ interface FileIndexResult {
 }
 
 /**
+ * 增量保存防抖时间。
+ * Debounce before persisting a watcher-triggered update.
+ *
+ * sql.js 的 save() 必须导出整库；每保存一次文件就写一遍全库会让大工程
+ * 的内存和 IO 峰值成倍上升。2 秒足以合并连续保存，同时保证崩溃损失很小。
+ * Full-database exports are expensive; batching keeps memory peaks low.
+ */
+const INCREMENTAL_SAVE_DELAY_MS = 2000;
+
+/**
+ * 全量索引期间的落盘间隔。
+ * Flush interval during a full index.
+ *
+ * 每 50 个文件导出一次在 50 万符号以上会把索引时间翻倍；改为按时间节流，
+ * 崩溃时最多丢失约 15 秒的索引工作（可重建）。
+ * Time-based flushing caps memory spikes during large indexing runs.
+ */
+const FULL_INDEX_SAVE_INTERVAL_MS = 15_000;
+
+/** 模块接口扩展名 / Module interface extensions. */
+const MODULE_INTERFACE_PATTERN = /\.(cppm|ixx|mpp|ccm|cxxm)$/i;
+
+/** 模块实现扩展名；C 文件不支持模块，不参与 / Module implementation extensions. */
+const MODULE_IMPLEMENTATION_PATTERN = /\.(cpp|cc|cxx|c\+\+)$/i;
+
+/** 模块对端缓存有效期 / Module peer cache lifetime. */
+const MODULE_CACHE_TTL_MS = 5 * 60_000;
+
+/** 单个根目录扫描结果最多缓存的条目数 / Maximum files cached per scan root. */
+const SCAN_CACHE_MAX_FILES = 20_000;
+
+/**
+ * 对端发现时单次扫描的文件上限。
+ * Maximum files returned by an opportunistic peer scan.
+ *
+ * 推断出的项目根可能意外落在用户主目录；达到上限立即停止遍历，
+ * 宁可找不到对端，也不能让一次 F12 触发整盘扫描。
+ * Bounds opportunistic scans so a wrong inferred root cannot walk the whole disk.
+ */
+const PEER_SCAN_FILE_LIMIT = 30_000;
+
+/** 单次模块补齐最多索引的文件数 / Maximum peer files indexed per call. */
+const MODULE_PEER_INDEX_LIMIT = 40;
+
+/** 构建模块映射时最多读取的接口文件数 / Maximum module interfaces read per scan. */
+const MODULE_INTERFACE_SCAN_LIMIT = 2_000;
+
+/** 构建模块映射时最多读取的实现文件数 / Maximum implementation headers read per scan. */
+const MODULE_IMPLEMENTATION_SCAN_LIMIT = 2_000;
+
+/**
+ * 读取模块声明的头部字节数。
+ * Header bytes read to find a module declaration.
+ *
+ * 实现文件可能先有 `module;` 全局片段和大量 include，16 KiB 覆盖常见写法，
+ * 又不会让 2000 个实现文件的扫描产生过大 I/O。
+ * 16 KiB covers global module fragments and include blocks without huge I/O.
+ */
+const MODULE_HEAD_BYTES = 16_384;
+
+/** 推断项目根时向上查找的层数上限 / Maximum parent levels searched for a project marker. */
+const PROJECT_ROOT_MAX_DEPTH = 12;
+
+/** 项目根标记目录 / Project root marker directories. */
+const PROJECT_ROOT_MARKERS = ['.git', '.hg', '.svn', '.vscode'];
+
+/** 模块对端：接口文件与同名实现/头文件 / Module peers: interface plus same-stem files. */
+interface ModulePeerEntry {
+  interfacePath: string;
+  peers: string[];
+}
+
+/**
  * 索引服务：所有索引任务在单条 Promise 队列上串行执行。
  * Indexer service that serializes all indexing work on one promise queue.
  *
@@ -64,10 +138,24 @@ export class IndexerService {
   private config: IndexConfig;
   private excludeMatchers: RegExp[];
   private stopped = false;
+  /** 当前全量索引运行 id；Stop 时递增可取消已排队/运行中的任务 / Run id used for cancellation. */
+  private runId = 0;
   /** 串行队列尾部；每个任务都挂在这里，保证不会并发 / Tail of the serial task queue. */
   private tail: Promise<void> = Promise.resolve();
   /** 上次状态上报时间，用于节流 / Last status emission, used for throttling. */
   private lastStatusAt = 0;
+  /** 是否有尚未落盘的索引变更 / Whether the database has unsaved changes. */
+  private saveDirty = false;
+  /** 增量落盘防抖定时器 / Debounce timer for incremental saves. */
+  private saveTimer: NodeJS.Timeout | undefined;
+  /** 上次落盘时间，用于全量索引期间的节流 / Last flush time, used during full indexing. */
+  private lastSaveAt = 0;
+  /** 正在执行的落盘任务，避免两个 export 同时写同一个临时文件 / In-flight save. */
+  private saveInFlight: Promise<void> | undefined;
+  /** 按根目录缓存的扫描结果 / Scanned files cached per root. */
+  private readonly rootScans = new Map<string, { at: number; files: ScannedFile[] }>();
+  /** 模块名到接口/对端文件的映射缓存 / Module-name to interface/peer map cache. */
+  private readonly moduleMaps = new Map<string, { at: number; modules: Map<string, ModulePeerEntry> }>();
 
   /**
    * 创建索引服务。
@@ -76,18 +164,18 @@ export class IndexerService {
    * @param options 工作区、缓存目录、WASM 目录、配置与状态回调 / Workspace, paths, config, status hook.
    */
   constructor(private readonly options: IndexerOptions) {
-    this.config = options.config;
+    this.config = normalizeConfig(options.config);
     // 预先编译排除规则：文件监听会高频触发，每次重新编译正则代价过高。
-    this.excludeMatchers = options.config.exclude.map(compileGlob);
+    this.excludeMatchers = this.config.exclude.map(compileGlob);
   }
 
   /**
-   * 初始化解析器与数据库，并在后台启动首次索引。
-   * Initialize the parser and database, then start the first index in the background.
+   * 初始化解析器与数据库。
+   * Initialize the parser and database.
    *
-   * 首次索引在后台执行而不是 await：扩展激活和状态栏必须立刻可用，
-   * 索引期间搜索会看到逐步增长的部分结果，这是可接受的降级。
-   * The first index runs in the background so activation is never blocked.
+   * 默认不启动全量扫描：打开的文件通过文件监听/打开事件增量索引，
+   * 用户可在状态栏显式启动全量索引。这样大仓库激活时不会立刻占满 IO。
+   * No full scan by default; opened/changed files are indexed incrementally.
    *
    * @throws 当 WASM 或数据库初始化失败时抛出 / If WASM/database init fails.
    */
@@ -104,33 +192,34 @@ export class IndexerService {
     });
 
     if (this.options.folders.length === 0) {
+      // 没有 workspace folder 时仍索引打开的单个文件，并按模块名/同名文件
+      // 向上推断项目根、补齐 .cppm/.cpp 对端；因此不再标记为完全 disabled。
       this.emit(
         {
-          phase: 'disabled',
+          phase: 'idle',
           totalFiles: 0,
           processedFiles: 0,
           indexedFiles: 0,
           symbols: 0,
-          message: 'No workspace folder; syntax features only.',
+          message: 'No workspace folder; opened files and their module peers are indexed.',
         },
         true,
       );
       return;
     }
 
-    void this.enqueue(() => this.fullIndex(false)).catch((error) => {
-      this.emit(
-        {
-          phase: 'error',
-          totalFiles: 0,
-          processedFiles: 0,
-          indexedFiles: 0,
-          symbols: 0,
-          message: error instanceof Error ? error.message : String(error),
-        },
-        true,
-      );
-    });
+    const stats = this.store.stats();
+    this.emit(
+      {
+        phase: 'idle',
+        totalFiles: 0,
+        processedFiles: 0,
+        indexedFiles: stats.files,
+        symbols: stats.symbols,
+        message: 'Open a file to index it, or start a full index from the status bar.',
+      },
+      true,
+    );
   }
 
   /** 等待当前队列中的索引任务完成；测试与关闭流程使用 / Wait for queued work; used by tests and shutdown. */
@@ -139,30 +228,92 @@ export class IndexerService {
   }
 
   /**
-   * 强制或增量重扫工作区。
-   * Rescan the workspace, optionally forcing all files.
+   * 启动全量索引。
+   * Start a full workspace index.
    *
-   * @param force 为 true 时忽略 mtime/size，重解析全部文件 / Re-parse everything when true.
+   * 每次启动分配新的 runId；停止时递增 runId，可让已排队或运行中的任务在下一次检查点退出。
+   * Each run gets an id; stopping increments it so queued/running work exits at the next checkpoint.
+   *
+   * 默认增量：mtime/size 未变的文件直接跳过。用户手动重扫时没有必要
+   * 重新解析整个工作区；只有配置变化才需要 force=true。
+   * Incremental by default; only configuration changes force a full reparse.
+   *
+   * @param force 为 true 时忽略 mtime/size / Re-parse everything when true.
    * @returns 扫描与索引完成后 resolve / Resolves after the pass completes.
    */
+  startFullIndex(force = false): Promise<void> {
+    const runId = ++this.runId;
+    return this.enqueue(() => this.fullIndex(force, runId));
+  }
+
+  /**
+   * 停止全量索引。
+   * Stop the full index.
+   *
+   * 只设置取消标记并立即上报 stopped；当前文件解析完成后在下一个检查点退出，
+   * 不会强杀 Tree-sitter 或中断数据库事务。
+   * Sets a cancellation id and reports stopped; exits at the next safe checkpoint.
+   */
+  stopFullIndex(): void {
+    this.runId++;
+    const stats = this.stats();
+    this.emit(
+      {
+        phase: 'ready',
+        totalFiles: 0,
+        processedFiles: 0,
+        indexedFiles: stats.files,
+        symbols: stats.symbols,
+        message: 'Full index stopped.',
+      },
+      true,
+    );
+  }
+
+  /**
+   * 兼容旧调用：reindex 等同于启动全量索引。
+   * Backward-compatible alias for starting a full index.
+   *
+   * @param force 是否强制重解析 / Whether to force re-parsing.
+   * @returns 完成后 resolve / Resolves when done.
+   */
   reindex(force = true): Promise<void> {
-    return this.enqueue(() => this.fullIndex(force));
+    return this.startFullIndex(force);
   }
 
   /**
    * 索引单个脏文件。
    * Index a single dirty file.
    *
-   * 文件监听事件会立即落盘：用户刚保存的文件必须能被搜索到，
-   * 即使随后扩展宿主崩溃，也不应丢失这次更新。
-   * Saves immediately so a just-saved file survives a host crash.
+   * 写入内存索引是同步完成的，查询立即可见；磁盘落盘做 2 秒防抖，
+   * 避免每次保存都导出整个数据库。扩展关闭时会强制 flush。
+   * The in-memory index is updated immediately; disk persistence is debounced.
    *
    * @param filePath 源文件绝对路径 / Absolute source path.
    */
   indexFile(filePath: string): Promise<void> {
     return this.enqueue(async () => {
-      await this.indexOne(filePath);
-      await this.store?.save();
+      const uri = canonicalFileUri(filePath);
+      const knownFile = this.store?.getFile(uri) !== undefined;
+      if (MODULE_INTERFACE_PATTERN.test(filePath)) {
+        // 接口内容可能改变模块名，映射必须重读。
+        this.moduleMaps.clear();
+      }
+      const result = await this.indexOne(filePath);
+      if (result.indexed) {
+        const context = this.store?.getFileContext(uri);
+        if (context?.moduleName) {
+          // 新文件不在缓存的扫描结果里；清掉后才能被模块对端发现。
+          if (!knownFile) {
+            this.rootScans.clear();
+            this.moduleMaps.clear();
+          }
+        }
+        // 只打开 button.cpp 时，button.cppm 可能从未被索引；
+        // 按模块名/同名文件补齐对端，跨目录（modules/ 与 src/）同样成立。
+        await this.indexModulePeers(filePath);
+      }
+      this.scheduleSave();
       this.emitCurrent('ready');
     });
   }
@@ -175,8 +326,12 @@ export class IndexerService {
    */
   removeFile(filePath: string): Promise<void> {
     return this.enqueue(async () => {
-      this.store?.removeFile(toUri(filePath));
-      await this.store?.save();
+      // 删除后扫描缓存仍会列出该路径；模块映射可能指向不存在的对端。
+      this.rootScans.clear();
+      this.moduleMaps.clear();
+      this.store?.removeFile(canonicalFileUri(filePath));
+      this.saveDirty = true;
+      this.scheduleSave();
       this.emitCurrent('ready');
     });
   }
@@ -191,8 +346,11 @@ export class IndexerService {
    * @param config 新的索引配置 / New index configuration.
    */
   updateConfig(config: IndexConfig): void {
-    this.config = config;
-    this.excludeMatchers = config.exclude.map(compileGlob);
+    this.config = normalizeConfig(config);
+    this.excludeMatchers = this.config.exclude.map(compileGlob);
+    // 扫描根、排除规则或 includePaths 变化后，旧的对端缓存不再可信。
+    this.rootScans.clear();
+    this.moduleMaps.clear();
   }
 
   /**
@@ -259,9 +417,61 @@ export class IndexerService {
     };
   }
 
-  /** 落盘 / Flush the database to disk. */
+  /**
+   * 立即落盘并清除待保存标记。
+   * Flush the database now and clear the dirty flag.
+   *
+   * @throws 当写入数据库文件失败时抛出 / If writing the database file fails.
+   */
   async flush(): Promise<void> {
-    await this.store?.save();
+    this.cancelScheduledSave();
+    this.saveDirty = false;
+    this.lastSaveAt = Date.now();
+    const store = this.store;
+    if (!store) {
+      return;
+    }
+    // 防抖定时器与全量索引的定期落盘可能同时触发；save() 使用固定 .tmp 文件名，
+    // 并发写会互相覆盖。这里串行化，并保证等待后仍会写入最新状态。
+    if (this.saveInFlight) {
+      await this.saveInFlight.catch(() => undefined);
+    }
+    const task = store.save();
+    this.saveInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (this.saveInFlight === task) {
+        this.saveInFlight = undefined;
+      }
+    }
+  }
+
+  /**
+   * 安排一次防抖落盘。
+   * Schedule a debounced save.
+   *
+   * 已有一个待执行的定时器时不再重复安排，避免连续保存产生多次全库导出。
+   * Only one timer is kept, so bursts collapse into a single export.
+   */
+  private scheduleSave(): void {
+    this.saveDirty = true;
+    if (this.saveTimer) {
+      return;
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      void this.flush().catch(() => undefined);
+    }, INCREMENTAL_SAVE_DELAY_MS);
+  }
+
+  /** 取消尚未触发的防抖落盘 / Cancel a pending debounced save. */
+  private cancelScheduledSave(): void {
+    if (!this.saveTimer) {
+      return;
+    }
+    clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
   }
 
   /**
@@ -314,6 +524,163 @@ export class IndexerService {
   }
 
   /**
+   * 解析 include 目标并返回可跳转位置。
+   * Resolve an include target to a navigable location.
+   *
+   * 解析顺序：当前文件目录（引号 include 优先）→ 工作区/includePaths →
+   * 当前文件祖先目录（最多 6 层）→ 已索引文件路径后缀。
+   * 找到后立即返回位置；若目标尚未索引，后台补索引，不阻塞 Ctrl+Click。
+   * Quoted includes try the current directory first; unindexed targets are indexed in the background.
+   *
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param name include 目标原文 / Raw include target.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @returns 规范 URI 与起始位置；无法解析时为 undefined / Target location, or undefined.
+   */
+  async resolveInclude(filePath: string, name: string, quoted: boolean): Promise<SourceLocation | undefined> {
+    const target = name.trim();
+    if (!target) {
+      return undefined;
+    }
+    const candidates = new Set<string>();
+    if (path.isAbsolute(target)) {
+      candidates.add(path.normalize(target));
+    }
+    const relative = path.resolve(path.dirname(filePath), target);
+    if (quoted) {
+      candidates.add(relative);
+    }
+    for (const root of this.scanRoots()) {
+      candidates.add(path.resolve(root, target));
+    }
+    const inferred = await inferProjectRoot(filePath);
+    if (inferred) {
+      candidates.add(path.resolve(inferred, target));
+    }
+    if (!quoted) {
+      // 尖括号按 includePaths 优先；最后仍试当前目录，兼容零配置工程的相对写法。
+      candidates.add(relative);
+    }
+
+    // 祖先目录：覆盖 `src/`、`include/` 这类未写入 includePaths 的子根。
+    let ancestor = path.dirname(path.dirname(path.resolve(filePath)));
+    for (let depth = 0; depth < 6; depth++) {
+      candidates.add(path.resolve(ancestor, target));
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        break;
+      }
+      ancestor = parent;
+    }
+
+    for (const candidate of candidates) {
+      if (await isFile(candidate)) {
+        return this.locationForFile(candidate);
+      }
+    }
+    // 磁盘解析失败时，用索引中的路径后缀兜底。
+    const indexed = this.store?.findFileByPathSuffix(target);
+    if (indexed) {
+      return { uri: indexed.uri, line: 0, character: 0 };
+    }
+    // 引号 include 允许按文件名在工作区内搜索：`"quickjs.h"` 常位于
+    // third_party/quickjs/ 这类未写入 includePaths 的目录。
+    // 尖括号 include 不做这种兜底，避免把 `<stdio.h>` 解析到 vendored 头文件。
+    if (!quoted) {
+      return undefined;
+    }
+    const scanned = await this.findScannedFileBySuffix(filePath, target);
+    return scanned ? this.locationForFile(scanned) : undefined;
+  }
+
+  /**
+   * 在已扫描的工作区文件中按后缀查找 include 目标。
+   * Find an include target by suffix among scanned workspace files.
+   *
+   * 只用于引号 include 的兜底；依赖扫描缓存（5 分钟）避免每次 Ctrl+Click 都遍历。
+   * Quoted-include fallback only, backed by the five-minute scan cache.
+   *
+   * @param currentPath 当前文件路径，用于确定项目根 / Current file used to find roots.
+   * @param target include 目标 / Include target.
+   * @returns 最短匹配文件路径 / Shortest matching file path, or undefined.
+   */
+  private async findScannedFileBySuffix(currentPath: string, target: string): Promise<string | undefined> {
+    if (target.includes('..')) {
+      return undefined;
+    }
+    const roots = await this.relatedRoots(currentPath);
+    if (roots.length === 0) {
+      return undefined;
+    }
+    const files = await this.scanRootsCached(roots);
+    const suffix = `/${target.replace(/\\/g, '/').replace(/^\.?\//, '')}`;
+    const normalizedSuffix = process.platform === 'win32' ? suffix.toLowerCase() : suffix;
+    const matches = files.filter((file) => {
+      const normalized = file.path.replace(/\\/g, '/');
+      return (process.platform === 'win32' ? normalized.toLowerCase() : normalized).endsWith(
+        normalizedSuffix,
+      );
+    });
+    matches.sort((left, right) => left.path.length - right.path.length);
+    return matches[0]?.path;
+  }
+
+  /**
+   * 解析 import / module 声明中的模块名。
+   * Resolve an imported or declared module name.
+   *
+   * 先查已索引模块文件；未索引时按模块名映射查找并后台补索引。
+   * `std`、头文件 import 与未知模块返回 undefined，避免落到普通符号查询造成误跳。
+   * Returns undefined for std/header/unknown modules so the caller does not fall back to symbol search.
+   *
+   * @param name 完整模块名 / Full module name.
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @returns 模块接口/实现对端位置；无法解析时为 undefined / Module target, or undefined.
+   */
+  async resolveModule(name: string, filePath: string): Promise<SourceLocation | undefined> {
+    const moduleName = name.trim();
+    if (!isProjectModuleName(moduleName)) {
+      return undefined;
+    }
+    const currentUri = canonicalFileUri(filePath);
+    const info = this.store?.getModuleInfo(moduleName);
+    const chosen = chooseModuleTarget(info?.files ?? [], currentUri);
+    if (chosen) {
+      return { uri: chosen.uri, line: 0, character: 0 };
+    }
+
+    const roots = await this.relatedRoots(filePath);
+    if (roots.length === 0) {
+      return undefined;
+    }
+    const modules = await this.moduleFileMap(roots);
+    const entry = modules?.get(moduleName);
+    if (!entry) {
+      return undefined;
+    }
+    const candidate = [entry.interfacePath, ...entry.peers].find(
+      (candidatePath) => canonicalFileUri(candidatePath) !== currentUri,
+    );
+    return candidate ? this.locationForFile(candidate) : undefined;
+  }
+
+  /**
+   * 文件路径转可跳转位置；未索引时后台补索引。
+   * Convert a file path to a location, indexing it in the background when needed.
+   *
+   * @param filePath 目标文件绝对路径 / Target absolute file path.
+   * @returns 规范 URI 与文件起始位置 / Canonical URI and start position.
+   */
+  private locationForFile(filePath: string): SourceLocation {
+    const uri = canonicalFileUri(filePath);
+    if (!this.store?.getFile(uri)) {
+      // 不 await：Ctrl+Click 应先打开文件，符号索引可以稍后完成。
+      void this.indexFile(filePath).catch(() => undefined);
+    }
+    return { uri, line: 0, character: 0 };
+  }
+
+  /**
    * 停止服务并释放资源。
    * Stop the service and release resources.
    *
@@ -323,8 +690,9 @@ export class IndexerService {
    */
   async dispose(): Promise<void> {
     this.stopped = true;
+    this.cancelScheduledSave();
     await this.tail.catch(() => undefined);
-    await this.store?.save().catch(() => undefined);
+    await this.flush().catch(() => undefined);
     this.parser?.dispose();
     this.store?.close();
     this.parser = undefined;
@@ -340,13 +708,17 @@ export class IndexerService {
    * A failed scan keeps the old index; both size and mtime must match to skip a file.
    *
    * @param force 为 true 时忽略增量判定 / Ignore incremental checks when true.
+   * @param runId 本次运行 id，用于取消 / Run id used for cancellation.
    */
-  private async fullIndex(force: boolean): Promise<void> {
+  private async fullIndex(force: boolean, runId: number): Promise<void> {
     const store = this.store;
     const parser = this.parser;
-    if (!store || !parser || this.stopped) {
+    if (!store || !parser || this.stopped || runId !== this.runId) {
       return;
     }
+    // 全量扫描会重新发现文件；旧的对端/模块映射可能已过期。
+    this.rootScans.clear();
+    this.moduleMaps.clear();
 
     const scanStarted = Date.now();
     // 扫描阶段只取一次统计；循环内不再执行 COUNT(*)，否则大库会被拖垮。
@@ -365,10 +737,28 @@ export class IndexerService {
 
     let scanned: ScannedFile[];
     try {
-      scanned = await scanFolders(this.scanRoots(), {
+      const roots = await this.fullIndexRoots(store);
+      if (roots.length === 0) {
+        // 单文件模式且没有可推断的项目根：绝不能用一个空扫描去删除已有索引。
+        this.emit(
+          {
+            phase: 'ready',
+            totalFiles: 0,
+            processedFiles: 0,
+            indexedFiles: initialStats.files,
+            symbols: initialStats.symbols,
+            message: 'No workspace folder; open a C/C++ file to build an index.',
+          },
+          true,
+        );
+        return;
+      }
+      const discovered = await scanFolders(roots, {
         excludePatterns: this.config.exclude,
         maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
       });
+      // include 是工作区相对范围；includePaths 的外部文件不受它限制。
+      scanned = discovered.filter((file) => this.isIncluded(file.path));
     } catch (error) {
       // 扫描失败不清空旧索引：错误状态下仍应能搜索上一次的索引结果。
       this.emit(
@@ -385,13 +775,18 @@ export class IndexerService {
       return;
     }
 
+    if (this.stopped || runId !== this.runId) {
+      return;
+    }
+
     const existing = new Map(store.listFiles().map((file) => [file.uri, file]));
-    const scannedUris = new Set(scanned.map((file) => toUri(file.path)));
+    const scannedUris = new Set(scanned.map((file) => canonicalFileUri(file.path)));
 
     // 删除已不存在的文件，避免跳转到已被删除的路径。
     for (const record of existing.values()) {
       if (!scannedUris.has(record.uri)) {
         store.removeFile(record.uri);
+        this.saveDirty = true;
         existing.delete(record.uri);
       }
     }
@@ -403,15 +798,22 @@ export class IndexerService {
     let processed = 0;
     let indexed = 0;
     let lastError = '';
+    let stoppedEarly = false;
     const total = scanned.length;
     const scanMs = Date.now() - scanStarted;
+    // 以扫描完成时刻为落盘节流基准，避免第一个文件就触发一次全库导出。
+    this.lastSaveAt = Date.now();
 
     for (const file of scanned) {
       if (this.stopped) {
         return;
       }
+      if (runId !== this.runId) {
+        stoppedEarly = true;
+        break;
+      }
       processed++;
-      const uri = toUri(file.path);
+      const uri = canonicalFileUri(file.path);
       const previous = existing.get(uri);
       const unchanged =
         !force &&
@@ -434,6 +836,7 @@ export class IndexerService {
           } else if (previous) {
             // 文件已变成二进制或被大小上限排除：保留旧记录会让跳转指向失效内容。
             store.removeFile(uri);
+            this.saveDirty = true;
             existing.delete(uri);
             dbFiles--;
             dbSymbols -= previous.symbolCount;
@@ -453,15 +856,20 @@ export class IndexerService {
         message: lastError || `Indexed ${indexed} file(s)`,
       });
 
-      // 定期落盘把内存导出成本分摊开；每 50 个已解析文件一次，
-      // 而不是每个文件一次，避免大库索引被 sql.js 的全量 export 拖慢。
-      if (indexed > 0 && indexed % 50 === 0) {
-        await store.save();
+      // 按时间而不是按文件数落盘：每次 save() 都会导出整库，
+      // 文件数阈值在符号量大的工程里会制造频繁的全库复制和内存峰值。
+      if (this.saveDirty && Date.now() - this.lastSaveAt >= FULL_INDEX_SAVE_INTERVAL_MS) {
+        await this.flush();
       }
     }
 
-    await store.save();
+    // 合并 FTS 段并落盘；全量索引完成后只做一次。
+    store.optimize();
+    await this.flush();
     const finalStats = store.stats();
+    const summary = stoppedEarly
+      ? `Full index stopped after ${processed}/${total} files (indexed ${indexed})`
+      : `Ready in ${Date.now() - scanStarted} ms (scan ${scanMs} ms, indexed ${indexed})${lastError ? `; ${lastError}` : ''}`;
     this.emit(
       {
         phase: 'ready',
@@ -469,7 +877,7 @@ export class IndexerService {
         processedFiles: processed,
         indexedFiles: finalStats.files,
         symbols: finalStats.symbols,
-        message: `Ready in ${Date.now() - scanStarted} ms (scan ${scanMs} ms, indexed ${indexed})${lastError ? `; ${lastError}` : ''}`,
+        message: summary,
       },
       true,
     );
@@ -490,7 +898,7 @@ export class IndexerService {
   private async indexOne(filePath: string): Promise<FileIndexResult> {
     const store = this.store;
     const parser = this.parser;
-    if (!store || !parser || !isSupportedSourceFile(filePath) || this.isIgnoredPath(filePath)) {
+    if (!store || !parser || !isSupportedSourceFile(filePath) || this.isIgnoredPath(filePath) || !this.isIncluded(filePath)) {
       return { indexed: false, symbols: 0 };
     }
 
@@ -509,7 +917,7 @@ export class IndexerService {
     }
 
     const source = decodeSource(buffer);
-    const uri = toUri(filePath);
+    const uri = canonicalFileUri(filePath);
     const tree = parser.parse(source);
     try {
       const result = extractSymbols(tree, uri, this.config.defines);
@@ -524,10 +932,273 @@ export class IndexerService {
         parseErrors: result.parseErrors,
       };
       store.upsertFile(meta, result.symbols);
+      this.saveDirty = true;
       return { indexed: true, symbols: result.symbols.length };
     } finally {
       tree.delete();
     }
+  }
+
+  /**
+   * 补齐当前文件的模块对端。
+   * Index module peers of the just-indexed file.
+   *
+   * 模块工程通常把接口放在 `modules/`、实现放在 `src/`，两者共享模块名。
+   * 只打开其中一份时，另一份从未进入索引，跨目录跳转就会失败。
+   * 这里按“模块名 → 接口 + 同名文件”建立映射，只补缺失文件；
+   * 同时把当前文件 import 的项目模块纳入，让基类/类型跳转可用。
+   * 不扫描、也不索引 third_party 中的非模块文件。
+   * Peers are matched by module name and same stem, so `modules/x.cppm`
+   * and `src/x.cpp` pair even when they live in different directories.
+   */
+  private async indexModulePeers(filePath: string): Promise<void> {
+    const store = this.store;
+    if (!store) {
+      return;
+    }
+    const uri = canonicalFileUri(filePath);
+    const context = store.getFileContext(uri);
+    if (!context.moduleName && context.imports.length === 0) {
+      return;
+    }
+    const projectImports = context.imports.filter(isProjectModuleName);
+    const needsPeers =
+      (context.moduleName !== '' && !store.hasOtherFileWithModule(context.moduleName, uri)) ||
+      projectImports.some((name) => !store.hasOtherFileWithModule(name, ''));
+    if (!needsPeers) {
+      return;
+    }
+
+    const roots = await this.relatedRoots(filePath);
+    if (roots.length === 0) {
+      return;
+    }
+    const modules = await this.moduleFileMap(roots);
+    if (!modules) {
+      // 没有项目根/模块接口时，退化为同目录同名文件。
+      await this.indexSameStemPeer(filePath, uri);
+      return;
+    }
+
+    let budget = MODULE_PEER_INDEX_LIMIT;
+    const queue: Array<{ name: string; depth: number }> = [];
+    if (context.moduleName) {
+      queue.push({ name: context.moduleName, depth: 0 });
+    }
+    for (const name of projectImports) {
+      queue.push({ name, depth: 0 });
+    }
+    const visited = new Set<string>();
+
+    while (queue.length > 0 && budget > 0) {
+      const current = queue.shift()!;
+      if (!current.name || visited.has(current.name)) {
+        continue;
+      }
+      visited.add(current.name);
+      const entry = modules.get(current.name);
+      if (!entry) {
+        continue;
+      }
+      for (const candidate of [entry.interfacePath, ...entry.peers]) {
+        if (budget <= 0) {
+          break;
+        }
+        const peerUri = canonicalFileUri(candidate);
+        if (peerUri === uri || store.getFile(peerUri)) {
+          continue;
+        }
+        try {
+          const result = await this.indexOne(candidate);
+          if (!result.indexed) {
+            continue;
+          }
+          budget--;
+          // 只沿直接 import 深入一层：足够覆盖基类/核心类型，又不会把整库拉进来。
+          if (current.depth < 1) {
+            for (const imported of store.getFileContext(peerUri).imports.filter(isProjectModuleName)) {
+              queue.push({ name: imported, depth: current.depth + 1 });
+            }
+          }
+        } catch {
+          // 单个对端失败不影响已完成的当前文件索引。
+        }
+      }
+    }
+  }
+
+  /**
+   * 同目录同名文件补齐。
+   * Index same-stem files in the same directory.
+   *
+   * 无项目根标记时的兜底：不递归扫描，避免单文件模式打开一个文件就遍历整块磁盘。
+   * Fallback for single-file mode without a project marker.
+   */
+  private async indexSameStemPeer(filePath: string, uri: string): Promise<void> {
+    const directory = path.dirname(filePath);
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await fs.readdir(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const stem = comparableStem(filePath);
+    let budget = 8;
+    for (const entry of entries) {
+      if (budget <= 0) {
+        break;
+      }
+      if (!entry.isFile() || !isSupportedSourceFile(entry.name) || comparableStem(entry.name) !== stem) {
+        continue;
+      }
+      const candidate = path.join(directory, entry.name);
+      const candidateUri = canonicalFileUri(candidate);
+      if (candidateUri === uri || this.store?.getFile(candidateUri)) {
+        continue;
+      }
+      try {
+        const result = await this.indexOne(candidate);
+        if (result.indexed) {
+          budget--;
+        }
+      } catch {
+        // 跳过无法解析的同名文件。
+      }
+    }
+  }
+
+  /**
+   * 计算对端搜索根目录。
+   * Resolve roots used for module peer discovery.
+   *
+   * 工作区、includePaths 与从当前文件向上推断的项目根合并去重；
+   * 没有工作区时，后者让 `C:/proj/src/x.cpp` 仍能找到 `C:/proj/modules/x.cppm`。
+   * Workspace roots, includePaths, and an inferred project root are merged.
+   */
+  private async relatedRoots(filePath: string): Promise<string[]> {
+    const roots = new Set(this.scanRoots().map((root) => path.resolve(root)));
+    const inferred = await inferProjectRoot(filePath);
+    if (inferred) {
+      roots.add(inferred);
+    }
+    if (roots.size === 0) {
+      roots.add(path.dirname(path.resolve(filePath)));
+    }
+    return removeNestedRoots([...roots]);
+  }
+
+  /** 扫描多个根目录并复用单根缓存 / Scan roots with per-root caching. */
+  private async scanRootsCached(roots: string[]): Promise<ScannedFile[]> {
+    const files: ScannedFile[] = [];
+    for (const root of roots) {
+      files.push(...(await this.scanRootCached(root)));
+    }
+    return files;
+  }
+
+  /** 扫描单个根目录并缓存元数据 / Scan one root and cache its metadata. */
+  private async scanRootCached(root: string): Promise<ScannedFile[]> {
+    const key = path.resolve(root);
+    const now = Date.now();
+    const cached = this.rootScans.get(key);
+    if (cached && now - cached.at < MODULE_CACHE_TTL_MS) {
+      return cached.files;
+    }
+    let files: ScannedFile[];
+    try {
+      files = await scanFolders([key], {
+        excludePatterns: this.config.exclude,
+        maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
+        maxFiles: PEER_SCAN_FILE_LIMIT,
+      });
+    } catch {
+      return [];
+    }
+    if (files.length <= SCAN_CACHE_MAX_FILES) {
+      this.rootScans.set(key, { at: now, files });
+    }
+    return files;
+  }
+
+  /**
+   * 构建模块名到接口/对端文件的映射。
+   * Build a module-name to interface/peer map.
+   *
+   * 只读取模块接口与 `.cpp/.cc/.cxx` 的头部（16 KiB），不解析全文；
+   * 同名对端由文件主干推导，不同名实现由头部模块名挂接。
+   * Only bounded headers are read; same-stem peers and differently named
+   * implementation units are both attached to their module name.
+   *
+   * @param roots 搜索根目录 / Scan roots.
+   * @returns 模块映射；没有接口文件时为 undefined / Map, or undefined.
+   */
+  private async moduleFileMap(roots: string[]): Promise<Map<string, ModulePeerEntry> | undefined> {
+    const key = roots.join('|');
+    const now = Date.now();
+    const cached = this.moduleMaps.get(key);
+    if (cached && now - cached.at < MODULE_CACHE_TTL_MS) {
+      return cached.modules;
+    }
+
+    const files = await this.scanRootsCached(roots);
+    const interfaces = files
+      .filter((file) => MODULE_INTERFACE_PATTERN.test(file.path))
+      .slice(0, MODULE_INTERFACE_SCAN_LIMIT);
+
+    // 同名文件索引：`modules/element/button.cppm` ↔ `src/element/button.cpp`。
+    const byStem = new Map<string, string[]>();
+    for (const file of files) {
+      const stem = comparableStem(file.path);
+      const bucket = byStem.get(stem) ?? [];
+      bucket.push(file.path);
+      byStem.set(stem, bucket);
+    }
+
+    const modules = new Map<string, ModulePeerEntry>();
+    for (const file of interfaces) {
+      const moduleName = await readModuleName(file.path);
+      if (!moduleName || modules.has(moduleName)) {
+        continue;
+      }
+      const peers = (byStem.get(comparableStem(file.path)) ?? []).filter(
+        (candidate) => candidate !== file.path && !MODULE_INTERFACE_PATTERN.test(candidate),
+      );
+      modules.set(moduleName, { interfacePath: file.path, peers: peers.slice(0, 8) });
+    }
+
+    // 实现文件不一定与接口同名（如 text_face.cppm ↔ text_face_ft.cpp）。
+    // 只读取 .cpp/.cc/.cxx 的头部匹配模块名，把不同名的实现也挂到同一模块。
+    // 若接口本身使用 .cpp 扩展名，也会在这里补出模块映射。
+    // Different-named implementation units are attached by module name.
+    const implementations = files
+      .filter((file) => MODULE_IMPLEMENTATION_PATTERN.test(file.path))
+      .slice(0, MODULE_IMPLEMENTATION_SCAN_LIMIT);
+    for (const file of implementations) {
+      const moduleName = await readModuleName(file.path);
+      if (!moduleName) {
+        continue;
+      }
+      let entry = modules.get(moduleName);
+      if (!entry) {
+        entry = { interfacePath: file.path, peers: [] };
+        modules.set(moduleName, entry);
+        continue;
+      }
+      if (entry.interfacePath === file.path || entry.peers.includes(file.path)) {
+        continue;
+      }
+      if (entry.peers.length < 8) {
+        entry.peers.push(file.path);
+      }
+    }
+    if (modules.size === 0) {
+      return undefined;
+    }
+    // 大根目录不缓存模块映射，避免 20 万文件时长期驻留内存。
+    if (files.length <= SCAN_CACHE_MAX_FILES) {
+      this.moduleMaps.set(key, { at: now, modules });
+    }
+    return modules;
   }
 
   /** 立即上报当前状态 / Emit the current status immediately. */
@@ -586,6 +1257,69 @@ export class IndexerService {
   }
 
   /**
+   * 计算全量索引的扫描根。
+   * Resolve scan roots for a full index.
+   *
+   * 有工作区时使用工作区 + includePaths；没有工作区时，从已索引文件反推项目根，
+   * 让单文件模式下的“开始全量索引”可用，同时避免空扫描把已有索引删光。
+   * Without a workspace, roots are inferred from already indexed files.
+   *
+   * @param store 当前索引库 / Current store.
+   * @returns 去重后的扫描根；无法推断时为空 / De-duplicated roots, empty when unknown.
+   */
+  private async fullIndexRoots(store: SqliteStore): Promise<string[]> {
+    const roots = new Set(this.scanRoots().map((root) => path.resolve(root)));
+    if (roots.size === 0) {
+      for (const file of store.listFiles()) {
+        const root = await inferProjectRoot(file.path);
+        // 全量索引没有文件数上限；只有 VCS 标记或 modules/ + src 布局才可信，
+        // 避免把用户主目录（只有 `.vscode`）当成项目根整盘扫描。
+        if (root && (await isPlausibleProjectRoot(root))) {
+          roots.add(root);
+        }
+      }
+    }
+    return removeNestedRoots([...roots]);
+  }
+
+  /**
+   * 判断文件是否落在 include 限制内。
+   * Whether a file is inside the configured include scope.
+   *
+   * 空 include 表示整个工作区；工作区外的 includePaths 文件始终允许。
+   * 使用工作区相对路径比较，Windows 下忽略大小写。
+   * Empty include means all workspace files; external includePaths are always allowed.
+   *
+   * @param filePath 绝对文件路径 / Absolute file path.
+   * @returns 是否允许索引 / Whether the file may be indexed.
+   */
+  private isIncluded(filePath: string): boolean {
+    if (this.config.include.length === 0) {
+      return true;
+    }
+    for (const folder of this.options.folders) {
+      const relative = path.relative(folder, filePath);
+      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        continue;
+      }
+      const normalized = relative.replace(/\\/g, '/');
+      const candidate = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+      return this.config.include.some((entry) => {
+        const prefix = entry
+          .replace(/\\/g, '/')
+          .replace(/^\.\//, '')
+          .replace(/\/+$/, '');
+        if (!prefix || prefix === '.') {
+          return true;
+        }
+        const expected = process.platform === 'win32' ? prefix.toLowerCase() : prefix;
+        return candidate === expected || candidate.startsWith(`${expected}/`);
+      });
+    }
+    return true;
+  }
+
+  /**
    * 工作区排除规则判断（用于文件监听事件）。
    * Exclusion check for watcher-triggered files.
    *
@@ -619,9 +1353,9 @@ export class IndexerService {
   }
 }
 
-/** 文件路径转 URI / Convert a file path to a file URI. */
-function toUri(filePath: string): string {
-  return pathToFileURL(filePath).href;
+/** 兼容旧配置/脚本缺失字段 / Normalize configs from older callers. */
+function normalizeConfig(config: IndexConfig): IndexConfig {
+  return { ...config, include: config.include ?? [] };
 }
 
 /**
@@ -634,4 +1368,207 @@ function toUri(filePath: string): string {
 function decodeSource(buffer: Buffer): string {
   const text = buffer.toString('utf8');
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/**
+ * 从模块文件中选出跳转目标。
+ * Choose the navigation target among a module's files.
+ *
+ * 优先非当前的模块接口（`.cppm/.ixx/.mpp`），其次任意其他文件；
+ * 点击接口自身的 `export module` 时优先跳到对端实现。
+ * Prefers a non-current interface, then any other file.
+ */
+function chooseModuleTarget(files: FileRecord[], currentUri: string): FileRecord | undefined {
+  const candidates = files.filter((file) => file.uri !== currentUri);
+  return candidates.find((file) => MODULE_INTERFACE_PATTERN.test(file.uri)) ?? candidates[0];
+}
+
+/**
+ * 判断路径是否为文件。
+ * Whether a path points to a regular file.
+ */
+async function isFile(candidate: string): Promise<boolean> {
+  try {
+    return (await fs.stat(candidate)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 判断 import 名是否像项目模块。
+ * Whether an import name looks like a project module.
+ *
+ * 头文件 import（`<string>`、`"foo.h"`）、`std` 与 `std.*` 不会存在于项目的
+ * 模块映射里；把它们计入“缺失模块”会让每次保存都触发一次全根目录扫描。
+ * Header imports and the standard library are excluded from peer discovery.
+ */
+function isProjectModuleName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === 'std' || trimmed.startsWith('std.')) {
+    return false;
+  }
+  return /^[A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*$/.test(trimmed);
+}
+
+/**
+ * 提取用于同名匹配的文件主干。
+ * File stem used for same-stem matching.
+ *
+ * Windows 文件系统不区分大小写；Linux 保持原样，避免 `Button.cpp` 与
+ * `button.cppm` 被误配到同一模块。
+ * Case-insensitive only on Windows.
+ */
+function comparableStem(value: string): string {
+  const base = path.basename(value);
+  const extension = path.extname(base);
+  const stem = extension ? base.slice(0, -extension.length) : base;
+  return process.platform === 'win32' ? stem.toLowerCase() : stem;
+}
+
+/**
+ * 读取模块接口文件头部的模块名。
+ * Read the module name from the head of a module interface file.
+ *
+ * 只读 4 KiB；不解析全文，也不读取 `.cpp` 实现文件。正则允许模块分区
+ * （`demo:part`）与点分模块名（`kwik.element.button`），并跳过 `module;`。
+ * Reads a bounded header only; supports dotted and partitioned names.
+ *
+ * @param filePath 模块接口文件路径 / Module interface path.
+ * @returns 模块名；无法识别时为 null / Module name, or null.
+ */
+async function readModuleName(filePath: string): Promise<string | null> {
+  let handle: import('node:fs/promises').FileHandle | undefined;
+  try {
+    handle = await fs.open(filePath, 'r');
+    const buffer = Buffer.alloc(MODULE_HEAD_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, MODULE_HEAD_BYTES, 0);
+    const text = buffer.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '');
+    const match = text.match(
+      /^\s*(?:export\s+)?module\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*)\s*;/m,
+    );
+    return match?.[1] ?? null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * 从文件向上推断项目根目录。
+ * Infer a project root by walking up from the file.
+ *
+ * 使用 `.git/.hg/.svn/.vscode` 作为目录标记，不读取或解析任何构建文件；
+ * 这是单文件模式（没有 workspace folder）下找到 `modules/` 与 `src/` 的关键。
+ * Uses VCS/editor marker directories only, never build files.
+ *
+ * @param filePath 源文件绝对路径 / Absolute source path.
+ * @returns 项目根；未找到时为 null / Project root, or null.
+ */
+async function inferProjectRoot(filePath: string): Promise<string | null> {
+  let current = path.dirname(path.resolve(filePath));
+  let vscodeCandidate: string | null = null;
+  let layoutCandidate: string | null = null;
+  for (let depth = 0; depth < PROJECT_ROOT_MAX_DEPTH; depth++) {
+    let hasVscode = false;
+    for (const marker of PROJECT_ROOT_MARKERS) {
+      try {
+        const stat = await fs.stat(path.join(current, marker));
+        if (marker === '.vscode') {
+          if (!stat.isDirectory()) {
+            continue;
+          }
+          hasVscode = true;
+          continue;
+        }
+        // git worktree/submodule 的 `.git` 是文件而不是目录；两者都算项目根信号。
+        if (!stat.isDirectory() && !stat.isFile()) {
+          continue;
+        }
+        return current;
+      } catch {
+        // 标记不存在，继续检查下一个。
+      }
+    }
+    // `.vscode` 也可能出现在用户主目录；只接受离文件较近的候选，
+    // 避免单文件模式把整个主目录当成项目根。
+    if (hasVscode && depth <= 3 && vscodeCandidate === null) {
+      vscodeCandidate = current;
+    }
+    // 没有 VCS/编辑器标记的纯源码工程：`modules/` 与 `src`(或 `include`)
+    // 并列的目录通常就是项目根。只做目录存在性判断，不读取构建文件。
+    if (layoutCandidate === null && depth <= 4 && (await hasModuleLayout(current))) {
+      layoutCandidate = current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+  return vscodeCandidate ?? layoutCandidate;
+}
+
+/**
+ * 是否是可信的项目根。
+ * Whether a directory is a trustworthy project root.
+ *
+ * `.vscode` 也存在于用户主目录，不能单独作为全量索引根；
+ * 这里只接受 VCS 标记或 `modules/` + `src|include/` 源码布局。
+ * `.vscode` alone is not enough for an unbounded full scan.
+ */
+async function isPlausibleProjectRoot(directory: string): Promise<boolean> {
+  for (const marker of ['.git', '.hg', '.svn']) {
+    try {
+      const stat = await fs.stat(path.join(directory, marker));
+      if (stat.isDirectory() || stat.isFile()) {
+        return true;
+      }
+    } catch {
+      // 继续检查布局。
+    }
+  }
+  return hasModuleLayout(directory);
+}
+
+/** 目录是否同时包含模块目录与源码目录 / Whether the directory has module and source roots. */
+async function hasModuleLayout(directory: string): Promise<boolean> {
+  const [modules, src, include] = await Promise.all([
+    isDirectory(path.join(directory, 'modules')),
+    isDirectory(path.join(directory, 'src')),
+    isDirectory(path.join(directory, 'include')),
+  ]);
+  return modules && (src || include);
+}
+
+/** 路径是否存在且为目录 / Whether a path is an existing directory. */
+async function isDirectory(candidate: string): Promise<boolean> {
+  try {
+    return (await fs.stat(candidate)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 去掉被其他根目录包含的重复根。
+ * Remove roots nested inside another root.
+ *
+ * 工作区是 `proj/sub`、推断根是 `proj` 时，两次扫描会重复读取同一批文件。
+ * 只保留最外层根，减少 I/O 与缓存内存。
+ */
+function removeNestedRoots(roots: string[]): string[] {
+  const unique = [...new Set(roots.map((root) => path.resolve(root)))];
+  const sorted = unique.sort((left, right) => left.length - right.length);
+  return sorted.filter(
+    (root, index) =>
+      !sorted.some((other, otherIndex) => otherIndex !== index && isPathInside(root, other)),
+  );
+}
+
+/** child 是否位于 parent 目录内 / Whether child is inside parent. */
+function isPathInside(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
 }

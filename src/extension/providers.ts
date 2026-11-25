@@ -10,7 +10,11 @@
  */
 
 import * as vscode from 'vscode';
-import type { SymbolKind, SymbolRecord } from '../core/types';
+import { containsLocation, isSameLocation, selectDefinitionCandidates } from '../core/definitions';
+import { headerUnitImportAt, includeDirectiveAt, moduleDirectiveAt } from '../core/directives';
+import { qualifierBeforeCursor } from '../core/scopes';
+import type { SourceLocation, SymbolKind, SymbolRecord } from '../core/types';
+import { canonicalFileUri } from '../core/uri';
 import { IndexController } from './controller';
 
 /**
@@ -67,9 +71,10 @@ class CodeAtlasWorkspaceSymbolProvider implements vscode.WorkspaceSymbolProvider
  * 定义跳转。
  * Definition provider.
  *
- * 先用语义标记限定符号种类（类型/函数/变量/宏等），再只返回最佳位置：
+ * 先用语义标记给符号种类排序偏好（类型/函数/变量/宏等），再只返回最佳位置：
  * 多个 Location 会触发 VS Code 的选择框，而用户期望 Ctrl+Click 直接跳转。
- * The syntax context narrows kinds and only the top-ranked location is returned.
+ * 种类只影响排序而不做硬过滤：语法高亮的分类可能出错，硬过滤会造成“不跳”。
+ * The syntax context only biases ranking; hard kind filters caused missing jumps.
  */
 class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
   constructor(private readonly controller: IndexController) {}
@@ -79,6 +84,25 @@ class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
     position: vscode.Position,
     token: vscode.CancellationToken,
   ): Promise<vscode.Location[]> {
+    // `#include` 与 `import/module` 不是符号名；必须在普通标识符查询之前处理，
+    // 否则 include 目标会落到同名变量，import 模块名会落到无关符号。
+    const lineText = document.lineAt(position.line).text;
+    const include = includeDirectiveAt(lineText, position.character);
+    if (include) {
+      const target = await this.controller.resolveInclude(document, include.name, include.quoted);
+      return target && !token.isCancellationRequested ? [toLocation(target)] : [];
+    }
+    const headerUnit = headerUnitImportAt(lineText, position.character);
+    if (headerUnit) {
+      const target = await this.controller.resolveInclude(document, headerUnit.name, headerUnit.quoted);
+      return target && !token.isCancellationRequested ? [toLocation(target)] : [];
+    }
+    const directive = moduleDirectiveAt(lineText, position.character);
+    if (directive) {
+      const target = await this.controller.resolveModule(document, directive.name);
+      return target && !token.isCancellationRequested ? [toLocation(target)] : [];
+    }
+
     // 默认 word pattern 不包含 `~`，析构函数会只取到名字部分；
     // 这里显式允许 `~` 和前导下划线，保证 `~Foo`/`_impl` 能整体匹配。
     const wordRange = document.getWordRangeAtPosition(position, /[~A-Za-z_][A-Za-z0-9_]*/);
@@ -86,19 +110,45 @@ class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
       return [];
     }
     const word = document.getText(wordRange);
-    const kinds = await definitionKinds(this.controller, document, position);
+    const preferredKinds = await definitionKinds(this.controller, document, position);
+    if (preferredKinds && preferredKinds.length === 0) {
+      // 注释、字符串、关键字等位置不应跳转；这与“语法分类出错”不同。
+      return [];
+    }
+    const linePrefix = document.lineAt(position.line).text.slice(0, wordRange.start.character);
+    const scope = qualifierBeforeCursor(linePrefix) ?? undefined;
     const records = await this.controller.findDefinitions(
       word,
-      document.uri.toString(),
+      document.uri,
       position.line,
-      kinds,
+      scope,
+      preferredKinds,
     );
     if (token.isCancellationRequested || records.length === 0) {
       return [];
     }
-    // 只返回 Store 排出的最佳候选：返回多个 Location 会让 VS Code 弹选择框，
-    // 而不是直接跳转。需要浏览全部候选时使用工作区符号搜索。
-    const best = records[0]!;
+    const currentUri = canonicalFileUri(document.uri.fsPath);
+    const currentStart = wordRange.start;
+    const self = records.find(
+      (record) =>
+        isSameLocation(record, currentUri, currentStart.line, currentStart.character) ||
+        containsLocation(record, currentUri, currentStart.line, currentStart.character),
+    );
+    const candidates = selectDefinitionCandidates(records, self, currentUri);
+    if (candidates.length === 0) {
+      return [];
+    }
+    // 只返回最佳候选：返回多个 Location 会让 VS Code 弹选择框，而不是直接跳转。
+    // 需要浏览全部候选时使用工作区符号搜索。
+    const best = candidates[0]!;
+    // 自身位置不应作为“跳转成功”；否则编辑器看起来毫无反应。
+    if (
+      best.uri === currentUri &&
+      best.line === currentStart.line &&
+      best.character === currentStart.character
+    ) {
+      return [];
+    }
     return [
       new vscode.Location(
         vscode.Uri.parse(best.uri),
@@ -115,14 +165,15 @@ const TYPE_KINDS: SymbolKind[] = ['class', 'struct', 'union', 'enum', 'type_alia
  * 用语义标记判断光标处应匹配哪些符号种类。
  * Use semantic tokens to decide which symbol kinds the cursor context allows.
  *
- * 基类名、类型标注会被分类为 type/class/struct/enum；变量名则只查变量，
- * 避免同名变量抢占类/函数定义。无法判断时返回 undefined，保持原有按名查找。
- * Type contexts exclude variables; unknown contexts keep the old name-only lookup.
+ * 基类名、类型标注会被分类为 type/class/struct/enum；变量名则优先变量与字段，
+ * 避免同名变量抢占类/函数定义。返回值只用于排序，不做硬过滤。
+ * 无法判断时返回 undefined；空数组表示注释/字符串等不应跳转的位置。
+ * Kinds bias ranking only; [] means the position is not navigable.
  *
  * @param controller 索引控制器 / Index controller.
  * @param document 当前文档 / Current document.
  * @param position 光标位置 / Cursor position.
- * @returns 允许的符号种类；空数组表示不应返回候选 / Allowed kinds; [] means none.
+ * @returns 优先的符号种类；空数组表示不应返回候选 / Preferred kinds; [] means none.
  */
 async function definitionKinds(
   controller: IndexController,
@@ -151,15 +202,17 @@ async function definitionKinds(
       return TYPE_KINDS;
     case 'function':
     case 'method':
-      return ['function', 'method'];
+      // 宏也可能以函数调用形式出现（如内核 pr_info/container_of），一并回退。
+      return ['function', 'method', 'macro'];
     case 'variable':
-      return ['variable'];
+      return ['variable', 'field', 'macro'];
     case 'property':
-      return ['field'];
+      return ['field', 'variable', 'method'];
     case 'enumMember':
       return ['enumerator'];
     case 'namespace':
-      return ['namespace'];
+      // `ns::Type` 里的 `ns` 可能被高亮为 namespace，也可能实际是类名。
+      return ['namespace', 'class', 'struct', 'union', 'enum', 'type_alias', 'concept'];
     case 'macro':
       return ['macro'];
     case 'comment':
@@ -172,6 +225,20 @@ async function definitionKinds(
     default:
       return undefined;
   }
+}
+
+/**
+ * 源文件位置转 VS Code Location。
+ * Map a resolved source location to a VS Code Location.
+ *
+ * @param target 规范 URI 与 0-based 位置 / Canonical URI and 0-based position.
+ * @returns VS Code 跳转位置 / VS Code location.
+ */
+function toLocation(target: SourceLocation): vscode.Location {
+  return new vscode.Location(
+    vscode.Uri.parse(target.uri),
+    new vscode.Position(target.line, target.character),
+  );
 }
 
 /**

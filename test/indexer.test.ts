@@ -15,6 +15,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { IndexerService } from '../src/core/indexer';
 import type { IndexConfig, IndexStatus } from '../src/core/types';
+import { canonicalFileUri } from '../src/core/uri';
 import { createTempDir, createWasmDir } from './helpers';
 
 let wasmDir: string;
@@ -24,6 +25,7 @@ let indexer: IndexerService;
 const statuses: IndexStatus[] = [];
 
 const config: IndexConfig = {
+  include: [],
   exclude: ['**/build/**', '**/node_modules/**'],
   maxFileSizeKB: 1024,
   includePaths: [],
@@ -62,7 +64,8 @@ beforeAll(async () => {
     onStatus: (status) => statuses.push(status),
   });
   await indexer.init();
-  await indexer.waitForIdle();
+  expect(indexer.stats().files).toBe(0);
+  await indexer.startFullIndex();
 });
 
 afterAll(async () => {
@@ -89,6 +92,16 @@ describe('IndexerService', () => {
     expect(indexer.search({ query: 'gamma', limit: 10 })[0]?.name).toBe('gamma');
     expect(indexer.search({ query: 'alpha', limit: 10 })).toHaveLength(0);
 
+    const aUri = canonicalFileUri(path.join(workspace, 'a.cpp'));
+    const functionDefinitions = indexer.findDefinitions({
+      query: 'gamma',
+      limit: 5,
+      currentUri: aUri,
+      currentLine: 0,
+      kinds: ['function', 'method'],
+    });
+    expect(functionDefinitions[0]?.name).toBe('gamma');
+
     // 删除文件：索引记录必须同步删除，避免跳转到不存在的路径。
     await fs.rm(path.join(workspace, 'b.cpp'));
     const afterDelete = statuses.length;
@@ -112,5 +125,11 @@ describe('IndexerService', () => {
     await indexer.reindex(true);
     expect(indexer.stats().files).toBe(2);
     expect(indexer.search({ query: 'ExternalType', limit: 10 })[0]?.name).toBe('ExternalType');
+
+    // include 限制工作区范围，并清除范围外与 includePaths 的旧记录。
+    indexer.updateConfig({ ...config, include: ['a.cpp'], includePaths: [] });
+    await indexer.reindex(true);
+    expect(indexer.stats().files).toBe(1);
+    expect(indexer.search({ query: 'ExternalType', limit: 10 })).toHaveLength(0);
   });
 });

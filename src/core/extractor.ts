@@ -32,6 +32,16 @@ export interface ExtractionResult {
   parseErrors: number;
 }
 
+/**
+ * 签名最大长度。
+ * Maximum stored signature length.
+ *
+ * SQLite 是内存库，签名按符号数线性占用内存；160 字符足够展示声明，
+ * 又能显著压低模板密集工程的数据库体积。
+ * Signatures are display-only; the cap keeps the in-memory database compact.
+ */
+const SIGNATURE_MAX_LENGTH = 160;
+
 /** 作用域帧 / A scope frame used while walking the tree. */
 interface ScopeFrame {
   name: string;
@@ -105,13 +115,26 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         return;
       }
       case 'namespace_definition': {
-        const name = node.childForFieldName('name')?.text.trim() ?? '';
-        if (name) {
-          emit(node.childForFieldName('name')!, 'namespace', 'definition', context, node);
+        const nameNode = node.childForFieldName('name');
+        const name = nameNode?.text.trim() ?? '';
+        if (nameNode && name) {
+          // `namespace kwik::view` 的 name 是 nested_namespace_specifier。只把整串
+          // 当成名字会让 `view` 这个名字查不到，进而触发前缀搜索乱跳；这里按
+          // `::` 拆成逐级 namespace 符号，并保留每一级的位置与 scope。
+          emitNamespaceSegments(nameNode, context, node);
         }
         const body = node.childForFieldName('body');
         if (body) {
           visit(body, withScope(context, name, 'namespace'));
+        }
+        return;
+      }
+      case 'namespace_alias_definition': {
+        // `namespace view = kwik::view;` 是源码中真实存在的 `view` 定义位置。
+        // 索引它可以让点击 `view` 得到确定的别名位置，而不是退化成前缀命中。
+        const nameNode = node.childForFieldName('name');
+        if (nameNode) {
+          emit(nameNode, 'namespace', 'definition', context, node);
         }
         return;
       }
@@ -144,7 +167,11 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
       case 'function_definition': {
         const declarator = node.childForFieldName('declarator');
         if (declarator) {
-          emitDeclarator(declarator, isMethodContext(context) ? 'method' : 'function', 'definition', context, node);
+          // `Size LazyListRow::onMeasure()` 是类外定义，语法树里没有 class 祖先；
+          // 只能靠限定名判断它是方法。否则会索引成自由函数，种类偏好完全错位。
+          const kind: SymbolKind =
+            isMethodContext(context) || qualifiedScopeOf(declarator) ? 'method' : 'function';
+          emitDeclarator(declarator, kind, 'definition', context, node);
         }
         // 函数体内部的局部变量不进入全局索引：它们是实现细节，
         // 全局搜索应优先返回可复用的声明，而不是每个函数里的临时变量。
@@ -156,7 +183,8 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         const declarators = node.childrenForFieldName('declarator');
         for (const declarator of declarators) {
           const functionDeclarator = isFunctionDeclarator(declarator);
-          const kind: SymbolKind = functionDeclarator ? (isMethodContext(context) ? 'method' : 'function') : 'variable';
+          const isMethod = isMethodContext(context) || qualifiedScopeOf(declarator) !== null;
+          const kind: SymbolKind = functionDeclarator ? (isMethod ? 'method' : 'function') : 'variable';
           const role: SymbolRole = functionDeclarator ? 'declaration' : variableRole(node, declarator);
           emitDeclarator(declarator, kind, role, context, node);
         }
@@ -248,7 +276,6 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
       }
       case 'friend_declaration':
       case 'using_declaration':
-      case 'namespace_alias_definition':
       case 'static_assert_declaration':
       case 'preproc_include':
       case 'preproc_call':
@@ -261,6 +288,51 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     }
   };
 
+  /**
+   * 写入一个符号。
+   * Push one symbol.
+   *
+   * `scopeOverride` 用于限定名（`Kernel::run`）和嵌套 namespace 分段；
+   * `rangeEnd` 取整个声明/定义的结束位置，供光标所在容器的精确判断使用。
+   * The range end covers the whole declaration so enclosing scopes can be resolved exactly.
+   */
+  const pushSymbol = (
+    name: string,
+    kind: SymbolKind,
+    role: SymbolRole,
+    context: WalkContext,
+    signatureNode: Node,
+    scopeOverride: string,
+    position: { line: number; character: number; endLine: number; endCharacter: number },
+  ): void => {
+    const trimmedName = name.trim();
+    // 匿名类型没有稳定名字；裸 `operator` 通常意味着 grammar 未把运算符 token
+    // 归入 operator_name，写入索引只会产生无法跳转的噪声。
+    if (!trimmedName || trimmedName === 'operator' || trimmedName.startsWith('<anonymous')) {
+      return;
+    }
+    symbols.push({
+      uri,
+      name: trimmedName,
+      qualifiedName: scopeOverride ? `${scopeOverride}::${trimmedName}` : trimmedName,
+      kind,
+      role,
+      line: position.line,
+      character: position.character,
+      endLine: position.endLine,
+      endCharacter: position.endCharacter,
+      rangeEndLine: signatureNode.endPosition.row,
+      rangeEndCharacter: signatureNode.endPosition.column,
+      scope: scopeOverride,
+      moduleName,
+      conditional: context.conditionalExpr.length > 0,
+      conditionalExpr: context.conditionalExpr,
+      conditionScore: context.conditionScore,
+      isExport: context.isExport,
+      signature: firstLine(signatureNode.text).slice(0, SIGNATURE_MAX_LENGTH),
+    });
+  };
+
   const emit = (
     nameNode: Node,
     kind: SymbolKind,
@@ -268,32 +340,46 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     context: WalkContext,
     signatureNode: Node,
   ): void => {
-    const name = nameNode.text.trim();
-    // 匿名类型没有稳定名字；裸 `operator` 通常意味着 grammar 未把运算符 token
-    // 归入 operator_name，写入索引只会产生无法跳转的噪声。
-    if (!name || name === 'operator' || name.startsWith('<anonymous')) {
-      return;
-    }
     const scope = context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
-    const qualifiedName = scope ? `${scope}::${name}` : name;
-    symbols.push({
-      uri,
-      name,
-      qualifiedName,
-      kind,
-      role,
+    pushSymbol(nameNode.text, kind, role, context, signatureNode, scope, {
       line: nameNode.startPosition.row,
       character: nameNode.startPosition.column,
       endLine: nameNode.endPosition.row,
       endCharacter: nameNode.endPosition.column,
-      scope,
-      moduleName,
-      conditional: context.conditionalExpr.length > 0,
-      conditionalExpr: context.conditionalExpr,
-      conditionScore: context.conditionScore,
-      isExport: context.isExport,
-      signature: firstLine(signatureNode.text).slice(0, 240),
     });
+  };
+
+  /**
+   * 把 `namespace a::b::c` 拆成逐级 namespace 符号。
+   * Emit every component of a nested namespace definition.
+   *
+   * 只索引最后一级会让 `b` 无法按名字命中；只索引整串又会制造源码里不存在的
+   * `a::b::c` 符号。逐级写入同时保留真实名字、scope 与列位置。
+   */
+  const emitNamespaceSegments = (nameNode: Node, context: WalkContext, signatureNode: Node): void => {
+    const text = nameNode.text;
+    let searchFrom = 0;
+    let scope = '';
+    for (const rawSegment of text.split('::')) {
+      const segment = rawSegment.trim();
+      if (!segment) {
+        continue;
+      }
+      const offset = text.indexOf(segment, searchFrom);
+      if (offset < 0) {
+        continue;
+      }
+      const start = positionAtOffset(nameNode.startPosition, text, offset);
+      const end = positionAtOffset(nameNode.startPosition, text, offset + segment.length);
+      pushSymbol(segment, 'namespace', 'definition', context, signatureNode, scope, {
+        line: start.row,
+        character: start.column,
+        endLine: end.row,
+        endCharacter: end.column,
+      });
+      scope = scope ? `${scope}::${segment}` : segment;
+      searchFrom = offset + segment.length;
+    }
   };
 
   const emitDeclarator = (
@@ -308,28 +394,13 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
       return;
     }
     const declaredScope = qualifiedScopeOf(declarator);
-    const scope = declaredScope ?? context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
-    const name = nameNode.text.trim();
-    if (!name || name.startsWith('<anonymous')) {
-      return;
-    }
-    symbols.push({
-      uri,
-      name,
-      qualifiedName: scope ? `${scope}::${name}` : name,
-      kind,
-      role,
+    const contextScope = context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
+    const scope = combineScopes(contextScope, declaredScope);
+    pushSymbol(nameNode.text, kind, role, context, signatureNode, scope, {
       line: nameNode.startPosition.row,
       character: nameNode.startPosition.column,
       endLine: nameNode.endPosition.row,
       endCharacter: nameNode.endPosition.column,
-      scope,
-      moduleName,
-      conditional: context.conditionalExpr.length > 0,
-      conditionalExpr: context.conditionalExpr,
-      conditionScore: context.conditionScore,
-      isExport: context.isExport,
-      signature: firstLine(signatureNode.text).slice(0, 240),
     });
   };
 
@@ -358,16 +429,24 @@ function isMethodContext(context: WalkContext): boolean {
 
 /** 判断声明是否是函数（而非函数指针变量）/ Whether a declarator declares a function. */
 function isFunctionDeclarator(node: Node): boolean {
-  if (node.type === 'init_declarator' || node.type === 'attributed_declarator') {
-    const inner = node.childForFieldName('declarator');
-    return inner ? isFunctionDeclarator(inner) : false;
+  switch (node.type) {
+    case 'init_declarator':
+    case 'attributed_declarator':
+    case 'pointer_declarator':
+    case 'reference_declarator': {
+      // `View *findById(...)` 的声明符是 pointer_declarator 包着 function_declarator，
+      // 必须继续下钻，否则会被误判成变量。
+      const inner = node.childForFieldName('declarator') ?? lastNamedChild(node);
+      return inner ? isFunctionDeclarator(inner) : false;
+    }
+    case 'function_declarator': {
+      const inner = node.childForFieldName('declarator');
+      // int (*fp)(int) 是函数指针变量：function_declarator 包着 parenthesized_declarator。
+      return inner?.type !== 'parenthesized_declarator';
+    }
+    default:
+      return false;
   }
-  if (node.type !== 'function_declarator') {
-    return false;
-  }
-  const inner = node.childForFieldName('declarator');
-  // int (*fp)(int) 是函数指针变量，不是函数声明。
-  return inner?.type !== 'parenthesized_declarator';
 }
 
 /** 变量是声明还是定义 / Whether a variable declaration is a definition. */
@@ -494,6 +573,29 @@ function includeGuardName(node: Node): string | null {
 }
 
 /**
+ * 合并外层命名空间与限定名中的作用域。
+ * Combine the enclosing namespace with a qualified declarator scope.
+ *
+ * `namespace ui { void Button::f() {} }` 的完整作用域是 `ui::Button`，
+ * 否则跨命名空间同名类会在查询时混淆。已包含外层/以 `::` 开头的限定名不重复拼接。
+ * Nested definitions need the namespace prefix to disambiguate same-named classes.
+ *
+ * @param contextScope 外层作用域 / Enclosing scope.
+ * @param declaredScope 限定名中的作用域 / Scope from the qualified declarator.
+ * @returns 完整作用域 / Full scope.
+ */
+function combineScopes(contextScope: string, declaredScope: string | null): string {
+  if (!declaredScope) {
+    return contextScope;
+  }
+  const declared = declaredScope.replace(/^::/, '');
+  if (!contextScope || declared === contextScope || declared.startsWith(`${contextScope}::`)) {
+    return declared;
+  }
+  return `${contextScope}::${declared}`;
+}
+
+/**
  * 计算条件分支的排序分。
  * Compute the ranking delta for a conditional branch.
  *
@@ -586,10 +688,41 @@ function lastNamedChild(node: Node): Node | null {
 }
 
 /**
+ * 在节点文本中按字符偏移计算绝对位置。
+ * Convert a character offset inside a node's text to an absolute position.
+ *
+ * 嵌套 namespace 的每个分段没有独立语法节点，只能从整段文本的位置推算。
+ * 换行符重置列号；`\r` 按普通字符计列，与 Tree-sitter 的列语义一致。
+ * Segment positions are derived from the parent text; `\r` counts as a column.
+ *
+ * @param start 节点起始位置 / Start position of the node.
+ * @param text 节点完整文本 / Full node text.
+ * @param offset 字符偏移 / Character offset.
+ * @returns 绝对位置 / Absolute position.
+ */
+function positionAtOffset(
+  start: { row: number; column: number },
+  text: string,
+  offset: number,
+): { row: number; column: number } {
+  let row = start.row;
+  let column = start.column;
+  for (let index = 0; index < offset && index < text.length; index++) {
+    if (text.charCodeAt(index) === 10) {
+      row++;
+      column = 0;
+    } else {
+      column++;
+    }
+  }
+  return { row, column };
+}
+
+/**
  * 单行签名：去掉换行后的首行，并压缩空白。
  * First line of a declaration, normalized.
  *
- * 签名只用于搜索结果展示；截断到 240 字符可避免模板声明撑爆数据库和 tooltip。
+ * 签名只用于搜索结果展示；截断到 160 字符可避免模板声明撑爆数据库和 tooltip。
  * Signatures are display-only; the cap keeps template-heavy headers compact.
  */
 function firstLine(text: string): string {

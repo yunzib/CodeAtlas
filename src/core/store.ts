@@ -77,7 +77,10 @@ export class SqliteStore {
     if (options.dbPath) {
       try {
         const bytes = await fs.readFile(options.dbPath);
-        db = new SQL.Database(new Uint8Array(bytes));
+        // Buffer 本身就是 Uint8Array；再用 new Uint8Array(bytes) 会整库复制一份。
+        // 这里只建立视图，避免打开大库时内存出现 2 倍峰值。
+        // Reuse the Buffer's storage instead of copying the whole database.
+        db = new SQL.Database(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
         loaded = true;
       } catch {
         db = undefined;
@@ -147,8 +150,9 @@ export class SqliteStore {
         character INTEGER NOT NULL,
         end_line INTEGER NOT NULL,
         end_character INTEGER NOT NULL,
+        range_end_line INTEGER NOT NULL DEFAULT 0,
+        range_end_character INTEGER NOT NULL DEFAULT 0,
         scope TEXT NOT NULL DEFAULT '',
-        module_name TEXT NOT NULL DEFAULT '',
         conditional INTEGER NOT NULL DEFAULT 0,
         conditional_expr TEXT NOT NULL DEFAULT '',
         is_export INTEGER NOT NULL DEFAULT 0,
@@ -157,10 +161,12 @@ export class SqliteStore {
         search_text TEXT NOT NULL
       );
 
-      CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+      -- 文件级查询与“光标所在容器”查询都按 file_id 过滤；带上 line 可直接有序取最近符号。
+      CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id, line);
+      -- 定义查询必须是大小写敏感的精确同名；BINARY 索引才能命中。
       CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
       CREATE INDEX IF NOT EXISTS idx_symbols_qualified ON symbols(qualified_name);
-      CREATE INDEX IF NOT EXISTS idx_symbols_module ON symbols(module_name);
+      CREATE INDEX IF NOT EXISTS idx_files_module ON files(module_name);
 
       CREATE TABLE IF NOT EXISTS file_imports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -251,8 +257,9 @@ export class SqliteStore {
       const insert = this.db.prepare(
         `INSERT INTO symbols(
           file_id, name, qualified_name, kind, role, line, character, end_line, end_character,
-          scope, module_name, conditional, conditional_expr, is_export, signature, condition_score, search_text
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          range_end_line, range_end_character, scope, conditional, conditional_expr, is_export,
+          signature, condition_score, search_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       try {
         for (const symbol of symbols) {
@@ -266,8 +273,9 @@ export class SqliteStore {
             symbol.character,
             symbol.endLine,
             symbol.endCharacter,
+            symbol.rangeEndLine,
+            symbol.rangeEndCharacter,
             symbol.scope,
-            symbol.moduleName,
             symbol.conditional ? 1 : 0,
             symbol.conditionalExpr,
             symbol.isExport ? 1 : 0,
@@ -338,6 +346,37 @@ export class SqliteStore {
   }
 
   /**
+   * 按路径后缀查找已索引文件。
+   * Find an indexed file by path suffix.
+   *
+   * `#include "kernel/sched.h"` 无法从工作区根直接解析时，用它兜底：
+   * 在已索引文件里找以 `/kernel/sched.h` 或 `\kernel\sched.h` 结尾的路径。
+   * 使用 `substr` 而不是 `LIKE`，保持 Linux 上的大小写敏感。
+   * Used as a fallback when include-path resolution fails; case-sensitive via substr.
+   *
+   * @param suffix 包含目录的相对路径 / Relative include target with directories.
+   * @returns 最短匹配文件；没有时为 undefined / Shortest matching file, or undefined.
+   */
+  findFileByPathSuffix(suffix: string): FileRecord | undefined {
+    const normalized = suffix.replace(/\\/g, '/').replace(/^\.?\//, '');
+    if (!normalized) {
+      return undefined;
+    }
+    const unix = `/${normalized}`;
+    const windows = `\\${normalized.replace(/\//g, '\\')}`;
+    const row = this.queryOne(
+      `SELECT id, uri, path, mtime_ms AS mtimeMs, size, module_name AS moduleName,
+              symbol_count AS symbolCount, parse_errors AS parseErrors, indexed_at AS indexedAt
+       FROM files
+       WHERE substr(path, ?) = ? OR substr(path, ?) = ?
+       ORDER BY LENGTH(path) ASC
+       LIMIT 1`,
+      [-unix.length, unix, -windows.length, windows],
+    );
+    return row ? mapFileRow(row) : undefined;
+  }
+
+  /**
    * FTS5 粗筛与候选排序。
    * FTS5 coarse filter and candidate ranking.
    *
@@ -375,12 +414,24 @@ export class SqliteStore {
   }
 
   /**
-   * 名字定义查询：优先同文件、定义角色、无条件分支、距离近的候选。
-   * Definition lookup preferring same file, definitions, unconditional branches, and proximity.
+   * 定义查询：只按精确名字匹配，并用光标上下文收敛候选。
+   * Definition lookup: exact name only, narrowed by cursor context.
    *
-   * 精确匹配失败时回退到 FTS 前缀搜索，支持用户只记得名字片段的情况；
-   * 回退是有意的，否则跳转会因大小写或前缀输入直接返回空。
-   * Falls back to prefix search so partial input still yields candidates.
+   * C++ 标识符大小写敏感，因此不使用 NOCASE；也绝不回退到 FTS 前缀搜索。
+   * 前缀回退会把 `view` 命中所有限定名里含 `view` 的符号（例如整个
+   * `namespace kwik::view`），再按行号距离排序，最终跳到完全无关的函数。
+   * 找不到同名符号时应返回空，让编辑器保持原地，而不是制造错误跳转。
+   * Names are case-sensitive and there is no prefix fallback: a wrong jump is worse than no jump.
+   *
+   * 排序意图（从强到弱）：
+   * 1. 同模块 / 当前文件 import 的模块；
+   * 2. 光标所在 scope（含外层 namespace）；
+   * 3. 同文件；
+   * 4. 语法上下文优先的符号种类；
+   * 5. 定义优先于声明；
+   * 6. 无条件分支、L1 defines 排序分；
+   * 7. 同文件内距离；跨文件不再比较行号。
+   * Ranking is identity-first; cross-file line numbers are meaningless and no longer compared.
    *
    * @param options 名字、上限与光标上下文 / Name, limit, and cursor context.
    * @returns 已排序的候选符号 / Ranked candidates.
@@ -397,26 +448,172 @@ export class SqliteStore {
     const limit = clampLimit(options.limit);
     const currentUri = options.currentUri ?? '';
     const currentLine = options.currentLine ?? -1;
-    const kindFilter = kinds ? ` AND s.kind IN (${kinds.map(() => '?').join(',')})` : '';
+    const explicitScope = options.scope?.trim() ?? '';
+    const preferredKinds = options.preferredKinds ?? [];
+
+    // 当前文件的模块/import 上下文与光标所在容器。两个查询都走文件索引，
+    // 比把所有逻辑塞进一条巨型 SQL 更容易维护，也不会引入全表扫描。
+    const moduleContext = currentUri
+      ? this.moduleContext(currentUri)
+      : { moduleName: '', imports: [] as string[] };
+    const contextScope = currentUri && currentLine >= 0 ? this.enclosingScope(currentUri, currentLine) : '';
+
+    const where: string[] = ['s.name = ?'];
+    const params: unknown[] = [name];
+    if (explicitScope) {
+      // `Button::effectBounds` / `ui::Button::effectBounds` 允许后缀匹配，
+      // 因为实现处的 scope 可能包含外层 namespace。
+      where.push('(s.scope = ? OR s.scope GLOB ?)');
+      params.push(explicitScope, `*::${explicitScope}`);
+    }
+    if (kinds) {
+      where.push(`s.kind IN (${kinds.map(() => '?').join(',')})`);
+      params.push(...kinds);
+    }
+
+    const order: string[] = [];
+    // 1. 模块亲和度：同模块 > 非模块文件/import 模块 > 其他模块。
+    //    多模块工程里同名类/方法非常常见，模块身份比行号可靠得多。
+    const moduleOrder = ['CASE'];
+    moduleOrder.push("WHEN f.module_name = ? AND ? <> '' THEN 0");
+    moduleOrder.push("WHEN f.module_name = '' THEN 1");
+    if (moduleContext.imports.length > 0) {
+      moduleOrder.push(`WHEN f.module_name IN (${moduleContext.imports.map(() => '?').join(',')}) THEN 1`);
+    }
+    moduleOrder.push('ELSE 2 END');
+    order.push(moduleOrder.join(' '));
+    params.push(moduleContext.moduleName, moduleContext.moduleName, ...moduleContext.imports);
+
+    // 2. 光标所在容器（类/命名空间/函数）的 scope 亲和度。
+    order.push(
+      `CASE
+         WHEN ? = '' THEN 0
+         WHEN s.scope = ? THEN 0
+         WHEN ? LIKE s.scope || '::%' THEN 1
+         WHEN s.scope LIKE ? || '::%' THEN 2
+         ELSE 3
+       END`,
+    );
+    params.push(contextScope, contextScope, contextScope, contextScope);
+
+    // 3. 语法上下文优先的种类；不匹配的候选保留，只排后。
+    if (preferredKinds.length > 0) {
+      order.push(`CASE WHEN s.kind IN (${preferredKinds.map(() => '?').join(',')}) THEN 0 ELSE 1 END`);
+      params.push(...preferredKinds);
+    }
+
+    // 4. 定义优先于前向声明，其次同文件。
+    //    把 role 放在 same-file 之前：点击一个前向声明时，另一文件的真正定义
+    //    应优先于同文件的声明，否则会跳到原地附近。
+    order.push("CASE WHEN s.role = 'definition' THEN 0 ELSE 1 END");
+    order.push('CASE WHEN f.uri = ? THEN 0 ELSE 1 END');
+    params.push(currentUri);
+
+    // 5. 条件分支与 L1 排序分。
+    order.push('s.conditional ASC');
+    order.push('s.condition_score DESC');
+
+    // 6. 只有同文件的行号距离有意义；跨文件比较 ABS(line) 会把任意行号当成“近”。
+    order.push('CASE WHEN f.uri = ? THEN ABS(s.line - ?) ELSE 0 END');
+    params.push(currentUri, currentLine);
+    order.push('s.line ASC');
+
+    params.push(limit);
     const rows = this.queryAll(
       `SELECT ${SYMBOL_COLUMNS}
        FROM symbols s
        JOIN files f ON f.id = s.file_id
-       WHERE s.name = ? COLLATE NOCASE${kindFilter}
-       ORDER BY
-         CASE WHEN s.role = 'definition' THEN 0 ELSE 1 END,
-         CASE WHEN f.uri = ? THEN 0 ELSE 1 END,
-         s.conditional ASC,
-         s.condition_score DESC,
-         ABS(s.line - ?) ASC
+       WHERE ${where.join(' AND ')}
+       ORDER BY ${order.join(', ')}
        LIMIT ?`,
-      [name, ...(kinds ?? []), currentUri, currentLine, limit],
+      params,
     );
-    if (rows.length > 0) {
-      return rows.map(mapSymbolRow);
+    return rows.map(mapSymbolRow);
+  }
+
+  /**
+   * 读取已索引文件的模块名与 import 列表。
+   * Read an indexed file's module name and imports.
+   *
+   * 索引器在打开/保存文件后会用它决定是否需要补齐模块对端文件。
+   * Used by the indexer to decide whether module peer files need indexing.
+   *
+   * @param uri 规范文件 URI / Canonical file URI.
+   * @returns 模块上下文；文件未索引时为空 / Module context, empty when unknown.
+   */
+  getFileContext(uri: string): { moduleName: string; imports: string[] } {
+    return this.moduleContext(uri);
+  }
+
+  /**
+   * 是否已有其他文件声明同一模块。
+   * Whether any other indexed file declares the given module.
+   *
+   * @param moduleName 模块名 / Module name.
+   * @param excludingUri 排除的当前文件 URI / Current file URI to exclude.
+   * @returns 存在对端文件时为 true / True when a peer file exists.
+   */
+  hasOtherFileWithModule(moduleName: string, excludingUri: string): boolean {
+    if (!moduleName) {
+      return false;
     }
-    // 有明确语法种类时不做前缀回退，避免把同名变量当作类型返回。
-    return kinds ? [] : this.search(options);
+    return (
+      this.queryOne('SELECT 1 AS found FROM files WHERE module_name = ? AND uri <> ? LIMIT 1', [
+        moduleName,
+        excludingUri,
+      ]) !== undefined
+    );
+  }
+
+  /**
+   * 读取当前文件的模块名与 import 列表。
+   * Read the current file's module name and imports.
+   *
+   * @param uri 规范文件 URI / Canonical file URI.
+   * @returns 模块上下文；文件未索引时为空 / Module context, empty when unknown.
+   */
+  private moduleContext(uri: string): { moduleName: string; imports: string[] } {
+    const file = this.queryOne('SELECT id, module_name AS moduleName FROM files WHERE uri = ?', [uri]);
+    if (!file) {
+      return { moduleName: '', imports: [] };
+    }
+    const imports = this.queryAll(
+      'SELECT module_name AS moduleName FROM file_imports WHERE file_id = ? ORDER BY module_name ASC',
+      [Number(file.id)],
+    ).map((row) => String(row.moduleName ?? ''));
+    return { moduleName: String(file.moduleName ?? ''), imports };
+  }
+
+  /**
+   * 计算光标所在的容器 scope。
+   * Resolve the innermost container scope containing the cursor line.
+   *
+   * 使用整体声明范围（而不是名字 token 范围）判断包含关系：
+   * 函数体、类体、namespace 体都覆盖到闭合括号所在行。
+   * Uses whole declaration ranges, so function/class/namespace bodies are covered.
+   *
+   * @param uri 规范文件 URI / Canonical file URI.
+   * @param line 光标行（0-based）/ 0-based cursor line.
+   * @returns 容器 scope；顶层或未知时为空串 / Container scope, or ''.
+   */
+  private enclosingScope(uri: string, line: number): string {
+    const row = this.queryOne(
+      `SELECT CASE
+                WHEN s.kind = 'namespace' OR s.kind IN ('class', 'struct', 'union', 'enum')
+                  THEN s.qualified_name
+                ELSE s.scope
+              END AS scope
+       FROM symbols s
+       JOIN files f ON f.id = s.file_id
+       WHERE f.uri = ?
+         AND s.kind IN ('namespace', 'class', 'struct', 'union', 'enum', 'function', 'method')
+         AND s.line <= ?
+         AND s.range_end_line >= ?
+       ORDER BY s.line DESC, s.character DESC, s.range_end_line ASC
+       LIMIT 1`,
+      [uri, line, line],
+    );
+    return row ? String(row.scope ?? '') : '';
   }
 
   /**
@@ -458,9 +655,9 @@ export class SqliteStore {
     return this.queryAll(
       `SELECT ${SYMBOL_COLUMNS}
        FROM symbols s JOIN files f ON f.id = s.file_id
-       WHERE s.module_name IN (${placeholders}) AND s.is_export = 1
+       WHERE f.module_name IN (${placeholders}) AND s.is_export = 1
          AND s.kind NOT IN ('field', 'method', 'enumerator')
-       ORDER BY s.module_name ASC, s.name ASC, s.line ASC
+       ORDER BY f.module_name ASC, s.name ASC, s.line ASC
        LIMIT ?`,
       [...names, clampLimit(limit)],
     ).map(mapSymbolRow);
@@ -521,9 +718,28 @@ export class SqliteStore {
     await fs.mkdir(path.dirname(this.dbPath), { recursive: true });
     const data = this.db.export();
     const temporary = `${this.dbPath}.tmp`;
-    await fs.writeFile(temporary, Buffer.from(data));
+    // export() 已经返回 Uint8Array；再 Buffer.from(data) 会复制整库，直接写入即可。
+    await fs.writeFile(temporary, data);
     await fs.rm(this.dbPath, { force: true });
     await fs.rename(temporary, this.dbPath);
+  }
+
+  /**
+   * 合并 FTS 倒排索引并更新查询统计。
+   * Merge FTS segments and refresh query-planner statistics.
+   *
+   * 全量索引结束后调用一次：FTS5 默认按批写入会留下大量小段，
+   * 合并后数据库体积和前缀查询延迟都会下降。增量索引期间不调用，
+   * 避免每次保存都付出重建代价。
+   * Called once after a full index; skipped for incremental saves.
+   */
+  optimize(): void {
+    try {
+      this.db.run("INSERT INTO symbols_fts(symbols_fts) VALUES ('optimize')");
+      this.db.run('PRAGMA optimize');
+    } catch {
+      // 优化失败不影响索引可用性；下次全量索引会再次尝试。
+    }
   }
 
   /** 关闭数据库 / Close the database. */
@@ -570,7 +786,8 @@ export class SqliteStore {
 const SYMBOL_COLUMNS = `s.id AS id, s.file_id AS fileId, f.uri AS uri,
   s.name AS name, s.qualified_name AS qualifiedName, s.kind AS kind, s.role AS role,
   s.line AS line, s.character AS character, s.end_line AS endLine, s.end_character AS endCharacter,
-  s.scope AS scope, s.module_name AS moduleName, s.conditional AS conditional,
+  s.range_end_line AS rangeEndLine, s.range_end_character AS rangeEndCharacter,
+  s.scope AS scope, f.module_name AS moduleName, s.conditional AS conditional,
   s.conditional_expr AS conditionalExpr, s.condition_score AS conditionScore,
   s.is_export AS isExport, s.signature AS signature`;
 
@@ -603,6 +820,8 @@ function mapSymbolRow(row: Row): SymbolRecord {
     character: Number(row.character),
     endLine: Number(row.endLine),
     endCharacter: Number(row.endCharacter),
+    rangeEndLine: Number(row.rangeEndLine ?? row.endLine ?? 0),
+    rangeEndCharacter: Number(row.rangeEndCharacter ?? row.endCharacter ?? 0),
     scope: String(row.scope ?? ''),
     moduleName: String(row.moduleName ?? ''),
     conditional: Number(row.conditional) !== 0,

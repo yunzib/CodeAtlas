@@ -9,36 +9,79 @@
  * - 不启动 Worker，不包含索引逻辑。
  */
 
+import { readFileSync } from 'node:fs';
 import * as vscode from 'vscode';
+import type { ProjectConfig } from '../core/projectConfig';
+import { parseProjectConfig } from '../core/projectConfig';
 import type { IndexConfig } from '../core/types';
 
 const DEFAULT_EXCLUDES = [
   '**/.git/**',
+  '**/.svn/**',
+  '**/.hg/**',
   '**/node_modules/**',
   '**/build/**',
   '**/out/**',
   '**/dist/**',
+  '**/cmake-build-*/**',
+  '**/.cache/**',
   '**/.vscode/**',
+  '**/.vs/**',
+  '**/.idea/**',
+  '**/bazel-*/**',
 ];
+
+/**
+ * 读取第一个工作区根目录的项目配置文件。
+ * Read the project config file from the first workspace root.
+ *
+ * 优先 `.vscode/codeatlas.json`，其次兼容 `.vscode/cppindex.json`；文件不存在或
+ * JSON 非法时返回空配置，不影响 VS Code 设置与默认值。
+ * Prefers codeatlas.json, then cppindex.json; invalid files fall back to settings.
+ *
+ * @returns 项目配置字段 / Project config fields.
+ */
+function readProjectConfig(): ProjectConfig {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder) {
+    return {};
+  }
+  for (const name of ['codeatlas.json', 'cppindex.json']) {
+    const file = vscode.Uri.joinPath(folder.uri, '.vscode', name).fsPath;
+    try {
+      return parseProjectConfig(readFileSync(file, 'utf8'));
+    } catch {
+      // 文件不存在或不可读，尝试下一个约定文件名。
+    }
+  }
+  return {};
+}
 
 /**
  * 读取索引配置。
  * Read the index configuration.
  *
- * 这里的默认值与 package.json 的 `configuration` 默认值重复，是刻意的：
- * 用户配置可能来自 workspace/folder 层级，`get()` 的 fallback 必须自洽，
- * 不能依赖“package.json 一定已注册默认值”这一隐式前提。
- * Defaults are duplicated on purpose so `get()` stays self-contained.
+ * 项目配置文件优先于对应 VS Code 设置；`exclude` 采用“设置 + 项目文件”合并，
+ * 这样项目文件可以进一步缩小范围，但不能意外取消默认保护目录。
+ * Project file values override settings; exclude lists are merged.
  *
  * @returns 当前生效的索引配置 / The effective index configuration.
  */
 export function readIndexConfig(): IndexConfig {
   const configuration = vscode.workspace.getConfiguration('codeatlas');
+  const project = readProjectConfig();
+  const exclude = [
+    ...new Set([
+      ...configuration.get<string[]>('index.exclude', DEFAULT_EXCLUDES),
+      ...(project.exclude ?? []),
+    ]),
+  ];
   return {
-    exclude: configuration.get<string[]>('index.exclude', DEFAULT_EXCLUDES),
-    maxFileSizeKB: configuration.get<number>('index.maxFileSizeKB', 4096),
-    includePaths: configuration.get<string[]>('index.includePaths', []),
-    defines: configuration.get<string[]>('index.defines', []),
+    include: project.include ?? configuration.get<string[]>('index.include', []),
+    exclude,
+    maxFileSizeKB: project.maxFileSizeKB ?? configuration.get<number>('index.maxFileSizeKB', 4096),
+    includePaths: project.includePaths ?? configuration.get<string[]>('index.includePaths', []),
+    defines: project.defines ?? configuration.get<string[]>('index.defines', []),
     maxCandidates: configuration.get<number>('search.maxCandidates', 500),
   };
 }
@@ -54,6 +97,53 @@ export function readIndexConfig(): IndexConfig {
  */
 export function isIndexEnabled(): boolean {
   return vscode.workspace.getConfiguration('codeatlas').get<boolean>('index.enabled', true);
+}
+
+/**
+ * 创建项目配置模板。
+ * Create a project config template.
+ *
+ * 已存在时直接打开，不覆盖用户内容；空 include 表示扫描整个工作区，
+ * 空 exclude 表示只使用默认排除与 VS Code 设置。
+ * Opens an existing file instead of overwriting; empty include means all workspace files.
+ *
+ * @returns 配置文件 URI；无工作区时返回 undefined / Config URI, or undefined without a workspace.
+ */
+export async function createProjectConfig(): Promise<vscode.Uri | undefined> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  if (!folder) {
+    void vscode.window.showWarningMessage('CodeAtlas: open a workspace folder before creating a project config.');
+    return undefined;
+  }
+
+  const directory = vscode.Uri.joinPath(folder.uri, '.vscode');
+  const file = vscode.Uri.joinPath(directory, 'codeatlas.json');
+  try {
+    await vscode.workspace.fs.stat(file);
+  } catch {
+    const template = {
+      _comment:
+        'include=[] scans the whole workspace; add files/dirs to restrict. exclude adds globs; vendored dependencies are the usual memory driver. includePaths adds external roots.',
+      include: [],
+      // 依赖源码（third_party/vendor）通常占索引体积和内存的绝大部分；
+      // 需要浏览它们时，从这里删除对应条目即可。
+      exclude: ['third_party', '3rdparty', 'vendor', '**/build-*/**'],
+      includePaths: [],
+      defines: [],
+    };
+    try {
+      await vscode.workspace.fs.createDirectory(directory);
+      await vscode.workspace.fs.writeFile(file, Buffer.from(`${JSON.stringify(template, null, 2)}\n`, 'utf8'));
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `CodeAtlas: failed to create project config: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  await vscode.window.showTextDocument(file);
+  return file;
 }
 
 /**

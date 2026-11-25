@@ -222,7 +222,7 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
       return undefined;
     }
     const word = document.getText(wordRange);
-    const records = await this.controller.findDefinitions(word, document.uri.toString(), position.line);
+    const records = await this.controller.findDefinitions(word, document.uri, position.line);
     if (records.length === 0) {
       // 无符号命中时回退到 C++20/26 语法特性说明（contract/reflection/module 等）。
       const snapshot = await this.syntax.analyze(document);
@@ -287,7 +287,7 @@ class CodeAtlasCompletionProvider implements vscode.CompletionItemProvider {
 
     const records =
       prefix.length >= 2
-        ? await this.controller.search(prefix, document.uri.toString(), position.line)
+        ? await this.controller.search(prefix, document.uri, position.line)
         : [];
     const moduleIds = new Set(filteredModules.map((record) => record.id));
     const seen = new Set<number>();
@@ -319,7 +319,7 @@ class CodeAtlasDocumentSymbolProvider implements vscode.DocumentSymbolProvider {
   constructor(private readonly controller: IndexController) {}
 
   async provideDocumentSymbols(document: vscode.TextDocument): Promise<vscode.DocumentSymbol[]> {
-    const records = await this.controller.getSymbolsByFile(document.uri.toString());
+    const records = await this.controller.getSymbolsByFile(document.uri);
     return records.map((record) => {
       const range = new vscode.Range(
         record.line,
