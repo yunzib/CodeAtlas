@@ -289,6 +289,10 @@ export interface IndexHealth extends IndexStats {
   parseErrorSamples: FileRecord[];
   /** 数据库文件字节数；内存库为 0 / Database size in bytes; 0 for in-memory. */
   databaseBytes: number;
+  /** 索引目录 / Index cache directory. */
+  cacheDir: string;
+  /** 索引目录是否可写；网络盘/只读共享时为 false / Whether the cache directory is writable. */
+  cacheWritable: boolean;
   /** Worker 所在进程的 RSS / RSS of the process hosting the worker. */
   processRssBytes: number;
   /** 当前 schema 版本 / Current schema version. */

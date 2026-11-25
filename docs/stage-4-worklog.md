@@ -408,3 +408,34 @@ npm run package
 - P1-7：局部变量/参数补全、include 路径补全、Signature Help、功能开关。
 - P1-8：与 clangd/C++ 扩展的语义高亮、诊断、补全共存策略。
 - 定位保持“clangd 的阅读补充”，不承诺完整 IntelliSense。
+
+## 15. 0.1.16：远程与网络路径确认
+
+### 15.1 SSH / WSL
+
+- 确认 VS Code 远程扩展宿主的 URI transformer：
+  - 进入扩展 API 的 `vscode-remote:` 会转换为 `file:`（远端路径）；
+  - 扩展发出的 `file:` 会转换回带 authority 的 `vscode-remote:`。
+- 因此 **插件安装在远端时不存在跨本地/远端路径问题**，Worker 也在远端读取 `fsPath`；原 `document.uri.scheme !== 'file'` 过滤不会误伤远程工作区。
+- `package.json` 增加 `"extensionKind": ["workspace"]`，明确扩展应在工作区所在端运行，避免被强制装到 UI 端后读不到远端文件。
+- 不做 URI 映射改造；Remote-SSH/WSL 实机 smoke 仍待执行。
+
+### 15.2 Samba / 映射网络驱动器
+
+- 路径与 URI 覆盖：
+  - 映射盘：`Z:\repo\a.cpp` → `file:///z%3A/repo/a.cpp`；
+  - UNC：`\\server\share\dir\a.cpp` → `file://server/share/dir/a.cpp`；
+  - 新增 Windows 测试覆盖映射盘与 UNC。
+- `cacheDir` 默认仍为 `<workspace>/.vscode/cache/codeatlas/`；可配置绝对路径到主机本地盘，网络盘慢时推荐这样做。
+- `Show Index Health` 增加索引目录与可写状态；只读共享/无权限时标记 `(read-only)`，便于判断保存失败原因。
+- 已知限制（写入 README）：
+  - SMB/CIFS 文件监听可能不完整，必要时手动全量索引；
+  - 只读共享需把 `cacheDir` 指到本地可写目录；
+  - Windows 映射大小写敏感共享时，`Foo.c`/`foo.c` 可能被视为同一文件。
+- 未做网络盘自动检测/自动迁移：映射盘无法可靠识别，默认路径按用户要求保持不变。
+
+### 15.3 验证
+
+- `npm run check` 与 `acceptance:stage1..4` 通过。
+- 新增 URI 测试：映射盘 `Z:`、UNC authority。
+- 仍需人工验证：Windows 映射盘上的读写、保存监听、索引库放本地盘 vs 网络盘；Remote-WSL/SSH 远端安装 smoke。

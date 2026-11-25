@@ -24,6 +24,18 @@ describe('canonicalFileUri', () => {
     // VS Code 的 Uri.toString() 是 file:///c%3A/...，索引必须使用同一形式。
     expect(canonicalFileUri('C:\\ws\\a.cpp')).toBe('file:///c%3A/ws/a.cpp');
     expect(canonicalFileUri('c:\\ws\\a.cpp')).toBe('file:///c%3A/ws/a.cpp');
+    // Samba 映射网络驱动器：盘符同样小写 + %3A。
+    expect(canonicalFileUri('Z:\\repo\\a.cpp')).toBe('file:///z%3A/repo/a.cpp');
+  });
+
+  it('keeps UNC paths as file URLs with an authority on Windows', () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+    const unc = '\\\\server\\share\\dir\\a.cpp';
+    // UNC 不走盘符编码：file://server/share/dir/a.cpp。
+    expect(canonicalFileUri(unc)).toBe(pathToFileURL(unc).href);
+    expect(canonicalFileUri(unc)).toBe('file://server/share/dir/a.cpp');
   });
 
   it('keeps drive casing normalization stable for the same file', () => {

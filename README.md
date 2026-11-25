@@ -17,7 +17,7 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。
 - `static` / 匿名 namespace 的 file-local 标记：源文件私有符号不会跨文件误跳；头文件 `static inline` 保持可跳转。
 - `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
-- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、进程 RSS 与 schema/grammar 版本。
+- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、进程 RSS 与 schema/grammar 版本。
 - 诊断、悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
@@ -138,6 +138,30 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 排除 `third_party` | ~2.1 s | 2.9 MB | ~94 MB |
 
 如果点击父类跳到了安装目录或其他无关目录的 `.cppm`，用 `include` 把索引限制到项目源码目录，或把这些目录加入 `exclude`。
+
+## 远程与网络路径 / Remote & Network
+
+| 场景 | 支持情况 | 说明 |
+| --- | --- | --- |
+| 本地 Windows / Linux 文件夹 | 支持 | 默认行为 |
+| Samba 映射网络驱动器（`Z:\repo`） | 支持 | 路径/URI 已覆盖；默认索引库在工作区 `.vscode/cache/codeatlas/` |
+| Windows UNC（`\\server\share\repo`） | 支持 | 索引 URI 为 `file://server/share/...` |
+| Linux SMB 挂载（`/mnt/share`） | 支持 | 普通 POSIX 路径 |
+| VS Code Remote-SSH / Remote-WSL / Dev Containers | 支持（**扩展需装在远端**） | `extensionKind` 为 `workspace`；远端扩展宿主看到的是远端 `file:` 路径，不存在跨本地/远端路径 |
+| 虚拟工作区（`vscode-vfs:`，如 GitHub 仓库） | 不支持 | Worker 读不到虚拟文件系统 |
+
+网络盘注意事项：
+
+- **索引库位置**：默认跟随工作区（`<workspace>/.vscode/cache/codeatlas/`）。网络盘上 SQLite 会反复读写整个索引库，速度慢时建议用 `cacheDir` 指到主机本地盘：
+  ```json
+  {
+    "cacheDir": "C:/Users/me/codeatlas-cache"
+  }
+  ```
+  `cacheDir` 只接受目录；相对路径按第一个工作区根目录解析，绝对路径按**扩展宿主所在机器**解析。Remote-SSH/WSL 中的绝对路径是远端路径，不是客户端本地路径。
+- **文件监听**：SMB/CIFS 的 inotify/文件事件可能不完整，保存后不一定触发增量索引；不可用时手动执行 `Start full index`（未变化文件会按 mtime/size 跳过）。
+- **只读共享**：默认缓存目录不可写时，请把 `cacheDir` 指到本地可写目录。
+- 大小写敏感共享通过 Windows 映射盘访问时，`Foo.c`/`foo.c` 可能被当成同一文件；这是平台大小写规则的边界。
 
 ## 开发 / Development
 

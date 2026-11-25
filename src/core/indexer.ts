@@ -10,7 +10,7 @@
  * - 单文件失败只记录并跳过，不中断全局索引。
  */
 
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { canonicalFileUri } from './uri';
 import { CppParser } from './parser';
@@ -425,11 +425,22 @@ export class IndexerService {
         databaseBytes = 0;
       }
     }
+    let cacheWritable = false;
+    try {
+      // 网络盘/只读共享在这里会失败；健康度报告据此提示迁移 cacheDir。
+      await fs.mkdir(this.options.cacheDir, { recursive: true });
+      await fs.access(this.options.cacheDir, fsConstants.W_OK);
+      cacheWritable = true;
+    } catch {
+      cacheWritable = false;
+    }
     return {
       ...stats,
       parseErrorFiles,
       parseErrorSamples,
       databaseBytes,
+      cacheDir: this.options.cacheDir,
+      cacheWritable,
       processRssBytes: process.memoryUsage().rss,
       schemaVersion: SCHEMA_VERSION,
       grammarVersion: GRAMMAR_VERSION,
