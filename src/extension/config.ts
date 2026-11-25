@@ -58,6 +58,19 @@ function readProjectConfig(): ProjectConfig {
 }
 
 /**
+ * 读取项目配置文件中的索引目录。
+ * Read the configured index directory from the project config.
+ *
+ * 只返回原始配置字符串；相对路径由调用方按工作区根目录解析。
+ * Returns the raw value; the caller resolves relative paths.
+ *
+ * @returns 目录配置；未配置时为 undefined / Configured directory, or undefined.
+ */
+export function readIndexCacheDir(): string | undefined {
+  return readProjectConfig().cacheDir;
+}
+
+/**
  * 读取索引配置。
  * Read the index configuration.
  *
@@ -123,13 +136,15 @@ export async function createProjectConfig(): Promise<vscode.Uri | undefined> {
   } catch {
     const template = {
       _comment:
-        'include=[] scans the whole workspace; add files/dirs to restrict. exclude adds globs; vendored dependencies are the usual memory driver. includePaths adds external roots.',
+        'include=[] scans the whole workspace; add files/dirs to restrict. exclude adds globs; vendored dependencies are the usual memory driver. cacheDir is a directory (relative to this workspace or absolute); empty keeps .vscode/cache/codeatlas.',
       include: [],
       // 依赖源码（third_party/vendor）通常占索引体积和内存的绝大部分；
       // 需要浏览它们时，从这里删除对应条目即可。
       exclude: ['third_party', '3rdparty', 'vendor', '**/build-*/**'],
       includePaths: [],
       defines: [],
+      // 只配置目录，不配置 index.db 文件名；未来拆分多个库文件时仍兼容。
+      cacheDir: '',
     };
     try {
       await vscode.workspace.fs.createDirectory(directory);

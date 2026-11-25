@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "publisher": "codeatlas",
   "license": "MIT",
   "engines": {

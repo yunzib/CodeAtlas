@@ -23,7 +23,7 @@ Zero-config, Source Insight-style C/C++ symbol indexing for VS Code.
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
 - 模块映射：记录 `export module` / `import` 边；侧边栏展示模块 Imports/Exports；import 后补全模块导出。
 - C++26：contract、reflection（`^^`）与 splice（`[: :]`）的语义高亮、折叠与悬停说明。
-- 文件保存/删除触发增量索引，索引库落盘到工作区 `.vscode/cache/codeatlas/`。
+- 文件保存/删除触发增量索引，索引库默认落盘到工作区 `.vscode/cache/codeatlas/`；项目配置 `cacheDir` 可改为其他目录（只配置目录）。
 - 条件编译的所有分支都参与索引，仅按条件标记降权，不做“活跃宏”判断。
 - 没有工作区目录时仍提供单文件语法高亮、折叠与诊断，并索引打开的源码及其模块对端。
 
@@ -60,6 +60,28 @@ Stage: on-demand indexing plus syntax, modules, and Webview search.
 - 模块对端按**模块名**配对，不依赖文件名：`text_face.cppm` 可以对应 `text_face_ft.cpp`。
 - 需要浏览重载或全部候选时，使用 `Ctrl/Cmd+T` 工作区符号搜索或 Webview 搜索。
 
+## 语法提示 / Syntax Features
+
+| 功能 | 当前能力 | 边界 |
+| --- | --- | --- |
+| 悬停 Hover | 符号种类、限定名、签名、文件位置、条件编译标记；无符号时回退显示 C++20/26 特性（module/import/concept/contract/reflection/splice） | 依赖索引；局部变量/参数不在索引中；不做类型推导 |
+| 补全 Completion | 按索引前缀搜索工作区符号；`import foo;` 后支持 `foo::` 的模块导出补全；`:` 为触发字符 | 只有全局/模块导出符号；没有局部变量、参数、成员、关键字、代码片段；不按类型过滤；未保存的新符号要等索引后出现 |
+| 语义高亮 | 自定义 Semantic Tokens：类型、类/结构体/枚举、函数/方法、宏、变量、字段、枚举项、命名空间、模块名、关键字、注释、字符串、数字、运算符、C++26 `^^` / `[: :]` | 语法级分类，不做类型解析；与 clangd/C++ 扩展的语义高亮可能重叠或冲突，暂无开关 |
+| 折叠 Folding | 函数、类、命名空间、预处理分支、注释、requires 等 | 语法级 |
+| 大纲 Document Symbols | 来自索引的函数/类/字段等 | 只有索引符号，函数内局部变量不显示；依赖保存后的索引 |
+| 诊断 Diagnostics | Tree-sitter ERROR/MISSING 报为错误，单文件、300ms 防抖 | 只做语法错误，不是编译诊断；宏密集/新语法可能误报；目前没有开关 |
+| 签名提示 Signature Help | 未实现 | — |
+| 代码操作 / 快速修复 / 重命名 / Inlay Hints / 格式化 / 调用层级 | 未实现 | — |
+
+关键区别：
+
+- **高亮、折叠、诊断**直接解析当前文档，包含未保存内容。
+- **补全、悬停、定义、大纲**依赖索引；索引只收文件级声明/定义，不收函数内局部变量和参数。
+- 补全是“工作区符号前缀 + 模块导出”，不是类型感知的成员补全；`obj.` 不会按 `obj` 的类型列成员。
+- 语义高亮是语法分类，同名变量/函数按语法位置分类，可能与 clangd 不完全一致。
+- 单文件/无工作区模式：高亮、折叠、诊断可用；补全会随打开文件被索引而逐步可用。
+- 写代码时的完整 IntelliSense 建议继续使用 clangd；CodeAtlas 的补全更适合按名字找全局符号/模块导出。
+
 ## 右侧布局 / Right Side Layout
 
 VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Bar。可任选一种方式：
@@ -95,13 +117,15 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
   "exclude": ["third_party", "**/generated/**"],
   "includePaths": ["../shared/include"],
   "defines": ["CONFIG_SMP"],
-  "maxFileSizeKB": 4096
+  "maxFileSizeKB": 4096,
+  "cacheDir": ".cache/codeatlas"
 }
 ```
 
 - `include`：只索引这些工作区相对文件/目录；`[]` 表示整个工作区。
 - `exclude`：在 VS Code 设置与默认排除之外追加 glob；`[]` 表示只用默认值。
 - `includePaths` / `defines` / `maxFileSizeKB`：覆盖对应 VS Code 设置。
+- `cacheDir`：索引库**目录**（不是 `index.db` 文件路径）。相对路径按第一个工作区根目录解析，绝对路径直接使用；为空/缺省保持 `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，为后续拆分多个库文件预留。修改后 Worker 会自动重启并使用新目录，新目录从打开文件/手动全量索引开始填充。
 - 文件变化会自动重读并触发全量重建索引。
 - 配置文件目前按第一个工作区根目录读取；多根工作区可先用 `include`/`exclude` 缩小范围。
 - **生成的配置模板默认排除 `third_party` / `3rdparty` / `vendor` 与 `build-*`**：依赖源码通常是索引体积和内存的主要来源；需要浏览它们时，从 `exclude` 中删除对应条目并重建索引。
@@ -150,7 +174,8 @@ npm run package            # 生成 VSIX
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。
 - 符号树最多展示 5000 个文件、每文件 5000 个符号；尚无虚拟化分页。
 - Webview 搜索尚未在真实 VS Code 窗口中做人工 UI 验收。
-- 索引存于工作区 `.vscode/cache/codeatlas/`；schema 升级后首次打开会重建索引。
+- 索引默认存于工作区 `.vscode/cache/codeatlas/`，可用项目配置 `cacheDir` 改到其他目录；只接受目录，误填 `.db` 文件会回退默认目录。schema 升级后首次打开会重建索引。
+- `cacheDir` 与项目配置一样只读取第一个工作区根目录；修改后 Worker 自动重启，旧目录中的索引不会迁移。
 - SQLite 由 sql.js 运行在 WASM 内存中，索引库越大，稳定内存越高；排除 `third_party/vendor` 是最有效的降内存手段。
 
 ## 许可 / License

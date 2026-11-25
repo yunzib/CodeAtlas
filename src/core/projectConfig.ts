@@ -3,13 +3,15 @@
  * Project config parser for the data fields of `.vscode/codeatlas.json`.
  *
  * 职责 / Responsibilities:
- * - 校验并规范化 include/exclude/includePaths/defines/maxFileSizeKB。
+ * - 校验并规范化 include/exclude/includePaths/defines/maxFileSizeKB/cacheDir。
  * - 对非法 JSON 或错误类型返回空配置，不阻塞索引。
  *
  * 边界 / Boundaries:
  * - 不读取文件、不依赖 vscode；文件定位由扩展层完成。
  * - 不处理 VS Code 设置合并或重索引。
  */
+
+import path from 'node:path';
 
 /** 项目配置文件字段 / Project config file fields. */
 export interface ProjectConfig {
@@ -23,6 +25,16 @@ export interface ProjectConfig {
   defines?: string[];
   /** 单文件大小上限 / Per-file size cap. */
   maxFileSizeKB?: number;
+  /**
+   * 索引库所在目录（不是文件路径）。
+   * Directory that holds the index database(s), not a file path.
+   *
+   * 相对路径按第一个工作区根目录解析；绝对路径直接使用。留空时保持
+   * `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，
+   * 未来拆分多个库文件时无需改配置。
+   * Relative to the first workspace root; empty keeps the default directory.
+   */
+  cacheDir?: string;
 }
 
 /**
@@ -64,7 +76,42 @@ export function parseProjectConfig(text: string): ProjectConfig {
   if (typeof record.maxFileSizeKB === 'number' && record.maxFileSizeKB > 0) {
     config.maxFileSizeKB = record.maxFileSizeKB;
   }
+  if (typeof record.cacheDir === 'string' && record.cacheDir.trim()) {
+    config.cacheDir = record.cacheDir.trim();
+  }
   return config;
+}
+
+/**
+ * 解析索引目录配置。
+ * Resolve the configured index directory.
+ *
+ * 只接受目录：相对路径按第一个工作区根目录解析，绝对路径原样使用；
+ * 未配置或没有工作区时使用默认目录。数据库文件名仍由索引器决定，
+ * 这样未来拆成多个库文件时无需改配置。
+ * Relative paths resolve against the first workspace root; the file name stays internal.
+ *
+ * @param configured 项目配置中的 `cacheDir` / Configured `cacheDir`.
+ * @param workspaceRoot 第一个工作区根目录 / First workspace root.
+ * @param fallback 默认目录 / Default directory.
+ * @returns 绝对目录路径 / Absolute directory path.
+ */
+export function resolveProjectCacheDir(
+  configured: string | undefined,
+  workspaceRoot: string | undefined,
+  fallback: string,
+): string {
+  const value = configured?.trim();
+  if (!value) {
+    return fallback;
+  }
+  if (path.isAbsolute(value)) {
+    return path.resolve(value);
+  }
+  if (!workspaceRoot) {
+    return fallback;
+  }
+  return path.resolve(workspaceRoot, value);
 }
 
 /** 规范化为非空字符串数组 / Normalize to a non-empty string array. */

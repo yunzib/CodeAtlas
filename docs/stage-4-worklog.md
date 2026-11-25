@@ -343,3 +343,68 @@ npm run package
 - include 排序只做直接 include，不做传递闭包；`../` 形式的 include 目标可能无法按路径后缀匹配。
 - 搜索过滤（P1-3）、诊断降噪（P1-4）、Linux CI（P0-6）仍待做。
 - schema 9 升级会重建索引。
+
+## 13. 0.1.15：索引目录可配置
+
+### 13.1 配置
+
+- 项目配置 `.vscode/codeatlas.json` 新增 `cacheDir`：
+  - 只接受**目录**，不配置 `index.db` 文件名；
+  - 相对路径按第一个工作区根目录解析，绝对路径直接使用；
+  - 为空/缺省保持原有 `<workspace>/.vscode/cache/codeatlas/`；
+  - 误填 `.db` 文件路径时回退默认目录并写入输出日志。
+- 目录内当前仍使用 `index.db`，为后续拆分多个库文件预留。
+- 项目配置模板新增 `cacheDir: ""` 与说明。
+
+### 13.2 运行时
+
+- `IndexController` 启动时计算实际目录并传给 Worker。
+- 配置文件变化时比较新旧目录：
+  - 目录变化：先请求 Worker `flush` 旧库，再重启 Worker；watcher 复用，不重复注册；
+  - 目录不变：保持原有 `updateConfig + reindex` 流程。
+- 新目录不会迁移旧索引；打开文件/手动全量索引按原策略填充。
+
+### 13.3 验证
+
+- `test/projectConfig.test.ts`：`cacheDir` 解析/空白忽略、相对路径/绝对路径/默认目录解析。
+- `npm run check` 与 `acceptance:stage1..4` 通过。
+- 目录切换为 VS Code 扩展宿主行为，需安装 VSIX 人工确认。
+
+### 13.4 已知限制
+
+- `cacheDir` 与其他项目配置一样只读取第一个工作区根目录。
+- 修改目录会重启 Worker，当前内存中的未落盘状态由 `flush` 保护；旧目录文件不删除、不迁移。
+
+## 14. 语法提示能力现状（0.1.15 文档补充）
+
+本节记录当前已实现的语法功能与边界，不改变行为；实现集中在：
+
+- `src/extension/syntaxProviders.ts`：Hover、Completion、DocumentSymbol、Folding、SemanticTokens、诊断调度。
+- `src/core/syntax.ts`：语义标记、折叠、诊断、C++20/26 特性快照。
+
+### 14.1 能力
+
+| 功能 | 实现 |
+| --- | --- |
+| Hover | `findDefinitions` 前 5 条：种类、限定名、签名、位置、条件标记；无符号时回退 C++20/26 特性说明 |
+| Completion | 2 字符以上前缀查询工作区符号；`import` 后的模块导出优先；`:` 触发；模块作用域过滤 |
+| 语义高亮 | 自定义 Semantic Tokens：类型/类/函数/方法/宏/变量/字段/命名空间/模块/关键字/注释/字符串/数字/运算符/C++26 |
+| 折叠 | 函数、类、命名空间、预处理分支、注释、requires |
+| 大纲 | 索引中的函数/类/字段；DocumentSymbol 使用索引位置 |
+| 诊断 | Tree-sitter ERROR/MISSING，单文件、300ms 防抖、2MB 上限 |
+
+### 14.2 边界
+
+- **数据源分裂**：高亮/折叠/诊断直接解析当前文档（含未保存内容）；补全/悬停/定义/大纲依赖索引（保存/打开后的状态）。
+- 索引跳过函数内局部变量与参数，因此补全/悬停不覆盖局部名；这不是 bug，是当前“全局阅读索引”的取舍。
+- 补全是工作区符号前缀 + 模块导出，不按类型过滤；`obj.` 不会按对象类型列成员。
+- 语义高亮只做语法分类，不做类型解析；与 clangd 的 Semantic Tokens 可能重叠，当前无开关。
+- 诊断只报语法错误，不是编译诊断；宏密集代码可能误报，当前无开关。
+- 未实现：Signature Help、代码操作/快速修复、重命名、Inlay Hints、格式化、调用层级。
+- 单文件/无工作区模式：高亮/折叠/诊断可用；补全随打开文件被索引而逐步可用。
+
+### 14.3 后续任务
+
+- P1-7：局部变量/参数补全、include 路径补全、Signature Help、功能开关。
+- P1-8：与 clangd/C++ 扩展的语义高亮、诊断、补全共存策略。
+- 定位保持“clangd 的阅读补充”，不承诺完整 IntelliSense。

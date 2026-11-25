@@ -9,8 +9,9 @@
  * - 不读取真实文件，不依赖 vscode。
  */
 
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseProjectConfig } from '../src/core/projectConfig';
+import { parseProjectConfig, resolveProjectCacheDir } from '../src/core/projectConfig';
 
 describe('parseProjectConfig', () => {
   it('parses supported fields and drops invalid entries', () => {
@@ -21,6 +22,7 @@ describe('parseProjectConfig', () => {
         includePaths: ['../shared/include'],
         defines: ['CONFIG_SMP'],
         maxFileSizeKB: 2048,
+        cacheDir: ' .cache/codeatlas ',
       }),
     );
     expect(config).toEqual({
@@ -29,7 +31,13 @@ describe('parseProjectConfig', () => {
       includePaths: ['../shared/include'],
       defines: ['CONFIG_SMP'],
       maxFileSizeKB: 2048,
+      cacheDir: '.cache/codeatlas',
     });
+  });
+
+  it('ignores an empty cacheDir', () => {
+    expect(parseProjectConfig('{"cacheDir":"   "}')).toEqual({});
+    expect(parseProjectConfig('{"cacheDir":42}')).toEqual({});
   });
 
   it('accepts excludeDirs as an alias', () => {
@@ -40,5 +48,27 @@ describe('parseProjectConfig', () => {
     expect(parseProjectConfig('{')).toEqual({});
     expect(parseProjectConfig('[]')).toEqual({});
     expect(parseProjectConfig('null')).toEqual({});
+  });
+});
+
+describe('resolveProjectCacheDir', () => {
+  const root = path.resolve('workspace-root');
+  const fallback = path.join(root, '.vscode', 'cache', 'codeatlas');
+
+  it('keeps the default directory when unset', () => {
+    expect(resolveProjectCacheDir(undefined, root, fallback)).toBe(fallback);
+    expect(resolveProjectCacheDir('  ', root, fallback)).toBe(fallback);
+  });
+
+  it('resolves relative directories against the workspace root', () => {
+    expect(resolveProjectCacheDir('.cache/codeatlas', root, fallback)).toBe(
+      path.resolve(root, '.cache', 'codeatlas'),
+    );
+  });
+
+  it('keeps absolute directories and falls back without a workspace', () => {
+    const absolute = path.resolve('shared-index-cache');
+    expect(resolveProjectCacheDir(absolute, root, fallback)).toBe(absolute);
+    expect(resolveProjectCacheDir('relative-cache', undefined, fallback)).toBe(fallback);
   });
 });

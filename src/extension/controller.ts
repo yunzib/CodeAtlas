@@ -27,7 +27,8 @@ import type {
   SymbolKind,
   SymbolRecord,
 } from '../core/types';
-import { isIndexEnabled, maxCandidates, readIndexConfig } from './config';
+import { resolveProjectCacheDir } from '../core/projectConfig';
+import { isIndexEnabled, maxCandidates, readIndexCacheDir, readIndexConfig } from './config';
 import { StatusBar } from './status';
 
 /**
@@ -67,6 +68,8 @@ export class IndexController implements vscode.Disposable {
     symbols: 0,
   };
   private disposed = false;
+  /** 当前 Worker 使用的索引目录；用于检测配置变化并重启 / Active index directory. */
+  private cacheDir: string | undefined;
 
   /**
    * 创建索引控制器。
@@ -119,14 +122,12 @@ export class IndexController implements vscode.Disposable {
     const workerPath = vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'indexWorker.js').fsPath;
     const wasmDir = vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'wasm').fsPath;
     const workspaceRoots = folders.map((folder) => folder.uri.fsPath);
-    // 有工作区时按构想文档落盘到 <workspace>/.vscode/cache/；
-    // 单文件模式没有工作区，退回扩展存储目录，只用于语法/空索引。
-    const cacheDir =
-      workspaceRoots.length > 0
-        ? path.join(workspaceRoots[0]!, '.vscode', 'cache', 'codeatlas')
-        : (this.context.storageUri ?? this.context.globalStorageUri).fsPath;
+    // 项目配置可覆盖索引目录；只配置目录，index.db 文件名仍由索引器决定。
+    const cacheDir = this.computeCacheDir(workspaceRoots);
+    this.cacheDir = cacheDir;
 
     this.output.appendLine(`[CodeAtlas] starting worker: ${workerPath}`);
+    this.output.appendLine(`[CodeAtlas] index directory: ${cacheDir}`);
     const client = new IndexWorkerClient(workerPath);
     this.client = client;
     this.clientEvents = client.onEvent((event, data) => {
@@ -142,14 +143,17 @@ export class IndexController implements vscode.Disposable {
     });
 
     // 监听 glob 由 SOURCE_EXTENSIONS 派生，保证与扫描器支持的类型完全一致。
-    // 单文件模式没有工作区，不创建 watcher。
-    if (workspaceRoots.length > 0) {
+    // 单文件模式没有工作区，不创建 watcher。Worker 因索引目录变化重启时，
+    // watcher 已存在则复用，避免重复注册事件。
+    if (workspaceRoots.length > 0 && !this.watcher) {
       this.watcher = vscode.workspace.createFileSystemWatcher(SOURCE_GLOB);
       this.watcher.onDidCreate((uri) => this.scheduleIndex(uri));
       this.watcher.onDidChange((uri) => this.scheduleIndex(uri));
       this.watcher.onDidDelete((uri) => this.removeIndex(uri));
+    }
 
-      // 项目配置文件变化需要立即重读并重建索引。
+    // 项目配置文件变化需要立即重读并重建索引。
+    if (workspaceRoots.length > 0 && !this.configWatcher) {
       this.configWatcher = vscode.workspace.createFileSystemWatcher(
         '**/.vscode/{codeatlas,cppindex}.json',
       );
@@ -186,6 +190,33 @@ export class IndexController implements vscode.Disposable {
     for (const document of vscode.workspace.textDocuments) {
       this.indexOpenedDocument(document);
     }
+  }
+
+  /**
+   * 计算索引目录。
+   * Resolve the index cache directory.
+   *
+   * 默认 `<第一个工作区>/.vscode/cache/codeatlas`；项目配置 `cacheDir`
+   * 可覆盖为相对/绝对目录。单文件模式沿用扩展存储目录。
+   * Project config overrides the default directory; only directories are accepted.
+   *
+   * @param workspaceRoots 工作区根目录 / Workspace roots.
+   * @returns 绝对目录路径 / Absolute directory path.
+   */
+  private computeCacheDir(workspaceRoots: string[]): string {
+    const fallback =
+      workspaceRoots.length > 0
+        ? path.join(workspaceRoots[0]!, '.vscode', 'cache', 'codeatlas')
+        : (this.context.storageUri ?? this.context.globalStorageUri).fsPath;
+    const configured = readIndexCacheDir();
+    if (configured && path.extname(configured).toLowerCase() === '.db') {
+      // 配置项只接受目录；误填 index.db 时退回默认目录，避免创建 foo.db/ 目录。
+      this.output.appendLine(
+        `[CodeAtlas] cacheDir must be a directory, not a .db file: ${configured}; using default.`,
+      );
+      return fallback;
+    }
+    return resolveProjectCacheDir(configured, workspaceRoots[0], fallback);
   }
 
   /**
@@ -596,12 +627,32 @@ export class IndexController implements vscode.Disposable {
    * Reload project config and rebuild the index after config file changes.
    */
   private async reloadProjectConfig(): Promise<void> {
-    if (!this.client) {
+    const client = this.client;
+    if (!client) {
       return;
     }
+
+    // 索引目录变化无法在当前 Worker 内热切换：先落盘旧库，再重启 Worker。
+    // 新目录会由下一次打开文件/手动全量索引逐步填充。
+    const workspaceRoots = vscode.workspace.workspaceFolders?.map((folder) => folder.uri.fsPath) ?? [];
+    const nextCacheDir = this.computeCacheDir(workspaceRoots);
+    if (nextCacheDir !== this.cacheDir) {
+      this.output.appendLine(
+        `[CodeAtlas] index directory changed: ${this.cacheDir ?? '(none)'} -> ${nextCacheDir}`,
+      );
+      this.clientEvents?.dispose();
+      this.clientEvents = undefined;
+      await client.request('flush').catch(() => undefined);
+      client.dispose();
+      this.client = undefined;
+      this.cacheDir = undefined;
+      this.start();
+      return;
+    }
+
     try {
-      await this.client.request('updateConfig', readIndexConfig());
-      await this.client.request('reindex', { force: true });
+      await client.request('updateConfig', readIndexConfig());
+      await client.request('reindex', { force: true });
     } catch (error) {
       this.output.appendLine(`[CodeAtlas] project config reload failed: ${String(error)}`);
     }
@@ -623,6 +674,7 @@ export class IndexController implements vscode.Disposable {
     this.configWatcher = undefined;
     this.client?.dispose();
     this.client = undefined;
+    this.cacheDir = undefined;
     this.updateStatus({
       phase: 'disabled',
       totalFiles: 0,
