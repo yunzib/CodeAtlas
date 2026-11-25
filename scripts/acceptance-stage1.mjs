@@ -1,0 +1,253 @@
+/**
+ * @file 阶段一验收：用打包后的 Worker 在无构建文件的内核子集上跑完整链路。
+ * Stage-one acceptance: run the packaged worker against a build-file-free kernel subset.
+ *
+ * 职责 / Responsibilities:
+ * - 生成临时工作区与缓存目录，启动 dist/indexWorker.js。
+ * - 通过 RPC 完成 init → ready → stats → search → definitions。
+ * - 断言全局搜索与名字跳转可用，并输出验收摘要。
+ *
+ * 边界 / Boundaries:
+ * - 不启动 VS Code 扩展宿主，因此不验证 UI 渲染。
+ * - 不生成 Makefile/CMake/compile_commands.json，确保索引不依赖构建信息。
+ * - 只用于本地/CI 验收，不参与 VSIX 打包。
+ */
+
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const workerPath = path.join(root, 'dist', 'indexWorker.js');
+const wasmDir = path.join(root, 'dist', 'wasm');
+
+/** 简单断言 / Minimal assertion. */
+function assert(condition, message) {
+  if (!condition) {
+    throw new Error(message);
+  }
+}
+
+/** 写入无构建文件的内核子集 / Write a kernel subset without build files. */
+async function writeKernelSubset(workspace) {
+  const includeDir = path.join(workspace, 'include', 'linux');
+  const schedDir = path.join(workspace, 'kernel', 'sched');
+  const archDir = path.join(workspace, 'arch', 'x86', 'kernel');
+  await fs.mkdir(includeDir, { recursive: true });
+  await fs.mkdir(schedDir, { recursive: true });
+  await fs.mkdir(archDir, { recursive: true });
+
+  await fs.writeFile(
+    path.join(includeDir, 'sched.h'),
+    `#ifndef _LINUX_SCHED_H
+#define _LINUX_SCHED_H
+
+struct task_struct {
+  int pid;
+  unsigned long state;
+};
+
+enum task_state { TASK_RUNNING, TASK_INTERRUPTIBLE };
+
+struct task_struct *find_task_by_pid(int pid);
+void schedule(void);
+
+#ifdef CONFIG_SMP
+int smp_processor_id(void);
+#else
+int raw_smp_processor_id(void);
+#endif
+
+#endif
+`,
+  );
+
+  await fs.writeFile(
+    path.join(schedDir, 'core.c'),
+    `#include <linux/sched.h>
+
+struct task_struct *find_task_by_pid(int pid) {
+  return 0;
+}
+
+void schedule(void) {
+}
+`,
+  );
+
+  await fs.writeFile(
+    path.join(archDir, 'smp.c'),
+    `#include <linux/sched.h>
+
+#ifdef CONFIG_SMP
+int smp_processor_id(void) {
+  return 0;
+}
+#endif
+`,
+  );
+}
+
+/**
+ * 启动 Worker 并建立最小 RPC 客户端。
+ * Start the worker and create a minimal RPC client.
+ */
+function createClient() {
+  // stdout/stderr 必须在构造时开启，否则 Worker 内部错误不会显示。
+  const worker = new Worker(workerPath, { stdout: true, stderr: true });
+  worker.stdout.on('data', (chunk) => process.stdout.write(`[worker] ${chunk}`));
+  worker.stderr.on('data', (chunk) => process.stderr.write(`[worker] ${chunk}`));
+  let closing = false;
+  const pending = new Map();
+  const statuses = [];
+  let nextId = 1;
+  let resolveReady;
+  let rejectReady;
+  let readyTimer;
+
+  const ready = new Promise((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  readyTimer = setTimeout(() => rejectReady(new Error('Timed out waiting for index ready')), 60_000);
+
+  worker.on('message', (message) => {
+    if (message.kind === 'response') {
+      const entry = pending.get(message.id);
+      if (!entry) {
+        return;
+      }
+      pending.delete(message.id);
+      if (message.error) {
+        entry.reject(new Error(message.error.message));
+      } else {
+        entry.resolve(message.result);
+      }
+      return;
+    }
+
+    if (message.kind === 'event' && message.event === 'status') {
+      statuses.push(message.data);
+      if (message.data.phase === 'ready') {
+        clearTimeout(readyTimer);
+        resolveReady(message.data);
+      } else if (message.data.phase === 'error') {
+        clearTimeout(readyTimer);
+        rejectReady(new Error(message.data.message ?? 'Indexing failed'));
+      }
+    } else if (message.kind === 'event' && message.event === 'error') {
+      console.error('[worker error]', message.data);
+    }
+  });
+
+  worker.on('error', (error) => {
+    if (!closing) {
+      console.error('[worker crash]', error);
+    }
+    rejectReady(error);
+  });
+  worker.on('exit', (code) => {
+    // terminate() 会以非零码退出，这是主动关闭而不是故障。
+    if (!closing && code !== 0) {
+      console.error(`[worker exit] code ${code}`);
+      rejectReady(new Error(`Worker exited with code ${code}`));
+    }
+  });
+
+  return {
+    worker,
+    statuses,
+    ready,
+    async terminate() {
+      closing = true;
+      await worker.terminate();
+    },
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }, 30_000);
+        pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        worker.postMessage({ kind: 'request', id, method, params });
+      });
+    },
+  };
+}
+
+const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-ws-'));
+const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-cache-'));
+const client = createClient();
+
+try {
+  await writeKernelSubset(workspace);
+
+  await client.request('init', {
+    folders: [workspace],
+    cacheDir,
+    wasmDir,
+    config: {
+      exclude: ['**/.git/**', '**/node_modules/**'],
+      maxFileSizeKB: 4096,
+      includePaths: [],
+      defines: [],
+      maxCandidates: 100,
+    },
+  }).catch((error) => {
+    console.error('[init failed]', error);
+    throw error;
+  });
+
+  const ready = await client.ready;
+  const stats = await client.request('stats');
+  assert(stats.files >= 3, `expected at least 3 indexed files, got ${stats.files}`);
+  assert(stats.symbols >= 8, `expected at least 8 symbols, got ${stats.symbols}`);
+
+  const search = await client.request('search', { query: 'task_str', limit: 10 });
+  assert(search.some((symbol) => symbol.name === 'task_struct'), 'task_struct not found by prefix search');
+
+  const schedule = await client.request('search', { query: 'schedule', limit: 10 });
+  assert(schedule.some((symbol) => symbol.name === 'schedule'), 'schedule not found');
+
+  const coreUri = pathToFileURL(path.join(workspace, 'kernel', 'sched', 'core.c')).href;
+  const definitions = await client.request('definitions', {
+    query: 'task_struct',
+    limit: 10,
+    currentUri: coreUri,
+    currentLine: 0,
+  });
+  const definition = definitions.find((symbol) => symbol.name === 'task_struct');
+  assert(definition, 'definition for task_struct not found');
+  assert(definition.uri.endsWith('/include/linux/sched.h'), 'task_struct should resolve to the header');
+  assert(definition.role === 'definition', 'task_struct should be a definition');
+
+  const conditional = search.find((symbol) => symbol.name === 'smp_processor_id');
+  if (conditional) {
+    assert(conditional.conditional === true, 'CONFIG_SMP symbol should be marked conditional');
+  }
+
+  console.log('[acceptance] ready:', ready.message);
+  console.log('[acceptance] stats:', JSON.stringify(stats));
+  console.log('[acceptance] search task_str:', search.map((symbol) => symbol.name).join(', '));
+  console.log(
+    '[acceptance] definition task_struct ->',
+    definitions.map((symbol) => `${symbol.name}@${symbol.uri}`).join(', '),
+  );
+  console.log('[acceptance] PASS: stage-one indexing, search, and navigation');
+} finally {
+  await client.terminate();
+  await fs.rm(workspace, { recursive: true, force: true });
+  await fs.rm(cacheDir, { recursive: true, force: true });
+}

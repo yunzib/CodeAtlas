@@ -1,0 +1,171 @@
+{
+  "name": "codeatlas-cpp",
+  "displayName": "CodeAtlas C++",
+  "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
+  "version": "0.1.3",
+  "publisher": "codeatlas",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:codeatlas.symbols"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeatlas.reindex",
+        "title": "CodeAtlas: Reindex Workspace"
+      },
+      {
+        "command": "codeatlas.showStatus",
+        "title": "CodeAtlas: Show Index Status"
+      },
+      {
+        "command": "codeatlas.refreshSymbols",
+        "title": "CodeAtlas: Refresh Symbol Tree",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "codeatlas.openSearch",
+        "title": "CodeAtlas: Search Symbols",
+        "icon": "$(search)"
+      },
+      {
+        "command": "codeatlas.moveToRightSide",
+        "title": "CodeAtlas: Move Symbols to Right Side",
+        "icon": "$(arrow-right)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codeatlas",
+          "title": "CodeAtlas",
+          "icon": "media/codeatlas.svg"
+        }
+      ]
+    },
+    "views": {
+      "codeatlas": [
+        {
+          "id": "codeatlas.symbols",
+          "name": "Symbols"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "codeatlas.symbols",
+        "contents": "No indexed symbols yet. Open a folder with C/C++ sources to build the index.\n[Open Folder](command:vscode.openFolder)\n[Search Symbols](command:codeatlas.openSearch)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "codeatlas.openSearch",
+          "when": "view == codeatlas.symbols",
+          "group": "navigation"
+        },
+        {
+          "command": "codeatlas.refreshSymbols",
+          "when": "view == codeatlas.symbols",
+          "group": "navigation"
+        },
+        {
+          "command": "codeatlas.moveToRightSide",
+          "when": "view == codeatlas.symbols",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "CodeAtlas C++",
+      "properties": {
+        "codeatlas.index.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable background symbol indexing. / 启用后台符号索引。"
+        },
+        "codeatlas.index.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/.git/**",
+            "**/node_modules/**",
+            "**/build/**",
+            "**/out/**",
+            "**/dist/**",
+            "**/.vscode/**"
+          ],
+          "description": "Glob patterns to exclude from indexing. / 不参与索引的 glob 模式。"
+        },
+        "codeatlas.index.maxFileSizeKB": {
+          "type": "number",
+          "default": 4096,
+          "minimum": 1,
+          "description": "Skip source files larger than this size. / 超过该大小的源文件不索引。"
+        },
+        "codeatlas.search.maxCandidates": {
+          "type": "number",
+          "default": 500,
+          "minimum": 1,
+          "maximum": 5000,
+          "description": "Maximum candidate symbols returned to a view. / 返回给视图的最大候选符号数。"
+        },
+        "codeatlas.index.includePaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "L1: extra directories to scan, relative to the workspace root or absolute. / L1：额外扫描目录，相对工作区根目录或绝对路径。"
+        },
+        "codeatlas.index.defines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "L1: macros used only to rank conditional branches; no active-branch inference. / L1：仅用于条件分支排序的宏，不推断活跃分支。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.mjs --production",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "check:comments": "node scripts/check-comments.mjs",
+    "check": "npm run typecheck && npm run check:comments && npm test",
+    "acceptance:stage1": "npm run build && node scripts/acceptance-stage1.mjs",
+    "acceptance:stage2": "npm run build && node scripts/acceptance-stage2.mjs",
+    "acceptance:stage3": "npm run build && node scripts/acceptance-stage3.mjs",
+    "acceptance:stage4": "npm run build && node scripts/acceptance-stage4.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "package": "vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@willbooster/tree-sitter-cpp": "44.0.0",
+    "@willbooster/web-tree-sitter": "23.1.0",
+    "fts5-sql-bundle": "1.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/vscode": "~1.96.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.1"
+  }
+}

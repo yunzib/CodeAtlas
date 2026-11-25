@@ -1,0 +1,146 @@
+/**
+ * @file 索引 Worker 入口：承载解析、SQLite 与索引任务。
+ * Index worker entry point that hosts parsing, SQLite, and indexing.
+ *
+ * 职责 / Responsibilities:
+ * - 接收主线程 RPC，初始化 IndexerService。
+ * - 转发状态事件，处理搜索、定义、增量索引与退出。
+ * 边界 / Boundaries:
+ * - 不依赖 vscode；不直接操作 Webview 或 StatusBar。
+ */
+
+import { IndexerService } from '../core/indexer';
+import { serveWorkerRpc } from '../core/rpc';
+import { emptySyntaxSnapshot, SyntaxService } from '../core/syntax';
+import type { IndexerInitOptions, IndexConfig, IndexStatus, SearchOptions } from '../core/types';
+
+let service: IndexerService | undefined;
+let syntax: SyntaxService | undefined;
+/**
+ * init 成功前保持 pending，避免早到的搜索在数据库尚未打开时返回空结果。
+ * Stays pending until init succeeds so early searches do not see an empty database.
+ */
+let resolveReady!: () => void;
+let rejectReady!: (error: Error) => void;
+const ready = new Promise<void>((resolve, reject) => {
+  resolveReady = resolve;
+  rejectReady = reject;
+});
+// init 失败时若还没有请求在等待，防止产生 unhandledRejection。
+void ready.catch(() => undefined);
+
+// 先创建 RPC 服务，再在 init 处理器里把 onStatus 接到 rpc.emit 上。
+const rpc = serveWorkerRpc({
+  async init(params: unknown): Promise<void> {
+    const options = params as IndexerInitOptions;
+    service = new IndexerService({
+      ...options,
+      onStatus: (status: IndexStatus) => rpc.emit('status', status),
+    });
+    try {
+      await service.init();
+      // 索引解析器与语法提示解析器共用 grammar，但各自持有 Parser 实例。
+      syntax = new SyntaxService(service.createSyntaxParser());
+      resolveReady();
+    } catch (error) {
+      // 让已经排队的请求快速失败，而不是永远等待一个不会完成的初始化。
+      rejectReady(error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
+  },
+
+  async search(params: unknown) {
+    await ready;
+    return service?.search(params as SearchOptions) ?? [];
+  },
+
+  async definitions(params: unknown) {
+    await ready;
+    return service?.findDefinitions(params as SearchOptions) ?? [];
+  },
+
+  async symbolsByFile(params: unknown) {
+    await ready;
+    const { uri, limit } = params as { uri: string; limit?: number };
+    return service?.getSymbolsByFile(uri, limit) ?? [];
+  },
+
+  async files() {
+    await ready;
+    return service?.listFiles() ?? [];
+  },
+
+  async moduleExports(params: unknown) {
+    await ready;
+    const { modules } = params as { modules: string[] };
+    return service?.getModuleExports(modules) ?? [];
+  },
+
+  async moduleInfo(params: unknown) {
+    await ready;
+    const { name } = params as { name: string };
+    return service?.getModuleInfo(name) ?? { name, files: [], imports: [], exports: [] };
+  },
+
+  async syntax(params: unknown) {
+    await ready;
+    const { uri, text, version } = params as { uri: string; text: string; version: number };
+    return syntax?.analyze(uri, text, version) ?? emptySyntaxSnapshot();
+  },
+
+  async indexFile(params: unknown) {
+    await ready;
+    const { path } = params as { path: string };
+    await service?.indexFile(path);
+  },
+
+  async removeFile(params: unknown) {
+    await ready;
+    const { path } = params as { path: string };
+    await service?.removeFile(path);
+  },
+
+  async reindex(params: unknown) {
+    await ready;
+    const { force } = params as { force?: boolean };
+    await service?.reindex(force ?? true);
+  },
+
+  async updateConfig(params: unknown) {
+    await ready;
+    service?.updateConfig(params as IndexConfig);
+  },
+
+  async stats() {
+    await ready;
+    return service?.stats() ?? { files: 0, symbols: 0 };
+  },
+
+  async flush() {
+    await ready;
+    await service?.flush();
+  },
+
+  async dispose() {
+    await ready;
+    syntax?.dispose();
+    syntax = undefined;
+    await service?.dispose();
+    service = undefined;
+    rpc.dispose();
+  },
+});
+
+process.on('uncaughtException', (error) => {
+  // 未捕获异常后进程状态可能已不可信；先上报，再由 exitCode 让宿主感知并重建 Worker。
+  rpc.emit('error', { message: error.message, stack: error.stack });
+  process.exitCode = 1;
+});
+
+process.on('unhandledRejection', (reason) => {
+  rpc.emit('error', {
+    message: reason instanceof Error ? reason.message : String(reason),
+    stack: reason instanceof Error ? reason.stack : undefined,
+  });
+  process.exitCode = 1;
+});

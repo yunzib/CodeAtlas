@@ -1,0 +1,598 @@
+/**
+ * @file 符号提取器：把 Tree-sitter 语法树转换为索引符号。
+ * Symbol extractor that converts Tree-sitter syntax trees into index symbols.
+ *
+ * 职责 / Responsibilities:
+ * - 遍历声明、定义、宏、命名空间、类、枚举与 Modules 节点。
+ * - 记录名字、种类、角色、范围、作用域、模块名与条件分支标记。
+ * 边界 / Boundaries:
+ * - 不访问数据库，不依赖 vscode，不执行宏展开或类型推导。
+ * - 跳过函数体内部的局部变量，避免索引噪声。
+ */
+
+import type { Node, Tree } from '@willbooster/web-tree-sitter';
+import type { ExtractedSymbol, SymbolKind, SymbolRole } from './types';
+
+/**
+ * 一次文件提取的结果。
+ * Result of extracting one file.
+ *
+ * `parseErrors` 目前是 0/1 标记而非精确错误数：Tree-sitter 的 `hasError`
+ * 只能说明树中存在错误，逐节点统计既慢又对用户没有额外价值。
+ * `parseErrors` is a 0/1 flag because `hasError` is a boolean, not an error count.
+ */
+export interface ExtractionResult {
+  /** 提取到的全部符号 / All extracted symbols. */
+  symbols: ExtractedSymbol[];
+  /** 文件声明的模块名；非模块文件为空串 / Declared module name, empty if none. */
+  moduleName: string;
+  /** import 的模块名，阶段一只记录不解析 / Imported module names, recorded only. */
+  imports: string[];
+  /** 解析错误标记（0/1）/ Parse-error flag (0/1). */
+  parseErrors: number;
+}
+
+/** 作用域帧 / A scope frame used while walking the tree. */
+interface ScopeFrame {
+  name: string;
+  kind: 'namespace' | 'class' | 'struct' | 'union' | 'enum';
+}
+
+/**
+ * 遍历上下文。
+ * Walk context inherited by child nodes.
+ *
+ * 作用域与条件分支都随递归向下传递，而不是回溯时重新计算，
+ * 这样每个节点只需 O(1) 组合，避免在深层模板代码中反复拼接字符串。
+ * Scope and condition are threaded downward so each node pays O(1) to combine.
+ */
+interface WalkContext {
+  scopes: ScopeFrame[];
+  conditionalExpr: string;
+  conditionScore: number;
+  isExport: boolean;
+}
+
+/**
+ * 提取一个文件的全部符号。
+ * Extract all symbols from one syntax tree.
+ *
+ * 这是纯语法级提取：不展开宏、不做重载解析、不判断声明是否可达。
+ * 条件编译的每个分支都会被索引，只通过 `conditional` 标记降权，
+ * 因为阶段一无法可靠得知用户的编译宏集合。
+ * This is syntax-only extraction. Every conditional branch is indexed and only
+ * down-ranked, since stage one has no reliable macro configuration.
+ *
+ * @param tree 已解析的语法树，函数只读不改 / Parsed tree; read-only.
+ * @param uri 文件 URI，写入每个符号 / File URI copied into each symbol.
+ * @param defines L1 用户宏，仅用于条件分支排序 / L1 macros used only for ranking.
+ * @returns 符号、模块名、import 列表与错误标记 / Symbols, module name, imports, error flag.
+ */
+export function extractSymbols(tree: Tree, uri: string, defines: string[] = []): ExtractionResult {
+  const symbols: ExtractedSymbol[] = [];
+  const imports: string[] = [];
+  let moduleName = '';
+
+  const visit = (node: Node, context: WalkContext): void => {
+    switch (node.type) {
+      case 'module_declaration': {
+        const name = node.childForFieldName('name')?.text.trim() ?? moduleNameFromText(node.text);
+        if (name) {
+          moduleName = name;
+        }
+        return;
+      }
+      case 'import_declaration': {
+        const name = node.childForFieldName('name')?.text.trim() ?? importNameFromText(node.text);
+        if (name) {
+          imports.push(name);
+        }
+        return;
+      }
+      case 'export_declaration': {
+        for (const child of node.namedChildren) {
+          visit(child, { ...context, isExport: true });
+        }
+        return;
+      }
+      case 'template_declaration':
+      case 'linkage_specification': {
+        for (const child of node.namedChildren) {
+          if (child.type !== 'template_parameter_list') {
+            visit(child, context);
+          }
+        }
+        return;
+      }
+      case 'namespace_definition': {
+        const name = node.childForFieldName('name')?.text.trim() ?? '';
+        if (name) {
+          emit(node.childForFieldName('name')!, 'namespace', 'definition', context, node);
+        }
+        const body = node.childForFieldName('body');
+        if (body) {
+          visit(body, withScope(context, name, 'namespace'));
+        }
+        return;
+      }
+      case 'class_specifier':
+      case 'struct_specifier':
+      case 'union_specifier': {
+        const kind = node.type === 'class_specifier' ? 'class' : node.type === 'struct_specifier' ? 'struct' : 'union';
+        const nameNode = node.childForFieldName('name');
+        const body = node.childForFieldName('body');
+        if (nameNode) {
+          // `class Base;` 是前向声明，不是定义；否则 Ctrl+Click 会把它和真正定义一起返回。
+          emit(nameNode, kind, body ? 'definition' : 'declaration', context, node);
+        }
+        if (body) {
+          visit(body, withScope(context, nameNode?.text.trim() ?? '', kind));
+        }
+        return;
+      }
+      case 'enum_specifier': {
+        const nameNode = node.childForFieldName('name');
+        const body = node.childForFieldName('body');
+        if (nameNode) {
+          emit(nameNode, 'enum', body ? 'definition' : 'declaration', context, node);
+        }
+        if (body) {
+          visit(body, withScope(context, nameNode?.text.trim() ?? '', 'enum'));
+        }
+        return;
+      }
+      case 'function_definition': {
+        const declarator = node.childForFieldName('declarator');
+        if (declarator) {
+          emitDeclarator(declarator, isMethodContext(context) ? 'method' : 'function', 'definition', context, node);
+        }
+        // 函数体内部的局部变量不进入全局索引：它们是实现细节，
+        // 全局搜索应优先返回可复用的声明，而不是每个函数里的临时变量。
+        return;
+      }
+      case 'declaration': {
+        // 一条声明可能包含多个 declarator（int a, b = 2;），必须逐个提取，
+        // 否则会漏掉除第一个以外的变量。
+        const declarators = node.childrenForFieldName('declarator');
+        for (const declarator of declarators) {
+          const functionDeclarator = isFunctionDeclarator(declarator);
+          const kind: SymbolKind = functionDeclarator ? (isMethodContext(context) ? 'method' : 'function') : 'variable';
+          const role: SymbolRole = functionDeclarator ? 'declaration' : variableRole(node, declarator);
+          emitDeclarator(declarator, kind, role, context, node);
+        }
+        return;
+      }
+      case 'field_declaration': {
+        const declarators = node.childrenForFieldName('declarator');
+        for (const declarator of declarators) {
+          const isMethod = isFunctionDeclarator(declarator);
+          const kind: SymbolKind = isMethod ? 'method' : 'field';
+          // 类内只有声明、没有函数体；内联定义会被 grammar 解析为 function_definition。
+          // In-class members are declarations; inline bodies become function_definition nodes.
+          emitDeclarator(declarator, kind, isMethod ? 'declaration' : 'definition', context, node);
+        }
+        return;
+      }
+      case 'preproc_def':
+      case 'preproc_function_def': {
+        const nameNode = node.childForFieldName('name');
+        if (nameNode) {
+          // 宏是预处理器的全局文本替换，不受 namespace/class 作用域限制；
+          // 套用当前 scope 会生成 `kernel::container_of` 这类不存在于源码的限定名。
+          emit(nameNode, 'macro', 'definition', { ...context, scopes: [] }, node);
+        }
+        return;
+      }
+      case 'type_definition': {
+        const declarator = node.childForFieldName('declarator');
+        if (declarator) {
+          emitDeclarator(declarator, 'type_alias', 'definition', context, node);
+        }
+        // `typedef struct { ... } Foo;` 的成员只存在于 body 内；
+        // 该分支提前 return，必须显式下钻，否则成员会整体丢失。
+        for (const child of node.namedChildren) {
+          if (child !== declarator && isNamedTypeSpecifier(child.type)) {
+            visit(child, context);
+          }
+        }
+        return;
+      }
+      case 'alias_declaration': {
+        const nameNode = node.childForFieldName('name');
+        if (nameNode) {
+          emit(nameNode, 'type_alias', 'definition', context, node);
+        }
+        return;
+      }
+      case 'concept_definition': {
+        const nameNode = node.childForFieldName('name');
+        if (nameNode) {
+          emit(nameNode, 'concept', 'definition', context, node);
+        }
+        return;
+      }
+      case 'enumerator': {
+        const nameNode = node.childForFieldName('name');
+        if (nameNode) {
+          emit(nameNode, 'enumerator', 'definition', context, node);
+        }
+        return;
+      }
+      case 'preproc_ifdef':
+      case 'preproc_if':
+      case 'preproc_elif':
+      case 'preproc_else': {
+        // 头文件保护（#ifndef X / #define X）不是真正的条件分支：
+        // 若按条件处理，所有头文件符号都会被统一降权，排序会系统性偏向 .c 文件。
+        const guard = includeGuardName(node);
+        if (guard) {
+          for (const child of node.namedChildren) {
+            // guard 宏本身是内部实现，索引它只会制造噪声。
+            if (child.type === 'preproc_def' && child.childForFieldName('name')?.text.trim() === guard) {
+              continue;
+            }
+            visit(child, context);
+          }
+          return;
+        }
+
+        // 条件编译的所有分支都索引（架构红线），只用条件表达式标记降权。
+        // 不判断“活跃分支”，因为那需要完整宏配置，且会随用户配置变化而失效。
+        const condition = conditionalOf(node);
+        const conditionalExpr = combineConditions(context.conditionalExpr, condition);
+        const conditionScore = context.conditionScore + branchConditionScore(node, defines);
+        for (const child of node.namedChildren) {
+          visit(child, { ...context, conditionalExpr, conditionScore });
+        }
+        return;
+      }
+      case 'friend_declaration':
+      case 'using_declaration':
+      case 'namespace_alias_definition':
+      case 'static_assert_declaration':
+      case 'preproc_include':
+      case 'preproc_call':
+        return;
+      default: {
+        for (const child of node.namedChildren) {
+          visit(child, context);
+        }
+      }
+    }
+  };
+
+  const emit = (
+    nameNode: Node,
+    kind: SymbolKind,
+    role: SymbolRole,
+    context: WalkContext,
+    signatureNode: Node,
+  ): void => {
+    const name = nameNode.text.trim();
+    // 匿名类型没有稳定名字；裸 `operator` 通常意味着 grammar 未把运算符 token
+    // 归入 operator_name，写入索引只会产生无法跳转的噪声。
+    if (!name || name === 'operator' || name.startsWith('<anonymous')) {
+      return;
+    }
+    const scope = context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
+    const qualifiedName = scope ? `${scope}::${name}` : name;
+    symbols.push({
+      uri,
+      name,
+      qualifiedName,
+      kind,
+      role,
+      line: nameNode.startPosition.row,
+      character: nameNode.startPosition.column,
+      endLine: nameNode.endPosition.row,
+      endCharacter: nameNode.endPosition.column,
+      scope,
+      moduleName,
+      conditional: context.conditionalExpr.length > 0,
+      conditionalExpr: context.conditionalExpr,
+      conditionScore: context.conditionScore,
+      isExport: context.isExport,
+      signature: firstLine(signatureNode.text).slice(0, 240),
+    });
+  };
+
+  const emitDeclarator = (
+    declarator: Node,
+    kind: SymbolKind,
+    role: SymbolRole,
+    context: WalkContext,
+    signatureNode: Node,
+  ): void => {
+    const nameNode = findNameNode(declarator);
+    if (!nameNode) {
+      return;
+    }
+    const declaredScope = qualifiedScopeOf(declarator);
+    const scope = declaredScope ?? context.scopes.map((frame) => frame.name).filter(Boolean).join('::');
+    const name = nameNode.text.trim();
+    if (!name || name.startsWith('<anonymous')) {
+      return;
+    }
+    symbols.push({
+      uri,
+      name,
+      qualifiedName: scope ? `${scope}::${name}` : name,
+      kind,
+      role,
+      line: nameNode.startPosition.row,
+      character: nameNode.startPosition.column,
+      endLine: nameNode.endPosition.row,
+      endCharacter: nameNode.endPosition.column,
+      scope,
+      moduleName,
+      conditional: context.conditionalExpr.length > 0,
+      conditionalExpr: context.conditionalExpr,
+      conditionScore: context.conditionScore,
+      isExport: context.isExport,
+      signature: firstLine(signatureNode.text).slice(0, 240),
+    });
+  };
+
+  visit(tree.rootNode, { scopes: [], conditionalExpr: '', conditionScore: 0, isExport: false });
+
+  return {
+    symbols,
+    moduleName,
+    imports,
+    parseErrors: tree.rootNode.hasError ? 1 : 0,
+  };
+}
+
+/** 进入一个命名作用域 / Enter a named scope. */
+function withScope(context: WalkContext, name: string, kind: ScopeFrame['kind']): WalkContext {
+  if (!name) {
+    return context;
+  }
+  return { ...context, scopes: [...context.scopes, { name, kind }] };
+}
+
+/** 当前是否位于类/结构体/联合体内部 / Whether the current scope is a class-like body. */
+function isMethodContext(context: WalkContext): boolean {
+  return context.scopes.some((frame) => frame.kind === 'class' || frame.kind === 'struct' || frame.kind === 'union');
+}
+
+/** 判断声明是否是函数（而非函数指针变量）/ Whether a declarator declares a function. */
+function isFunctionDeclarator(node: Node): boolean {
+  if (node.type === 'init_declarator' || node.type === 'attributed_declarator') {
+    const inner = node.childForFieldName('declarator');
+    return inner ? isFunctionDeclarator(inner) : false;
+  }
+  if (node.type !== 'function_declarator') {
+    return false;
+  }
+  const inner = node.childForFieldName('declarator');
+  // int (*fp)(int) 是函数指针变量，不是函数声明。
+  return inner?.type !== 'parenthesized_declarator';
+}
+
+/** 变量是声明还是定义 / Whether a variable declaration is a definition. */
+function variableRole(declaration: Node, declarator: Node): SymbolRole {
+  const isExtern =
+    declaration.namedChildren.some(
+      (child) => child.type === 'storage_class_specifier' && child.text.trim() === 'extern',
+    ) ?? false;
+  const hasInitializer = declarator.type === 'init_declarator';
+  // `extern int x;` 只是声明；`extern int x = 1;` 带初始化，按 C++ 规则是定义。
+  return isExtern && !hasInitializer ? 'declaration' : 'definition';
+}
+
+/**
+ * 找到声明符中的名字节点。
+ * Find the name node inside a declarator.
+ *
+ * declarator 可能层层包裹 init/function/pointer/array/parenthesized 节点，
+ * 名字永远在最内层；按字段递归比按节点文本猜测更稳定。
+ * The name is always innermost; following fields is stabler than parsing text.
+ */
+function findNameNode(node: Node | null): Node | null {
+  if (!node) {
+    return null;
+  }
+  switch (node.type) {
+    case 'identifier':
+    case 'field_identifier':
+    case 'type_identifier':
+    case 'namespace_identifier':
+    case 'destructor_name':
+    case 'operator_name':
+    case 'statement_identifier':
+      return node;
+    case 'qualified_identifier':
+      // 多级限定名是右结合嵌套，必须继续下钻到最内层 identifier，
+      // 否则 `outer::Widget::draw` 会被当成名字 `Widget::draw`。
+      return findNameNode(node.childForFieldName('name') ?? lastNamedChild(node));
+    case 'template_function':
+    case 'template_method':
+    case 'template_type':
+      return node.childForFieldName('name') ?? findNameNode(lastNamedChild(node));
+    case 'function_declarator':
+    case 'pointer_declarator':
+    case 'reference_declarator':
+    case 'array_declarator':
+    case 'parenthesized_declarator':
+    case 'init_declarator':
+    case 'attributed_declarator': {
+      const inner = node.childForFieldName('declarator') ?? lastNamedChild(node);
+      return findNameNode(inner);
+    }
+    default: {
+      for (const child of node.namedChildren) {
+        const found = findNameNode(child);
+        if (found) {
+          return found;
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * 提取限定名中的作用域，例如 `void Kernel::run()` 中的 `Kernel`。
+ * Extract the qualifier from a qualified declarator.
+ *
+ * 类外定义不在 class_specifier 作用域内遍历，只能靠限定名恢复作用域；
+ * 去掉空白是为了让 `Kernel :: run` 与 `Kernel::run` 产生同一个 scope。
+ * Out-of-class definitions need this to recover their class scope.
+ */
+function qualifiedScopeOf(node: Node | null): string | null {
+  if (!node) {
+    return null;
+  }
+  switch (node.type) {
+    case 'qualified_identifier': {
+      const scope = node.childForFieldName('scope');
+      const name = node.childForFieldName('name');
+      const outer = scope ? scope.text.replace(/\s+/g, '') : '';
+      // grammar 对 `a::b::c` 采用右结合嵌套：外层 scope 是 `a`，
+      // name 仍是 qualified_identifier（`b::c`），必须递归拼接才是完整作用域。
+      if (name?.type === 'qualified_identifier') {
+        const inner = qualifiedScopeOf(name);
+        return [outer, inner].filter(Boolean).join('::') || null;
+      }
+      return outer || null;
+    }
+    case 'function_declarator':
+    case 'pointer_declarator':
+    case 'reference_declarator':
+    case 'array_declarator':
+    case 'parenthesized_declarator':
+    case 'init_declarator':
+    case 'attributed_declarator':
+      return qualifiedScopeOf(node.childForFieldName('declarator') ?? lastNamedChild(node));
+    default:
+      return null;
+  }
+}
+
+/**
+ * 判断节点是否是文件级 include guard，并返回 guard 宏名。
+ * Detect a file-level include guard and return its macro name.
+ *
+ * 只接受 translation_unit 直接子节点、`#ifndef X` 且同层第一个宏定义也是 X 的形式；
+ * 嵌套条件或 `#ifdef` 不会被误判，避免把真正的条件分支当成 guard。
+ * Only top-level `#ifndef X` immediately defining X qualifies.
+ */
+function includeGuardName(node: Node): string | null {
+  if (node.type !== 'preproc_ifdef' || node.parent?.type !== 'translation_unit') {
+    return null;
+  }
+  if (!node.text.trimStart().startsWith('#ifndef')) {
+    return null;
+  }
+  const name = node.childForFieldName('name')?.text.trim();
+  if (!name) {
+    return null;
+  }
+  const firstDefine = node.namedChildren.find((child) => child.type === 'preproc_def');
+  return firstDefine?.childForFieldName('name')?.text.trim() === name ? name : null;
+}
+
+/**
+ * 计算条件分支的排序分。
+ * Compute the ranking delta for a conditional branch.
+ *
+ * 只识别 `#ifdef NAME`、`#if defined(NAME)` 与它们的否定形式；`#else`/`#elif`
+ * 及复杂表达式返回 0。该分数不会改变 condition/conditional 标记，
+ * 也不代表分支真的活跃，仅让 L1 用户宏影响候选顺序。
+ * Recognizes simple positive/negative macro tests; never infers the active branch.
+ *
+ * @param node 预处理分支节点 / Preprocessor branch node.
+ * @param defines L1 用户宏 / L1 user macros.
+ * @returns 排序分，范围由宏数量决定 / Ranking delta.
+ */
+function branchConditionScore(node: Node, defines: string[]): number {
+  if (defines.length === 0) {
+    return 0;
+  }
+  const firstLine = (node.text.split('\n')[0] ?? '').toLowerCase();
+  let score = 0;
+  for (const raw of defines) {
+    const name = raw.split('=')[0]?.trim().toLowerCase() ?? '';
+    if (!name) {
+      continue;
+    }
+    if (
+      firstLine.startsWith('#ifndef') ||
+      firstLine.includes(`!defined(${name})`) ||
+      firstLine.includes(`!defined ${name}`)
+    ) {
+      score -= 1;
+    } else if (
+      firstLine.startsWith('#ifdef') ||
+      firstLine.includes(`defined(${name})`) ||
+      firstLine.includes(`defined ${name}`)
+    ) {
+      score += 1;
+    }
+  }
+  return score;
+}
+
+/** 条件分支的原始条件文本 / Raw condition text of a conditional branch. */
+function conditionalOf(node: Node): string {
+  // grammar 对 #if/#ifdef 暴露 condition 或 name 字段；#else 两者都没有，
+  // 只能从首行指令回退，保证每个分支都至少带一个可读标记。
+  const explicit = node.childForFieldName('condition') ?? node.childForFieldName('name');
+  if (explicit) {
+    return explicit.text.replace(/\s+/g, ' ').trim();
+  }
+  const firstLine = node.text.split('\n')[0] ?? '';
+  return firstLine.replace(/^#\s*(ifdef|ifndef|if|elif|else)\s*/, '').trim() || 'else';
+}
+
+/** 合并嵌套条件，限制长度避免数据库膨胀 / Combine nested conditions with a length cap. */
+function combineConditions(parent: string, child: string): string {
+  if (!parent) {
+    return child;
+  }
+  if (!child) {
+    return parent;
+  }
+  // 条件只用于展示和降权，240 字符足够区分常见分支；
+  // 无限拼接会让宏密集的内核头文件产生大量重复长字符串。
+  return `${parent} && ${child}`.slice(0, 240);
+}
+
+/** 直接从文本解析模块名 / Parse a module name from raw text. */
+function moduleNameFromText(text: string): string {
+  return text.replace(/^\s*(export\s+)?module\s+/, '').replace(/;.*$/s, '').trim();
+}
+
+/** 直接从文本解析 import 名 / Parse an import name from raw text. */
+function importNameFromText(text: string): string {
+  return text.replace(/^\s*(export\s+)?import\s+/, '').replace(/;.*$/s, '').trim();
+}
+
+/** 判断节点是否是可递归的命名类型节点 / Whether a child is a named type specifier worth visiting. */
+function isNamedTypeSpecifier(type: string): boolean {
+  return (
+    type === 'class_specifier' ||
+    type === 'struct_specifier' ||
+    type === 'union_specifier' ||
+    type === 'enum_specifier'
+  );
+}
+
+/** 最后一个命名子节点 / Last named child. */
+function lastNamedChild(node: Node): Node | null {
+  const children = node.namedChildren;
+  return children.length > 0 ? children[children.length - 1]! : null;
+}
+
+/**
+ * 单行签名：去掉换行后的首行，并压缩空白。
+ * First line of a declaration, normalized.
+ *
+ * 签名只用于搜索结果展示；截断到 240 字符可避免模板声明撑爆数据库和 tooltip。
+ * Signatures are display-only; the cap keeps template-heavy headers compact.
+ */
+function firstLine(text: string): string {
+  const newline = text.indexOf('\n');
+  return (newline >= 0 ? text.slice(0, newline) : text).replace(/\s+/g, ' ').trim();
+}

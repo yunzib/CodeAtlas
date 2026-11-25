@@ -1,0 +1,217 @@
+/**
+ * @file 公共类型定义：主线程、Worker、索引器与存储层共享的数据结构。
+ * Shared type definitions for the extension host, worker, indexer, and store.
+ *
+ * 职责 / Responsibilities:
+ * - 定义符号、文件、索引状态、配置与 RPC 消息的公共类型。
+ * 边界 / Boundaries:
+ * - 不包含运行时逻辑，不依赖 vscode。
+ */
+
+/** 符号种类 / Symbol kinds indexed by the extractor. */
+export type SymbolKind =
+  | 'function'
+  | 'method'
+  | 'class'
+  | 'struct'
+  | 'union'
+  | 'enum'
+  | 'enumerator'
+  | 'namespace'
+  | 'macro'
+  | 'variable'
+  | 'field'
+  | 'type_alias'
+  | 'concept';
+
+/** 符号角色 / Whether the occurrence defines or declares the symbol. */
+export type SymbolRole = 'definition' | 'declaration';
+
+/**
+ * 从语法树提取出的符号，尚未写入数据库。
+ * A symbol extracted from a syntax tree, not yet stored.
+ *
+ * 位置字段与 VS Code 的 Position 一致，均为 0-based；数据库按原值存储，
+ * 避免在索引层与视图层之间反复做 1-based/0-based 转换。
+ * Position fields follow VS Code's 0-based convention and are stored as-is.
+ */
+export interface ExtractedSymbol {
+  /** 所属文件的 file URI / File URI that owns the symbol. */
+  uri: string;
+  /** 未限定名字，例如 `schedule` / Unqualified name, e.g. `schedule`. */
+  name: string;
+  /** 带作用域的限定名，例如 `kernel::schedule` / Scope-qualified name. */
+  qualifiedName: string;
+  kind: SymbolKind;
+  role: SymbolRole;
+  /** 名字起始行（0-based）/ Zero-based start line of the name token. */
+  line: number;
+  /** 名字起始列（0-based）/ Zero-based start column of the name token. */
+  character: number;
+  /** 名字结束行（0-based）/ Zero-based end line of the name token. */
+  endLine: number;
+  /** 名字结束列（0-based）/ Zero-based end column of the name token. */
+  endCharacter: number;
+  /** 外层命名空间/类作用域，不含自身名字 / Enclosing scope, excluding the symbol itself. */
+  scope: string;
+  /** C++20 模块名；非模块文件为空串 / Module name, empty for non-module files. */
+  moduleName: string;
+  /** 是否位于条件编译分支内，仅用于排序降权 / Whether inside a conditional branch; ranking only. */
+  conditional: boolean;
+  /** 合并后的条件表达式，仅用于展示与排序 / Combined condition expression for display and ranking only. */
+  conditionalExpr: string;
+  /** 条件编译是否应提高排序优先级；仅来自 L1 defines，不做活跃判断 / Ranking boost from L1 defines only. */
+  conditionScore: number;
+  /** 是否由 `export` 声明导出 / Whether declared with `export`. */
+  isExport: boolean;
+  /** 声明首行摘要，最长 240 字符 / First-line declaration signature, capped at 240 chars. */
+  signature: string;
+}
+
+/** 数据库中的符号记录 / A symbol record loaded from the database. */
+export interface SymbolRecord extends ExtractedSymbol {
+  id: number;
+  fileId: number;
+}
+
+/**
+ * 数据库中的文件索引记录。
+ * A file row in the index database.
+ *
+ * `mtimeMs` 与 `size` 是增量索引的唯一判据：只有两者同时未变才跳过重解析。
+ * They are the only incremental signals: a file is skipped only when both match.
+ */
+export interface FileRecord {
+  id: number;
+  uri: string;
+  path: string;
+  /** 文件 mtime，epoch 毫秒 / File mtime in epoch milliseconds. */
+  mtimeMs: number;
+  size: number;
+  moduleName: string;
+  symbolCount: number;
+  /** 解析错误标记，0 或 1 / Parse-error flag, 0 or 1. */
+  parseErrors: number;
+  /** 写入索引的时间，epoch 毫秒 / Time indexed, in epoch milliseconds. */
+  indexedAt: number;
+}
+
+/**
+ * 写入索引前的文件元数据，不包含数据库生成的 id 与时间戳。
+ * File metadata before insertion, without database-generated id or timestamps.
+ */
+export interface FileMeta {
+  uri: string;
+  path: string;
+  mtimeMs: number;
+  size: number;
+  moduleName: string;
+  /** 文件 import 的模块名 / Modules imported by this file. */
+  imports: string[];
+  symbolCount: number;
+  parseErrors: number;
+}
+
+/**
+ * 索引配置，来自 VS Code 设置。
+ * Index configuration received from VS Code settings.
+ *
+ * `includePaths`/`defines` 属于 L1 显式配置，阶段一只做透传与持久化，
+ * 尚未参与解析或排序；不要据此宣称支持构建系统。
+ * L1 fields are carried through but not yet applied in stage one.
+ */
+export interface IndexConfig {
+  /** 排除 glob，相对工作区根目录 / Exclusion globs relative to each workspace root. */
+  exclude: string[];
+  /** 单文件大小上限（KB），超过则跳过 / Per-file size cap in KB. */
+  maxFileSizeKB: number;
+  /** L1：额外扫描/索引目录，相对工作区根目录或绝对路径 / L1 extra scan roots, relative or absolute. */
+  includePaths: string[];
+  /** L1：用户宏，仅用于条件分支排序 / L1 macros used only for conditional ranking. */
+  defines: string[];
+  /** 返回给视图的最大候选数 / Maximum candidates returned to views. */
+  maxCandidates: number;
+}
+
+/** 索引阶段 / Indexing phases exposed to the status bar. */
+export type IndexPhase = 'idle' | 'scanning' | 'indexing' | 'ready' | 'error' | 'disabled';
+
+/**
+ * 索引状态事件，由 Worker 推送给状态栏。
+ * Status event emitted by the worker to the status bar.
+ *
+ * `indexedFiles` 是数据库中已成功索引的文件总数，而 `processedFiles`
+ * 是本轮扫描已经处理过的数量；两者在增量索引时可能不同。
+ * `indexedFiles` is the total in the database, `processedFiles` is this pass.
+ */
+export interface IndexStatus {
+  phase: IndexPhase;
+  /** 本轮扫描发现的文件数 / Files discovered in this pass. */
+  totalFiles: number;
+  /** 本轮已处理文件数 / Files processed in this pass. */
+  processedFiles: number;
+  /** 数据库中已索引文件总数 / Total files present in the database. */
+  indexedFiles: number;
+  /** 数据库中的符号总数 / Total symbols in the database. */
+  symbols: number;
+  /** 供状态栏展示的附加信息 / Optional detail for the status bar. */
+  message?: string;
+}
+
+/**
+ * 搜索选项。
+ * Options for symbol search.
+ *
+ * `currentUri`/`currentLine` 只影响排序偏向（同文件、近距离优先），
+ * 不改变匹配条件，避免“跳转结果随光标漂移”破坏可预测性。
+ * They only bias ranking; matching itself stays cursor-independent.
+ */
+export interface SearchOptions {
+  /** 用户输入或光标处的名字 / User query or identifier under the cursor. */
+  query: string;
+  /** 最大候选数，由存储层再次夹紧 / Candidate cap, clamped by the store. */
+  limit: number;
+  /** 当前文件，用于同文件优先 / Current file, used for same-file preference. */
+  currentUri?: string;
+  /** 当前行（0-based），用于距离排序 / Current 0-based line, used for distance ranking. */
+  currentLine?: number;
+  /** 仅在这些符号种类中查找；空数组表示不返回候选 / Restrict to these kinds; [] yields none. */
+  kinds?: SymbolKind[];
+}
+
+/**
+ * 索引器初始化参数。
+ * Parameters used to initialize the worker-side indexer.
+ *
+ * 路径必须是绝对路径：Worker 的 cwd 与扩展宿主无关，相对路径会随启动方式漂移。
+ * All paths must be absolute because the worker's cwd is not the workspace root.
+ */
+export interface IndexerInitOptions {
+  /** 工作区根目录绝对路径，可多个 / Absolute workspace roots. */
+  folders: string[];
+  /** 索引数据库缓存目录 / Directory for the index database. */
+  cacheDir: string;
+  /** WASM 资源目录（dist/wasm）/ Directory containing the WASM assets. */
+  wasmDir: string;
+  config: IndexConfig;
+}
+
+/** 索引统计快照 / Aggregate index statistics. */
+export interface IndexStats {
+  /** 已索引文件数 / Indexed files. */
+  files: number;
+  /** 符号总数 / Total symbols. */
+  symbols: number;
+}
+
+/** 模块信息：文件、入边 import 与导出符号 / Module files, imports, and exported symbols. */
+export interface ModuleInfo {
+  /** 模块名 / Module name. */
+  name: string;
+  /** 属于该模块的文件 / Files declaring this module. */
+  files: FileRecord[];
+  /** 这些文件 import 的模块名 / Modules imported by these files. */
+  imports: string[];
+  /** 带 export 标记的符号 / Symbols marked with export. */
+  exports: SymbolRecord[];
+}

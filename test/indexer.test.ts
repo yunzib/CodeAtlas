@@ -1,0 +1,116 @@
+/**
+ * @file 索引服务集成测试：覆盖首次索引、增量、删除与排除规则。
+ * Indexer integration tests covering first index, incremental updates, deletion, and exclusions.
+ *
+ * 职责 / Responsibilities:
+ * - 在临时工作区中跑完整链路：扫描 → 解析 → 提取 → SQLite → 搜索。
+ * - 通过最终 ready 消息中的 `indexed N` 验证只重解析脏文件。
+ *
+ * 边界 / Boundaries:
+ * - 不启动 VS Code 扩展宿主；WASM 由测试辅助复制到临时目录。
+ */
+
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { IndexerService } from '../src/core/indexer';
+import type { IndexConfig, IndexStatus } from '../src/core/types';
+import { createTempDir, createWasmDir } from './helpers';
+
+let wasmDir: string;
+let workspace: string;
+let externalRoot: string;
+let indexer: IndexerService;
+const statuses: IndexStatus[] = [];
+
+const config: IndexConfig = {
+  exclude: ['**/build/**', '**/node_modules/**'],
+  maxFileSizeKB: 1024,
+  includePaths: [],
+  defines: [],
+  maxCandidates: 100,
+};
+
+/** 找到某次索引之后的第一条 ready 状态 / Find the first ready status after a marker. */
+function readyAfter(marker: number): IndexStatus | undefined {
+  return statuses.slice(marker).find((status) => status.phase === 'ready');
+}
+
+/** 等待文件系统 mtime 跨过增量判定阈值 / Wait for a distinguishable mtime. */
+async function waitForMtime(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+beforeAll(async () => {
+  wasmDir = await createWasmDir();
+  workspace = await createTempDir('codeatlas-index-');
+  externalRoot = await createTempDir('codeatlas-index-external-');
+  await fs.writeFile(
+    path.join(externalRoot, 'external.hpp'),
+    'struct ExternalType { int value; };\n',
+  );
+  await fs.writeFile(path.join(workspace, 'a.cpp'), 'int alpha() { return 1; }\n');
+  await fs.writeFile(path.join(workspace, 'b.cpp'), 'struct Beta { int value; };\n');
+  await fs.mkdir(path.join(workspace, 'build'), { recursive: true });
+  await fs.writeFile(path.join(workspace, 'build', 'generated.cpp'), 'int generated;\n');
+
+  indexer = new IndexerService({
+    folders: [workspace],
+    cacheDir: path.join(workspace, '.cache'),
+    wasmDir,
+    config,
+    onStatus: (status) => statuses.push(status),
+  });
+  await indexer.init();
+  await indexer.waitForIdle();
+});
+
+afterAll(async () => {
+  await indexer?.dispose();
+  await fs.rm(workspace, { recursive: true, force: true });
+  await fs.rm(externalRoot, { recursive: true, force: true });
+  await fs.rm(wasmDir, { recursive: true, force: true });
+});
+
+describe('IndexerService', () => {
+  it('runs the full pipeline, updates only dirty files, and removes deleted files', async () => {
+    // 首次索引：排除 build/，只索引两个文件。
+    expect(indexer.stats().files).toBe(2);
+    expect(indexer.stats().symbols).toBeGreaterThanOrEqual(3);
+    expect(indexer.search({ query: 'alpha', limit: 10 })[0]?.name).toBe('alpha');
+    expect(readyAfter(0)?.message).toContain('indexed 2');
+
+    // 修改一个文件：增量重扫只应重新解析它。
+    await waitForMtime();
+    await fs.writeFile(path.join(workspace, 'a.cpp'), 'int gamma() { return 2; }\n');
+    const afterModify = statuses.length;
+    await indexer.reindex(false);
+    expect(readyAfter(afterModify)?.message).toContain('indexed 1');
+    expect(indexer.search({ query: 'gamma', limit: 10 })[0]?.name).toBe('gamma');
+    expect(indexer.search({ query: 'alpha', limit: 10 })).toHaveLength(0);
+
+    // 删除文件：索引记录必须同步删除，避免跳转到不存在的路径。
+    await fs.rm(path.join(workspace, 'b.cpp'));
+    const afterDelete = statuses.length;
+    await indexer.reindex(false);
+    expect(readyAfter(afterDelete)?.phase).toBe('ready');
+    expect(indexer.stats().files).toBe(1);
+    expect(indexer.search({ query: 'Beta', limit: 10 })).toHaveLength(0);
+
+    // 排除目录中的新文件不应改变索引规模。
+    await fs.writeFile(path.join(workspace, 'build', 'ignored.cpp'), 'int ignored;\n');
+    await indexer.reindex(false);
+    expect(indexer.stats().files).toBe(1);
+
+    // 强制重扫：即使文件未变化也重新解析。
+    const afterForce = statuses.length;
+    await indexer.reindex(true);
+    expect(readyAfter(afterForce)?.message).toContain('indexed 1');
+
+    // L1 includePaths：工作区外目录也进入扫描范围。
+    indexer.updateConfig({ ...config, includePaths: [externalRoot] });
+    await indexer.reindex(true);
+    expect(indexer.stats().files).toBe(2);
+    expect(indexer.search({ query: 'ExternalType', limit: 10 })[0]?.name).toBe('ExternalType');
+  });
+});

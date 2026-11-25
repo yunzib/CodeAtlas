@@ -1,0 +1,362 @@
+/**
+ * @file 存储层测试：覆盖 FTS5 搜索、排序、删除与持久化。
+ * Store tests covering FTS5 search, ranking, deletion, and persistence.
+ *
+ * 职责 / Responsibilities:
+ * - 用内存库验证 FTS5 schema、前缀查询、候选排序与版本重建。
+ * - 用临时文件验证保存/重开后索引仍然可用。
+ *
+ * 边界 / Boundaries:
+ * - 不解析源码；符号由测试直接构造。
+ */
+
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { SqliteStore } from '../src/core/store';
+import type { ExtractedSymbol, FileMeta } from '../src/core/types';
+import { createTempDir, createWasmDir } from './helpers';
+
+let wasmDir: string;
+let sqliteWasm: string;
+let store: SqliteStore;
+
+beforeAll(async () => {
+  wasmDir = await createWasmDir();
+  sqliteWasm = path.join(wasmDir, 'sql-wasm.wasm');
+});
+
+afterAll(async () => {
+  await fs.rm(wasmDir, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  store = await SqliteStore.open({
+    wasmPath: sqliteWasm,
+    schemaVersion: 1,
+    grammarVersion: 'test-grammar',
+  });
+});
+
+afterEach(() => {
+  store.close();
+});
+
+/** 构造一个带默认值的符号 / Build a symbol with defaults. */
+function makeSymbol(
+  overrides: Partial<ExtractedSymbol> & Pick<ExtractedSymbol, 'name' | 'qualifiedName'>,
+): ExtractedSymbol {
+  return {
+    uri: 'file:///a.cpp',
+    kind: 'function',
+    role: 'definition',
+    line: 0,
+    character: 0,
+    endLine: 0,
+    endCharacter: 1,
+    scope: '',
+    moduleName: '',
+    conditional: false,
+    conditionalExpr: '',
+    conditionScore: 0,
+    isExport: false,
+    signature: '',
+    ...overrides,
+  };
+}
+
+/** 构造文件元数据 / Build file metadata. */
+function makeMeta(uri: string, symbols: ExtractedSymbol[], overrides: Partial<FileMeta> = {}): FileMeta {
+  return {
+    uri,
+    path: uri.replace('file:///', ''),
+    mtimeMs: 1,
+    size: 1,
+    moduleName: '',
+    imports: [],
+    symbolCount: symbols.length,
+    parseErrors: 0,
+    ...overrides,
+  };
+}
+
+describe('SqliteStore search', () => {
+  it('matches prefixes and split identifier parts', () => {
+    const uri = 'file:///kernel.cpp';
+    const symbols = [
+      makeSymbol({ uri, name: 'task_struct', qualifiedName: 'kernel::task_struct', kind: 'struct' }),
+      makeSymbol({ uri, name: 'task_state', qualifiedName: 'kernel::task_state', kind: 'enum' }),
+      makeSymbol({ uri, name: 'schedule', qualifiedName: 'kernel::schedule' }),
+    ];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    const prefix = store.search({ query: 'task', limit: 10 }).map((record) => record.name);
+    expect(prefix).toEqual(expect.arrayContaining(['task_struct', 'task_state']));
+
+    const split = store.search({ query: 'task st', limit: 10 }).map((record) => record.name);
+    expect(split).toEqual(expect.arrayContaining(['task_struct', 'task_state']));
+
+    const exact = store.search({ query: 'task_struct', limit: 10 });
+    expect(exact[0]?.name).toBe('task_struct');
+  });
+
+  it('treats FTS operators in user input as literal text', () => {
+    const uri = 'file:///a.cpp';
+    const symbols = [makeSymbol({ uri, name: 'task_struct', qualifiedName: 'task_struct', kind: 'struct' })];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    expect(() => store.search({ query: 'task" OR 1=1 --', limit: 10 })).not.toThrow();
+    expect(() => store.search({ query: 'NEAR(task struct)', limit: 10 })).not.toThrow();
+  });
+
+  it('prefers same file, definitions, unconditional branches, and nearby lines', () => {
+    const fileA = 'file:///a.cpp';
+    const fileB = 'file:///b.cpp';
+    const fileC = 'file:///c.cpp';
+    const symbols = [
+      makeSymbol({
+        uri: fileA,
+        name: 'schedule',
+        qualifiedName: 'schedule',
+        role: 'definition',
+        conditional: true,
+        conditionalExpr: 'CONFIG_SMP',
+        line: 10,
+      }),
+      makeSymbol({ uri: fileB, name: 'schedule', qualifiedName: 'schedule', role: 'declaration', line: 10 }),
+      makeSymbol({ uri: fileC, name: 'schedule', qualifiedName: 'schedule', role: 'definition', line: 200 }),
+    ];
+    store.upsertFile(makeMeta(fileA, [symbols[0]!]), [symbols[0]!]);
+    store.upsertFile(makeMeta(fileB, [symbols[1]!]), [symbols[1]!]);
+    store.upsertFile(makeMeta(fileC, [symbols[2]!]), [symbols[2]!]);
+
+    const sameFile = store.findDefinitions({
+      query: 'schedule',
+      limit: 10,
+      currentUri: fileA,
+      currentLine: 10,
+    });
+    expect(sameFile[0]?.uri).toBe(fileA);
+
+    const fromElsewhere = store.findDefinitions({
+      query: 'schedule',
+      limit: 10,
+      currentUri: 'file:///d.cpp',
+      currentLine: 0,
+    });
+    // 定义优先于声明；同为定义时，无条件分支优先于条件分支。
+    expect(fromElsewhere[0]?.uri).toBe(fileC);
+    expect(fromElsewhere[1]?.uri).toBe(fileA);
+    expect(fromElsewhere[2]?.uri).toBe(fileB);
+  });
+
+  it('uses conditionScore to rank conditional branches after unconditional ones', () => {
+    const fileA = 'file:///score-low.cpp';
+    const fileB = 'file:///score-high.cpp';
+    const fileC = 'file:///score-none.cpp';
+    const low = makeSymbol({
+      uri: fileA,
+      name: 'score_target',
+      qualifiedName: 'score_target',
+      conditional: true,
+      conditionalExpr: '!CONFIG_SMP',
+      conditionScore: -1,
+    });
+    const high = makeSymbol({
+      uri: fileB,
+      name: 'score_target',
+      qualifiedName: 'score_target',
+      conditional: true,
+      conditionalExpr: 'CONFIG_SMP',
+      conditionScore: 1,
+    });
+    const none = makeSymbol({ uri: fileC, name: 'score_target', qualifiedName: 'score_target' });
+    store.upsertFile(makeMeta(fileA, [low]), [low]);
+    store.upsertFile(makeMeta(fileB, [high]), [high]);
+    store.upsertFile(makeMeta(fileC, [none]), [none]);
+
+    const ranked = store.findDefinitions({ query: 'score_target', limit: 10, currentUri: 'file:///other.cpp' });
+    expect(ranked.map((record) => record.uri)).toEqual([fileC, fileB, fileA]);
+  });
+
+  it('filters definitions by syntax kinds', () => {
+    const typeUri = 'file:///type.hpp';
+    const variableUri = 'file:///variable.cpp';
+    const type = makeSymbol({
+      uri: typeUri,
+      name: 'SameName',
+      qualifiedName: 'SameName',
+      kind: 'class',
+      role: 'definition',
+      line: 1,
+    });
+    const variable = makeSymbol({
+      uri: variableUri,
+      name: 'SameName',
+      qualifiedName: 'SameName',
+      kind: 'variable',
+      role: 'definition',
+      line: 2,
+    });
+    store.upsertFile(makeMeta(typeUri, [type]), [type]);
+    store.upsertFile(makeMeta(variableUri, [variable]), [variable]);
+
+    const typeLookup = store.findDefinitions({
+      query: 'SameName',
+      limit: 10,
+      currentUri: variableUri,
+      currentLine: 2,
+      kinds: ['class', 'struct', 'union', 'enum', 'type_alias', 'concept'],
+    });
+    expect(typeLookup.map((record) => record.uri)).toEqual([typeUri]);
+
+    const variableLookup = store.findDefinitions({
+      query: 'SameName',
+      limit: 10,
+      currentUri: typeUri,
+      currentLine: 1,
+      kinds: ['variable'],
+    });
+    expect(variableLookup.map((record) => record.uri)).toEqual([variableUri]);
+
+    expect(
+      store.findDefinitions({ query: 'SameName', limit: 10, kinds: [] }),
+    ).toEqual([]);
+  });
+
+  it('ranks definitions over same-file forward declarations', () => {
+    const declarationUri = 'file:///decl.cpp';
+    const definitionUri = 'file:///def.hpp';
+    const declaration = makeSymbol({
+      uri: declarationUri,
+      name: 'BaseClass',
+      qualifiedName: 'BaseClass',
+      kind: 'class',
+      role: 'declaration',
+      line: 5,
+    });
+    const definition = makeSymbol({
+      uri: definitionUri,
+      name: 'BaseClass',
+      qualifiedName: 'BaseClass',
+      kind: 'class',
+      role: 'definition',
+      line: 1,
+    });
+    store.upsertFile(makeMeta(declarationUri, [declaration]), [declaration]);
+    store.upsertFile(makeMeta(definitionUri, [definition]), [definition]);
+
+    const ranked = store.findDefinitions({
+      query: 'BaseClass',
+      limit: 10,
+      currentUri: declarationUri,
+      currentLine: 5,
+    });
+    expect(ranked[0]?.uri).toBe(definitionUri);
+  });
+
+  it('indexes module imports and returns only exported symbols', () => {
+    const uri = 'file:///demo.cppm';
+    const symbols = [
+      makeSymbol({
+        uri,
+        name: 'Widget',
+        qualifiedName: 'demo::Widget',
+        kind: 'struct',
+        moduleName: 'demo.core',
+        scope: 'demo',
+        isExport: true,
+      }),
+      makeSymbol({
+        uri,
+        name: 'internal',
+        qualifiedName: 'demo::internal',
+        moduleName: 'demo.core',
+        scope: 'demo',
+        isExport: false,
+      }),
+    ];
+    store.upsertFile(makeMeta(uri, symbols, { moduleName: 'demo.core', imports: ['std.core', 'helper'] }), symbols);
+
+    expect(store.getModuleExports(['demo.core']).map((record) => record.name)).toEqual(['Widget']);
+
+    const info = store.getModuleInfo('demo.core');
+    expect(info.files).toHaveLength(1);
+    expect(info.imports).toEqual(['helper', 'std.core']);
+    expect(info.exports.map((record) => record.name)).toEqual(['Widget']);
+  });
+
+  it('removes all symbols of a file', () => {
+    const uri = 'file:///a.cpp';
+    const symbols = [makeSymbol({ uri, name: 'gone', qualifiedName: 'gone' })];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+    expect(store.stats().files).toBe(1);
+    expect(store.search({ query: 'gone', limit: 5 })).toHaveLength(1);
+
+    store.removeFile(uri);
+
+    expect(store.stats()).toEqual({ files: 0, symbols: 0 });
+    expect(store.search({ query: 'gone', limit: 5 })).toHaveLength(0);
+  });
+});
+
+describe('SqliteStore persistence', () => {
+  it('persists symbols across save and reopen', async () => {
+    const directory = await createTempDir('codeatlas-store-');
+    const dbPath = path.join(directory, 'index.db');
+    try {
+      const uri = 'file:///persisted.cpp';
+      const symbols = [makeSymbol({ uri, name: 'persisted', qualifiedName: 'persisted' })];
+      const first = await SqliteStore.open({
+        dbPath,
+        wasmPath: sqliteWasm,
+        schemaVersion: 1,
+        grammarVersion: 'test-grammar',
+      });
+      first.upsertFile(makeMeta(uri, symbols), symbols);
+      await first.save();
+      first.close();
+
+      const reopened = await SqliteStore.open({
+        dbPath,
+        wasmPath: sqliteWasm,
+        schemaVersion: 1,
+        grammarVersion: 'test-grammar',
+      });
+      expect(reopened.stats()).toEqual({ files: 1, symbols: 1 });
+      expect(reopened.search({ query: 'persisted', limit: 5 })[0]?.name).toBe('persisted');
+      reopened.close();
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('rebuilds the database when the schema version changes', async () => {
+    const directory = await createTempDir('codeatlas-store-version-');
+    const dbPath = path.join(directory, 'index.db');
+    try {
+      const first = await SqliteStore.open({
+        dbPath,
+        wasmPath: sqliteWasm,
+        schemaVersion: 1,
+        grammarVersion: 'test-grammar',
+      });
+      const uri = 'file:///old.cpp';
+      const symbols = [makeSymbol({ uri, name: 'old_symbol', qualifiedName: 'old_symbol' })];
+      first.upsertFile(makeMeta(uri, symbols), symbols);
+      await first.save();
+      first.close();
+
+      const upgraded = await SqliteStore.open({
+        dbPath,
+        wasmPath: sqliteWasm,
+        schemaVersion: 2,
+        grammarVersion: 'test-grammar',
+      });
+      expect(upgraded.stats()).toEqual({ files: 0, symbols: 0 });
+      upgraded.close();
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
