@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.28-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.29-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -36,6 +36,7 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - C 跳转消歧：局部变量与参数优先跳本函数内的声明；`p->m`、`container_of(p, struct T, m)`、`offsetof(T, m)` 用推断出的类型收窄成员候选；同名符号按与当前文件的公共目录前缀排序（`kernel/` 与 `u-boot/`、各 arch 之间）。
 - `#include` 解析增加 `<root>/include/...`、`<root>/include/uapi/...`、`<root>/arch/<arch>/include/...` 候选；`<asm/...>` 按当前文件所在架构解析，可用 `arch` 覆盖。
 - 引用查找（Shift+F12）：按需扫描声明文件与直接 include 它的文件，只返回调用与取地址处；file-local 符号只扫声明文件。文本版 Find References 对 file-local 符号也限定当前文件。
+- 调用层级：右键 `Show Call Hierarchy` 或 `Shift+Alt+H`，入边按调用者函数分组（声明文件 + 直接 includer），出边列出函数体内的被调用名并尽量解析到声明；侧边栏树与 Peek 浮层由 VS Code 渲染。
 - 上下文窗口：`CodeAtlas: Show Symbol Context` 在侧边只读视图里显示光标处符号的定义片段，不离开当前文件。
 - Device Tree：`dts`/`dtsi` 进入索引，`label:` 与 `&label` 支持定义跳转，节点名、标签、属性、引用、注释与字符串有语义高亮，节点块可折叠。
 - 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
@@ -61,6 +62,7 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 10. 编辑器右键 `CodeAtlas: Find References (Search)` 会在 VS Code 搜索面板中查找当前标识符的引用；file-local 符号只搜当前文件，其他符号是全工作区文本搜索，可能包含注释/宏/重名。
 11. `Shift+F12` 使用索引版引用查找：只返回调用与取地址位置，候选文件是声明文件及其直接 includer。
 12. 编辑器右键 `CodeAtlas: Show Symbol Context` 在侧边打开只读定义片段。
+13. 选中函数后右键 `Show Call Hierarchy`（或 `Shift+Alt+H`）查看调用层级；展开 Incoming / Outgoing 时按需扫描，首次展开可能有短暂延迟。
 
 ## 2.1 右侧布局
 
@@ -118,6 +120,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 语义高亮 | 自定义 Semantic Tokens：类型、类/结构体/枚举、函数/方法、宏、变量、字段、枚举项、命名空间、模块名、关键字、注释、字符串、数字、运算符、C++26 `^^` / `[: :]` | 语法级分类，不做类型解析；与 clangd/C++ 扩展的语义高亮可能重叠或冲突，暂无开关 |
 | 折叠 Folding | 函数、类、命名空间、预处理分支、注释、requires 等 | 语法级 |
 | 引用 References | `Shift+F12` 返回调用与取地址位置；`CodeAtlas: Find References (Search)` 仍走文本搜索 | 只扫声明文件与直接 includer；不覆盖函数指针赋值、宏展开后的调用 |
+| 调用层级 Call Hierarchy | 入边按调用者分组、出边解析被调用者；侧边栏树与 Peek | 按需扫描，不建全量调用图；`obj->m()` 只取方法名，函数指针与宏展开不解析 |
 | 上下文窗口 | 命令在侧边显示光标处符号的定义片段（只读） | 按行截取，不做语法美化 |
 | 大纲 Document Symbols | 来自索引的函数/类/字段等 | 只有索引符号，函数内局部变量不显示；依赖保存后的索引 |
 | 诊断 Diagnostics | L1 语法错误实时提示；L2 打开/保存后检查未索引文件、未解析 include/import | 语法级 + 索引一致性，不是编译诊断；L2 不检查未保存内容；规则可关闭 |
@@ -279,7 +282,7 @@ npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：21 个测试文件、170 个测试通过。
+- 当前测试基线：22 个测试文件、175 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -330,6 +333,7 @@ media/        扩展图标
 - 局部变量与成员类型提示都是语法级推断：`typedef` 别名只能按名字匹配同名结构体，跨文件的 `static` 局部类型、函数指针返回值、宏包装的类型都无法解析；推断不出来时退回普通同名候选。局部符号只在当前文档内生效，不对未保存内容做跨文件分析。
 - 引用查找按需扫描：只覆盖“声明文件 + 直接 include 该头文件的文件”，不看传递 includer、构建系统生成的头文件或未被索引的文件；函数指针赋值 `fp = foo`、宏展开后的调用不计入。file-local 符号只扫声明文件。结果上限 200 条。
 - Device Tree 支持是行级扫描：不处理 C 预处理器条件、`/delete-node/` 的作用、`&{/path}` 形式；`dts`/`dtsi` 通过文件路径匹配 Provider，需要 Devicetree 扩展提供 languageId 时高亮才会叠加显示。
+- 调用层级是按需扫描：入边范围与引用相同（声明文件 + 直接 includer），出边只扫定义所在文件；不建全量调用图。`obj->method()` 只取方法名，函数指针调用、宏展开后的调用、回调注册（`register(foo)`）都不计入。入边/出边各上限 100 组、单文件 200 个调用点。
 - L2 只在打开/保存后运行：`unresolved-include` 只检查双引号 include，尖括号由编译器系统路径解析，默认不报；检查候选路径与已索引路径后缀，不做工作区文件名扫描；`unresolved-import` 只查索引库，`std` / header unit / 模块分区不报；`unindexed-file` 为 Information。
 - 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
 - 单文件模式（无工作区）会索引打开的源码、模块对端与直接 import；推断项目根依赖 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 布局，找不到时只补齐同目录同名文件。

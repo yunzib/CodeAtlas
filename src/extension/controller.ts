@@ -14,6 +14,7 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import { SOURCE_GLOB } from '../core/constants';
 import type { DiagnosticIssue, DiagnosticsRequest } from '../core/diagnostics/types';
+import type { IncomingCall, OutgoingCall } from '../core/calls';
 import { IndexWorkerClient } from '../core/rpc';
 import { isSupportedSourceFile } from '../core/scanner';
 import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
@@ -524,6 +525,59 @@ export class IndexController implements vscode.Disposable {
       uri: declaringUri,
       fileLocal,
       limit: 200,
+    });
+  }
+
+  /**
+   * 采集入边调用（谁调用了这个函数）。
+   * Collect incoming calls (who calls this function).
+   *
+   * @param name 函数名 / Function name.
+   * @param declaringUri 声明文件 URI / Declaring file URI.
+   * @param fileLocal 是否为文件内私有符号 / Whether the symbol is file-local.
+   * @returns 按调用者分组的入边调用 / Incoming calls grouped by caller.
+   */
+  async incomingCalls(
+    name: string,
+    declaringUri: string,
+    fileLocal: boolean,
+  ): Promise<IncomingCall[]> {
+    if (!this.client) {
+      return [];
+    }
+    return this.client.request<IncomingCall[]>('incomingCalls', {
+      name,
+      uri: declaringUri,
+      fileLocal,
+      limit: 100,
+    });
+  }
+
+  /**
+   * 采集出边调用（这个函数调用了谁）。
+   * Collect outgoing calls (what this function calls).
+   *
+   * @param name 函数名 / Function name.
+   * @param uri 定义文件 URI / Definition file URI.
+   * @param startLine 函数起始行 / Function start line.
+   * @param endLine 函数结束行 / Function end line.
+   * @returns 按被调用者分组的出边调用 / Outgoing calls grouped by callee.
+   */
+  async outgoingCalls(
+    name: string,
+    uri: string,
+    startLine: number,
+    endLine: number,
+  ): Promise<OutgoingCall[]> {
+    if (!this.client) {
+      return [];
+    }
+    return this.client.request<OutgoingCall[]>('outgoingCalls', {
+      name,
+      uri,
+      startLine,
+      endLine,
+      limit: 100,
     });
   }
 

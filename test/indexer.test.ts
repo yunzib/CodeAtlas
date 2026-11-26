@@ -366,3 +366,64 @@ describe('IndexerService references and device tree', () => {
     }
   });
 });
+
+describe('IndexerService call hierarchy', () => {
+  it('groups incoming calls by caller and resolves outgoing callees', async () => {
+    const ws = await createTempDir('codeatlas-calls-');
+    const header = path.join(ws, 'include', 'api.h');
+    const first = path.join(ws, 'include', 'first.c');
+    const second = path.join(ws, 'include', 'second.c');
+    const outsider = path.join(ws, 'other', 'outsider.c');
+    await fs.mkdir(path.dirname(header), { recursive: true });
+    await fs.mkdir(path.dirname(outsider), { recursive: true });
+    await fs.writeFile(header, 'int api(int value);\n');
+    await fs.writeFile(
+      first,
+      '#include "api.h"\nstatic int helper(void) { return 1; }\nint caller_a(int x) {\n\tapi(x);\n\treturn api(x) + helper();\n}\n',
+    );
+    await fs.writeFile(second, '#include <api.h>\nint caller_b(void) {\n\treturn api(2);\n}\n');
+    await fs.writeFile(outsider, 'int caller_c(void) {\n\treturn api(3);\n}\n');
+
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: {
+        exclude: [],
+        maxFileSizeKB: 1024,
+        includePaths: [],
+        defines: [],
+        maxCandidates: 100,
+        parseWorkersThread: 1,
+      },
+    });
+    try {
+      await service.init();
+      await service.startFullIndex();
+
+      const incoming = await service.findIncomingCalls('api', canonicalFileUri(header));
+      const callers = new Map(incoming.map((call) => [call.callerName, call]));
+      expect([...callers.keys()].sort()).toEqual(['caller_a', 'caller_b']);
+      // 同一调用者里的两处调用合并成一组。
+      expect(callers.get('caller_a')?.callRanges).toHaveLength(2);
+      expect(callers.get('caller_a')?.callerUri).toBe(canonicalFileUri(first));
+      expect(callers.get('caller_b')?.callRanges).toHaveLength(1);
+
+      // 出边：两个被调用者（api 解析到头文件，helper 是本地 static）。
+      const outgoing = await service.findOutgoingCalls(
+        'caller_a',
+        canonicalFileUri(first),
+        2,
+        5,
+      );
+      const callees = new Map(outgoing.map((call) => [call.calleeName, call]));
+      expect([...callees.keys()].sort()).toEqual(['api', 'helper']);
+      expect(callees.get('api')?.calleeUri).toBe(canonicalFileUri(header));
+      expect(callees.get('api')?.callRanges).toHaveLength(2);
+      expect(callees.get('helper')?.calleeUri).toBe(canonicalFileUri(first));
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+});

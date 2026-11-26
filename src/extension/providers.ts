@@ -10,6 +10,7 @@
  */
 
 import * as vscode from 'vscode';
+import type { CallRange } from '../core/calls';
 import { containsLocation, isSameLocation, selectDefinitionCandidates } from '../core/definitions';
 import { headerUnitImportAt, includeDirectiveAt, moduleDirectiveAt } from '../core/directives';
 import { findVisibleLocal, memberAccessBefore, memberTypeHintFromMacro } from '../core/locals';
@@ -53,6 +54,15 @@ export function registerProviders(context: vscode.ExtensionContext, controller: 
         { language: 'objective-cpp' },
       ],
       new CodeAtlasReferenceProvider(controller),
+    ),
+    vscode.languages.registerCallHierarchyProvider(
+      [
+        { language: 'c' },
+        { language: 'cpp' },
+        { language: 'objective-c' },
+        { language: 'objective-cpp' },
+      ],
+      new CodeAtlasCallHierarchyProvider(controller),
     ),
   );
 }
@@ -120,6 +130,133 @@ class CodeAtlasReferenceProvider implements vscode.ReferenceProvider {
     }
     return locations;
   }
+}
+
+/**
+ * 调用层级（Call Hierarchy）。
+ * Call hierarchy provider.
+ *
+ * 入边复用引用扫描的候选文件（声明文件 + 直接 includer）；出边只扫定义文件。
+ * 侧边栏树与 Peek 浮层由 VS Code 用同一组回调渲染，无需额外 UI。
+ * Incoming reuses reference candidates; outgoing scans the definition file only.
+ */
+class CodeAtlasCallHierarchyProvider implements vscode.CallHierarchyProvider {
+  constructor(private readonly controller: IndexController) {}
+
+  async prepareCallHierarchy(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CallHierarchyItem[] | undefined> {
+    const wordRange = document.getWordRangeAtPosition(position, /[~A-Za-z_][A-Za-z0-9_]*/);
+    if (!wordRange) {
+      return undefined;
+    }
+    const word = document.getText(wordRange);
+    const records = await this.controller.findDefinitions(word, document.uri, position.line);
+    if (token.isCancellationRequested || records.length === 0) {
+      return undefined;
+    }
+    const currentUri = canonicalFileUri(document.uri.fsPath);
+    const self = records.find(
+      (record) =>
+        isSameLocation(record, currentUri, wordRange.start.line, wordRange.start.character) ||
+        containsLocation(record, currentUri, wordRange.start.line, wordRange.start.character),
+    );
+    const target = self ?? selectDefinitionCandidates(records, undefined, currentUri)[0] ?? records[0];
+    if (!target) {
+      return undefined;
+    }
+    return [
+      new vscode.CallHierarchyItem(
+        toSymbolKind(target.kind),
+        target.name,
+        target.qualifiedName,
+        vscode.Uri.parse(target.uri),
+        new vscode.Range(
+          target.line,
+          target.character,
+          target.rangeEndLine,
+          target.rangeEndCharacter,
+        ),
+        new vscode.Range(target.line, target.character, target.endLine, target.endCharacter),
+      ),
+    ];
+  }
+
+  async provideCallHierarchyIncomingCalls(
+    item: vscode.CallHierarchyItem,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CallHierarchyIncomingCall[]> {
+    // item 里没有 fileLocal，按 item 的声明位置重新查一次。
+    const itemUri = vscode.Uri.parse(item.uri.toString());
+    const records = await this.controller.findDefinitions(
+      item.name,
+      itemUri,
+      item.selectionRange.start.line,
+    );
+    const target =
+      records.find(
+        (record) =>
+          record.uri === item.uri.toString() && record.line === item.selectionRange.start.line,
+      ) ?? records[0];
+    const calls = await this.controller.incomingCalls(
+      item.name,
+      item.uri.toString(),
+      target?.fileLocal === true,
+    );
+    if (token.isCancellationRequested) {
+      return [];
+    }
+    return calls.map((call) => ({
+      from: new vscode.CallHierarchyItem(
+        vscode.SymbolKind.Function,
+        call.callerName,
+        '',
+        vscode.Uri.parse(call.callerUri),
+        toRange(call.callerRange),
+        toRange(call.callerSelection),
+      ),
+      fromRanges: call.callRanges.map(toRange),
+    }));
+  }
+
+  async provideCallHierarchyOutgoingCalls(
+    item: vscode.CallHierarchyItem,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CallHierarchyOutgoingCall[]> {
+    const calls = await this.controller.outgoingCalls(
+      item.name,
+      item.uri.toString(),
+      item.range.start.line,
+      item.range.end.line,
+    );
+    if (token.isCancellationRequested) {
+      return [];
+    }
+    return calls.map((call) => ({
+      to: new vscode.CallHierarchyItem(
+        toSymbolKind(call.calleeKind),
+        call.calleeName,
+        '',
+        vscode.Uri.parse(call.calleeUri),
+        toRange(call.calleeRange),
+        toRange(call.calleeSelection),
+      ),
+      fromRanges: call.callRanges.map(toRange),
+    }));
+  }
+}
+
+/**
+ * 调用层级范围转换。
+ * Convert a call-hierarchy range payload.
+ *
+ * @param range 0-based 范围 / 0-based range.
+ * @returns VS Code 范围 / VS Code range.
+ */
+function toRange(range: CallRange): vscode.Range {
+  return new vscode.Range(range.line, range.character, range.endLine, range.endCharacter);
 }
 
 /**

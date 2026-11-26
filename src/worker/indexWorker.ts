@@ -88,6 +88,43 @@ const rpc = serveWorkerRpc({
     return service?.findReferences(name, uri, { fileLocal, limit }) ?? [];
   },
 
+  async incomingCalls(params: unknown) {
+    await ready;
+    const { name, uri, fileLocal, limit } = params as {
+      name: string;
+      uri: string;
+      fileLocal?: boolean;
+      limit?: number;
+    };
+    if (typeof name !== 'string' || typeof uri !== 'string') {
+      return [];
+    }
+    return service?.findIncomingCalls(name, uri, { fileLocal, limit }) ?? [];
+  },
+
+  async outgoingCalls(params: unknown) {
+    await ready;
+    const { name, uri, startLine, endLine, limit } = params as {
+      name: string;
+      uri: string;
+      startLine?: number;
+      endLine?: number;
+      limit?: number;
+    };
+    if (typeof name !== 'string' || typeof uri !== 'string') {
+      return [];
+    }
+    return (
+      service?.findOutgoingCalls(
+        name,
+        uri,
+        typeof startLine === 'number' ? startLine : 0,
+        typeof endLine === 'number' ? endLine : 0,
+        typeof limit === 'number' ? limit : 100,
+      ) ?? []
+    );
+  },
+
   async symbolsByFile(params: unknown) {
     await ready;
     const { uri, limit } = params as { uri: string; limit?: number };

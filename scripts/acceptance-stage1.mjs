@@ -469,6 +469,36 @@ try {
   );
   assert(references.length === 2, `expected a call and an address-of, got ${references.length}`);
 
+  // 调用层级：入边按调用者分组，出边解析被调用者声明。
+  const incoming = await client.request('incomingCalls', {
+    name: 'ref_target',
+    uri: refHeaderUri,
+    fileLocal: false,
+    limit: 20,
+  });
+  assert(
+    incoming.length === 1 && incoming[0].callerName === 'use_refs',
+    `incoming calls should group under use_refs: ${JSON.stringify(incoming)}`,
+  );
+  assert(
+    incoming[0].callRanges.length === 1,
+    `address-of must not count as an incoming call: ${JSON.stringify(incoming[0].callRanges)}`,
+  );
+  const outgoing = await client.request('outgoingCalls', {
+    name: 'use_refs',
+    uri: refCallerUri,
+    startLine: 1,
+    endLine: 1,
+    limit: 20,
+  });
+  assert(
+    outgoing.some(
+      (call) => call.calleeName === 'ref_target' && call.calleeUri === refHeaderUri,
+    ),
+    `outgoing call did not resolve to the declaration: ${JSON.stringify(outgoing)}`,
+  );
+  console.log('[acceptance] call hierarchy: incoming grouped by caller, outgoing resolved');
+
   // dts/dtsi：节点与标签进入索引，`&label` 能跳到标签定义。
   const dtsiPath = path.join(workspace, 'kernel', 'arch', 'arm64', 'boot', 'dts', 'soc.dtsi');
   const dtsPath = path.join(workspace, 'kernel', 'arch', 'arm64', 'boot', 'dts', 'board.dts');

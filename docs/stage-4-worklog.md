@@ -905,3 +905,29 @@ npm run package
 - 新增 `test/references.test.ts`（2）、`test/dts.test.ts`（6）；`store` +1（include 反查）、`indexer` +2（引用候选范围、dts 索引与标签跳转）、`syntax` +1（dts 快照）。
 - `npm run check`：21 个测试文件、170 个测试通过；`acceptance:stage1..5` 全绿。
 - `acceptance-stage1` 增加引用（只含调用与取地址、排除非 includer）与 Device Tree（标签跳转、`#include` 解析）验收。
+
+## 28. 0.1.29：调用层级
+
+### 28.1 问题
+
+- 引用与调用关系只剩「调用层级」未做：Shift+F12 只给平铺的调用点，无法沿调用链上下展开，也没有分组。
+- Source Insight 的关系窗口本质是树而不是关系图；VS Code 的 Call Hierarchy 同样是树，侧边栏与 Peek 共用一组回调。
+
+### 28.2 实现
+
+- `src/core/calls.ts`：
+  - `collectIncomingCallSites(tree, name)`：只认 `foo(...)`，回溯到最内层 `function_definition`，返回调用者名字、函数范围与名字 token 范围。
+  - `collectOutgoingCallSites(tree, { startLine, endLine })`：扫函数体内的调用表达式，`obj->m()` 只取方法名，`qualified_identifier` / `template_function` 取名字部分。
+  - 上限：单文件 200 个调用点。
+- `IndexerService.findIncomingCalls()`：候选文件与引用相同（声明文件 + 直接 includer；file-local 只扫声明文件），按调用者分组，合并同一调用者的多处调用。
+- `IndexerService.findOutgoingCalls()`：只扫定义所在文件，按函数行范围过滤；每个被调用名用 `store.findDefinitions` 解析到声明，解析不到时用调用点本身；按目标分组并回传 `calleeKind`。
+- 抽出 `parseIndexedFile()` 与 `candidateReferenceFiles()`，引用与调用层级共用大小上限、二进制探测和方言遮罩。
+- Worker 增加 `incomingCalls` / `outgoingCalls` RPC；controller 增加同名方法。
+- `CodeAtlasCallHierarchyProvider`：`prepareCallHierarchy` 复用定义查询与候选选择；incoming 按 item 的声明位置重查 `fileLocal`（`CallHierarchyItem` 不带该字段）；outgoing 用 `item.range` 的行范围。注册后侧边栏树与 `Shift+Alt+H` Peek 都由 VS Code 渲染。
+
+### 28.3 验证
+
+- 新增 `test/calls.test.ts`（4）：调用者分组、函数与名字 token 范围、行范围过滤、成员调用取方法名。
+- `test/indexer.test.ts` +1：入边分组与 callRanges 合并、出边 `api` 解析到头文件、`helper` 留在本地。
+- `npm run check`：22 个测试文件、175 个测试通过；`acceptance:stage1..5` 全绿。
+- `acceptance-stage1` 增加调用层级验收：入边只有真实调用（取地址不计）、出边解析到声明。

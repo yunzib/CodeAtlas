@@ -30,7 +30,10 @@ import { normalizeDialectMode } from './dialect/presets';
 import { DialectResolver } from './dialect/resolver';
 import type { MaskLookup } from './dialect/mask';
 import { collectReferences } from './references';
+import { collectIncomingCallSites, collectOutgoingCallSites } from './calls';
+import type { IncomingCall, OutgoingCall } from './calls';
 import { extractDtsSymbols, isDtsFile } from './dts';
+import type { Tree } from '@willbooster/web-tree-sitter';
 import type {
   FileMeta,
   FileRecord,
@@ -976,10 +979,7 @@ export class IndexerService {
     }
     const limit = Math.max(1, Math.min(1000, options.limit ?? 200));
     // file-local 符号不可能被其他文件使用；否则只看声明文件与直接 includer。
-    const candidates = options.fileLocal
-      ? [declaring]
-      : [declaring, ...store.filesIncluding(declaring.path)];
-    const maxBytes = this.config.maxFileSizeKB * 1024;
+    const candidates = this.candidateReferenceFiles(declaring, options.fileLocal === true);
     const visited = new Set<string>();
     const locations: SourceLocation[] = [];
     for (const file of candidates) {
@@ -990,33 +990,220 @@ export class IndexerService {
         continue;
       }
       visited.add(file.uri);
+      const tree = await this.parseIndexedFile(file);
+      if (!tree) {
+        continue;
+      }
       try {
-        const stat = await fs.stat(file.path);
-        if (!stat.isFile() || stat.size > maxBytes) {
-          continue;
-        }
-        const buffer = await fs.readFile(file.path);
-        if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) {
-          continue;
-        }
-        // 与索引使用同一套方言遮罩，内核文件才能解析出可用的语法树。
-        const source = await this.dialect.mask(decodeSource(buffer), file.path);
-        const tree = parser.parse(source);
-        try {
-          for (const location of collectReferences(tree, file.uri, symbol)) {
-            locations.push(location);
-            if (locations.length >= limit) {
-              break;
-            }
+        for (const location of collectReferences(tree, file.uri, symbol)) {
+          locations.push(location);
+          if (locations.length >= limit) {
+            break;
           }
-        } finally {
-          tree.delete();
         }
-      } catch {
-        // 单个文件读取/解析失败只跳过：引用查询不应中断。
+      } finally {
+        tree.delete();
       }
     }
     return locations;
+  }
+
+  /**
+   * 采集入边调用：谁调用了这个函数。
+   * Collect incoming calls: who calls this function.
+   *
+   * 候选文件与引用查找一致：声明文件 + 直接 includer；file-local 只扫声明文件。
+   * 结果按调用者函数分组，供 CallHierarchyItem 的 fromRanges 使用。
+   * Candidates match reference lookup; results are grouped by caller function.
+   *
+   * @param name 函数名 / Function name.
+   * @param declaringUri 声明文件 URI / Declaring file URI.
+   * @param options file-local 标记与分组上限 / File-local flag and group cap.
+   * @returns 入边调用 / Incoming calls.
+   */
+  async findIncomingCalls(
+    name: string,
+    declaringUri: string,
+    options: { fileLocal?: boolean; limit?: number } = {},
+  ): Promise<IncomingCall[]> {
+    const store = this.store;
+    const symbol = name.trim();
+    if (!store || !symbol) {
+      return [];
+    }
+    const declaring = store.getFile(declaringUri);
+    if (!declaring) {
+      return [];
+    }
+    const limit = Math.max(1, Math.min(200, options.limit ?? 100));
+    const groups = new Map<string, IncomingCall>();
+    for (const file of this.candidateReferenceFiles(declaring, options.fileLocal === true)) {
+      if (groups.size >= limit) {
+        break;
+      }
+      const tree = await this.parseIndexedFile(file);
+      if (!tree) {
+        continue;
+      }
+      try {
+        for (const site of collectIncomingCallSites(tree, symbol)) {
+          const key = `${file.uri}:${site.caller.range.line}:${site.caller.range.character}`;
+          const existing = groups.get(key);
+          if (existing) {
+            existing.callRanges.push(site.call);
+            continue;
+          }
+          if (groups.size >= limit) {
+            break;
+          }
+          groups.set(key, {
+            callerName: site.caller.name,
+            callerUri: file.uri,
+            callerRange: site.caller.range,
+            callerSelection: site.caller.selection,
+            callRanges: [site.call],
+          });
+        }
+      } finally {
+        tree.delete();
+      }
+    }
+    return [...groups.values()];
+  }
+
+  /**
+   * 采集出边调用：这个函数调用了谁。
+   * Collect outgoing calls: what this function calls.
+   *
+   * 只扫定义所在文件；每个被调用名尝试用索引解析到声明，解析不到时用调用点本身。
+   * Only the definition file is scanned; each callee is resolved through the index when possible.
+   *
+   * @param name 函数名 / Function name.
+   * @param uri 定义所在文件 URI / Definition file URI.
+   * @param startLine 函数起始行 / Function start line.
+   * @param endLine 函数结束行 / Function end line.
+   * @param limit 分组上限 / Group cap.
+   * @returns 出边调用 / Outgoing calls.
+   */
+  async findOutgoingCalls(
+    name: string,
+    uri: string,
+    startLine: number,
+    endLine: number,
+    limit = 100,
+  ): Promise<OutgoingCall[]> {
+    const store = this.store;
+    if (!store || !name.trim()) {
+      return [];
+    }
+    const file = store.getFile(uri);
+    if (!file) {
+      return [];
+    }
+    const tree = await this.parseIndexedFile(file);
+    if (!tree) {
+      return [];
+    }
+    const maxGroups = Math.max(1, Math.min(200, limit));
+    try {
+      const sites = collectOutgoingCallSites(tree, { startLine, endLine });
+      const groups = new Map<string, OutgoingCall>();
+      for (const site of sites) {
+        if (groups.size >= maxGroups) {
+          break;
+        }
+        const resolved = store.findDefinitions({
+          query: site.name,
+          limit: 5,
+          currentUri: uri,
+          currentLine: site.call.line,
+        })[0];
+        const key = resolved
+          ? `${resolved.uri}:${resolved.line}:${resolved.character}`
+          : `${file.uri}:${site.name}`;
+        const existing = groups.get(key);
+        if (existing) {
+          existing.callRanges.push(site.call);
+          continue;
+        }
+        groups.set(key, {
+          calleeName: resolved?.name ?? site.name,
+          calleeUri: resolved?.uri ?? file.uri,
+          calleeKind: resolved?.kind ?? 'function',
+          calleeRange: resolved
+            ? {
+                line: resolved.line,
+                character: resolved.character,
+                endLine: resolved.rangeEndLine,
+                endCharacter: resolved.rangeEndCharacter,
+              }
+            : site.call,
+          calleeSelection: resolved
+            ? {
+                line: resolved.line,
+                character: resolved.character,
+                endLine: resolved.endLine,
+                endCharacter: resolved.endCharacter,
+              }
+            : site.call,
+          callRanges: [site.call],
+        });
+      }
+      return [...groups.values()];
+    } finally {
+      tree.delete();
+    }
+  }
+
+  /**
+   * 读取并解析一个已索引文件。
+   * Read and parse one indexed file.
+   *
+   * 复用索引与引用扫描的同一套判断：大小上限、二进制探测、方言遮罩。
+   * Shares the size cap, binary probe, and dialect masking with indexing.
+   *
+   * @param file 文件记录 / File record.
+   * @returns 语法树；跳过或失败时为 undefined，调用方负责 delete / Tree, or undefined.
+   */
+  private async parseIndexedFile(file: FileRecord): Promise<Tree | undefined> {
+    const parser = this.parser;
+    if (!parser) {
+      return undefined;
+    }
+    const maxBytes = this.config.maxFileSizeKB * 1024;
+    try {
+      const stat = await fs.stat(file.path);
+      if (!stat.isFile() || stat.size > maxBytes) {
+        return undefined;
+      }
+      const buffer = await fs.readFile(file.path);
+      if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) {
+        return undefined;
+      }
+      const source = await this.dialect.mask(decodeSource(buffer), file.path);
+      return parser.parse(source);
+    } catch {
+      // 单个文件读取/解析失败只跳过：引用与调用层级不应中断。
+      return undefined;
+    }
+  }
+
+  /**
+   * 计算引用/调用扫描的候选文件。
+   * Candidate files for reference and call scans.
+   *
+   * file-local 符号只看声明文件；其他符号加上直接 include 该头文件的文件。
+   * File-local symbols stay in their own file; others add direct includers.
+   *
+   * @param declaring 声明文件记录 / Declaring file record.
+   * @param fileLocal 是否 file-local / Whether the symbol is file-local.
+   * @returns 候选文件 / Candidate files.
+   */
+  private candidateReferenceFiles(declaring: FileRecord, fileLocal: boolean): FileRecord[] {
+    if (fileLocal || !this.store) {
+      return [declaring];
+    }
+    return [declaring, ...this.store.filesIncluding(declaring.path)];
   }
 
   /**

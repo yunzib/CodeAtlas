@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.28）
+## 当前状态（0.1.29）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -24,7 +24,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：21 个测试文件、170 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：22 个测试文件、175 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -35,6 +35,7 @@ src/core/diagnostics/  问题模型、规则注册表、syntax/unindexed/include
 src/core/dialect/      透明宏词表、遮罩器、源码树探测、方言解析器
 src/core/locals.ts     参数/局部变量收集、可见性、成员类型提示（纯语法）
 src/core/references.ts 引用扫描（只收调用与取地址）
+src/core/calls.ts      调用层级采集（入边调用者、出边被调用名）
 src/core/dts.ts        Device Tree 行级解析：节点、标签、&引用、高亮标记
 src/worker/    indexWorker（唯一写库者）与 parseWorker（只解析）
 src/extension/ Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
@@ -153,6 +154,15 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 通用兜底（对所有文件生效，必须保持很窄）：`qualified_identifier` 的 `::` 为 MISSING 时丢弃假作用域；类型标识符紧贴括号声明符的声明按宏调用跳过；没有返回类型且名字是普通标识符的函数定义跳过；复合字面量里的类型不入库；声明类型位置的结构体定义要下钻。
 - 词表维护：不收录类型名（如 `__aligned_u64`）和会声明符号的宏（如 `DEFINE_MUTEX`）；能正常解析、只是产出假符号的语句（`SYSCALL_DEFINE*`、`DEVICE_ATTR_*`）交给提取器兜底，不进词表。
 
+## 调用层级（0.1.29）
+
+- 结构：`src/core/calls.ts`（`collectIncomingCallSites` / `collectOutgoingCallSites`）、`IndexerService.findIncomingCalls()` / `findOutgoingCalls()`、Worker `incomingCalls` / `outgoingCalls` RPC、`CodeAtlasCallHierarchyProvider`。
+- 入边：候选文件与引用一致（声明文件 + 直接 includer；file-local 只扫声明文件），按调用者函数分组，`callRanges` 给 VS Code 的 `fromRanges`。只认 `foo(...)`，`obj->m()` 与函数指针不算入边。
+- 出边：只扫定义所在文件，按调用行范围过滤；每个名字用 `store.findDefinitions` 解析到声明，解析不到就用调用点本身。`calleeKind` 未解析时按 `function`。
+- Provider 不需要自定义 UI：注册 `registerCallHierarchyProvider` 后，右键 `Show Call Hierarchy` 与 `Shift+Alt+H` 由 VS Code 渲染侧边栏树和 Peek 浮层。
+- 上限：入边/出边各 100 组，单文件 200 个调用点；不做全量调用图。
+- `provideCallHierarchyIncomingCalls` 会按 item 的声明位置再查一次 `fileLocal`，因为 `CallHierarchyItem` 不带该字段。
+
 ## 配置语义
 
 - `include` / `includePaths`：工作区**外**额外扫描根；不是工作区内白名单。
@@ -238,6 +248,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `container_of` / `offsetof` 的类型提示只解析光标所在的最内层未闭合调用；已闭合或参数不足时返回 undefined，不能报错。
 - 引用只扫“声明文件 + 直接 includer”：传递 includer、未被索引的文件、构建系统生成的头文件都不会命中；函数指针赋值与宏展开后的调用不计入。
 - dts 的 Provider 用路径模式注册；没有 Devicetree 扩展时编辑器仍按纯文本显示，语义高亮不会叠加。dts 行级扫描不处理预处理器条件、`/delete-node/` 的作用与 `&{/path}` 引用。
+- 调用层级按需扫描：入边同引用范围，出边只扫定义文件；不建全量调用图。回调注册（register(foo)）与函数指针调用不会出现在出边里。
 - 同子树亲和只在候选真正位于各自子树内时才区分（`kernel/include/...` vs `u-boot/include/...`）。如果内核头文件放在工作区顶层 `include/`，两者前缀相同，仍会退回到行号排序。
 
 ## 文档与发布
@@ -258,3 +269,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-26：0.1.26 新增方言遮罩模块（内核/U-Boot 透明宏、源码树探测、`dialect`/`transparentMacros` 配置）与提取器通用兜底；schema 10；测试基线 18/139；stage1 增加方言链路验收。
 - 2026-11-27：0.1.27 新增 C 跳转消歧：局部变量优先跳转、成员访问与 container_of/offsetof 类型收窄（`preferredScopes`）、同子树目录亲和、include 候选根与 `arch` 配置；测试基线 19/158；stage1 增加子树与架构解析验收。
 - 2026-11-27：0.1.28 新增引用与调用关系（Shift+F12 按需引用、file-local 文本搜索限定、上下文窗口命令）与 dts/dtsi 支持（标签/节点跳转、语义高亮、折叠）；测试基线 21/170。
+- 2026-11-27：0.1.29 新增调用层级（CallHierarchyProvider）：入边按调用者分组、出边解析被调用者；测试基线 22/175。
