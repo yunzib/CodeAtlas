@@ -629,6 +629,75 @@ describe('SqliteStore persistence', () => {
   });
 });
 
+describe('SqliteStore schema indexes', () => {
+  /** 读取 symbols 表上的索引名 / Read index names on the symbols table. */
+  async function symbolIndexNames(dbPath: string): Promise<string[]> {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      const rows = db.prepare("PRAGMA index_list('symbols')").all() as Array<{ name?: string }>;
+      return rows.map((row) => String(row.name ?? ''));
+    } finally {
+      db.close();
+    }
+  }
+
+  /** 临时库打开参数 / Options for a file-backed store. */
+  const fileOptions = (dbPath: string) => ({
+    dbPath,
+    wasmPath: sqliteWasm,
+    schemaVersion: 1,
+    grammarVersion: 'test-grammar',
+  });
+
+  it('does not create the unused qualified-name index for new databases', async () => {
+    const directory = await createTempDir('codeatlas-store-index-');
+    const dbPath = path.join(directory, 'index.db');
+    try {
+      const fresh = await SqliteStore.open(fileOptions(dbPath));
+      const uri = 'file:///fresh.cpp';
+      const symbols = [makeSymbol({ uri, name: 'fresh_symbol', qualifiedName: 'fresh_symbol' })];
+      fresh.upsertFile(makeMeta(uri, symbols), symbols);
+      await fresh.save();
+      fresh.close();
+
+      const indexes = await symbolIndexNames(dbPath);
+      expect(indexes).toContain('idx_symbols_name');
+      expect(indexes).not.toContain('idx_symbols_qualified');
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves an existing qualified-name index untouched', async () => {
+    const directory = await createTempDir('codeatlas-store-legacy-');
+    const dbPath = path.join(directory, 'index.db');
+    try {
+      const first = await SqliteStore.open(fileOptions(dbPath));
+      first.close();
+
+      // 模拟旧版建出的库：手工补上已不再创建的索引。
+      const { DatabaseSync } = await import('node:sqlite');
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec('CREATE INDEX idx_symbols_qualified ON symbols(qualified_name)');
+      legacy.close();
+
+      const reopened = await SqliteStore.open(fileOptions(dbPath));
+      const uri = 'file:///legacy.cpp';
+      const symbols = [makeSymbol({ uri, name: 'legacy_symbol', qualifiedName: 'legacy_symbol' })];
+      reopened.upsertFile(makeMeta(uri, symbols), symbols);
+      expect(reopened.findDefinitions({ query: 'legacy_symbol', limit: 5 })[0]?.name).toBe('legacy_symbol');
+      expect(reopened.search({ query: 'legacy', limit: 5 })[0]?.name).toBe('legacy_symbol');
+      await reopened.save();
+      reopened.close();
+
+      expect(await symbolIndexNames(dbPath)).toContain('idx_symbols_qualified');
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('SqliteStore definition ranking', () => {
   it('ranks the inferred struct scope before same-named fields elsewhere', () => {
     const uri = 'file:///kernel/net/probe.c';

@@ -931,3 +931,25 @@ npm run package
 - `test/indexer.test.ts` +1：入边分组与 callRanges 合并、出边 `api` 解析到头文件、`helper` 留在本地。
 - `npm run check`：22 个测试文件、175 个测试通过；`acceptance:stage1..5` 全绿。
 - `acceptance-stage1` 增加调用层级验收：入边只有真实调用（取地址不计）、出边解析到声明。
+
+## 29. 0.1.30：新库不再创建未使用的 qualified_name 索引
+
+### 29.1 实测与结论
+
+- 全量库 54,169 文件 / 4,655,960 符号 / 1.65 GB；`dbstat`：`idx_symbols_qualified` 173 MB、`idx_symbols_name` 153 MB。
+- 全仓库核查 `qualified_name` 只出现在建表、INSERT、FTS 触发器与两处 SELECT 列清单；没有 WHERE / ORDER BY / GROUP BY / DISTINCT / UNIQUE。定义查询是 `s.name = ?`，固定走 `idx_symbols_name`。
+- C++20 模块解析走 `files.module_name` 与 `file_imports`，与该索引无关；FTS 使用 `symbols_fts`，触发器不依赖 SQL 索引。
+- signature 上限早已是 160（`SIGNATURE_MAX_LENGTH`），平均约 40 B，降到 120 只省十几 MB，不做；`types.ts` 中「240」的过期注释修正为 160。
+- 分表（按目录/kind）不做：点查成本取决于命中行数，4.66M 行未到需要分片的量级；分表会破坏跨树同名排序与单连接原子写入。
+
+### 29.2 实现
+
+- `store.ts` schema 不再创建 `idx_symbols_qualified`；不加 `DROP INDEX`，`SCHEMA_VERSION` 保持 10，老库打开后索引原样保留。
+- 现有 `C:\codeatlas-cache\tspi` 库验证：`PRAGMA index_list('symbols')` 仍含该索引，173 MB，未被改动。
+- 新增 `test/store.test.ts` 两条用例：新库不含该索引；手工补索引模拟老库后重开，索引仍在且定义/FTS 正常。
+
+### 29.3 验证
+
+- `npm run check`：22 个测试文件、177 个测试通过；`acceptance:stage1` 全绿。
+- 新库/重建库预计少约 173 MB，写入少维护一棵 B 树；读延迟不变（本就没有查询使用）。
+- 延迟复测（LIMIT 500，真实 `toFtsQuery` 路径）：`i2c_*` 97/116 ms、`of_property_*` 24/82 ms、`clk_pre*` 35/41 ms、`regmap_*` 25/36 ms（p50/p95）；`flags` 55/68 ms。

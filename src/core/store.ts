@@ -227,7 +227,8 @@ export class SqliteStore {
       CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id, line);
       -- 定义查询必须是大小写敏感的精确同名；BINARY 索引才能命中。
       CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-      CREATE INDEX IF NOT EXISTS idx_symbols_qualified ON symbols(qualified_name);
+      -- 不再创建 idx_symbols_qualified：没有查询按 qualified_name 过滤或排序。
+      -- 老库可能仍保留该索引，属预期；不要删除或迁移。
       CREATE INDEX IF NOT EXISTS idx_files_module ON files(module_name);
 
       CREATE TABLE IF NOT EXISTS file_imports (

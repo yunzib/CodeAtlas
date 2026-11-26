@@ -103,7 +103,7 @@ export interface ExtractedSymbol {
   conditionScore: number;
   /** 是否由 `export` 声明导出 / Whether declared with `export`. */
   isExport: boolean;
-  /** 声明首行摘要，最长 240 字符 / First-line declaration signature, capped at 240 chars. */
+  /** 声明首行摘要，最长 160 字符 / First-line declaration signature, capped at 160 chars. */
   signature: string;
 }
 

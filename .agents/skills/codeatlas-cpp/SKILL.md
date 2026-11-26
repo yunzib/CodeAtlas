@@ -11,20 +11,20 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.29）
+## 当前状态（0.1.30）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
 - 全量索引：扫描 → 增量判定（mtime/size）→ 批量解析/写库；默认启用解析 Worker 池 `parseWorkersThread=1`。
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
-- 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。
+- 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。新库不建 `idx_symbols_qualified`（无查询使用）；老库保留该索引，不 DROP、不迁移。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：22 个测试文件、175 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：22 个测试文件、177 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -270,3 +270,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.27 新增 C 跳转消歧：局部变量优先跳转、成员访问与 container_of/offsetof 类型收窄（`preferredScopes`）、同子树目录亲和、include 候选根与 `arch` 配置；测试基线 19/158；stage1 增加子树与架构解析验收。
 - 2026-11-27：0.1.28 新增引用与调用关系（Shift+F12 按需引用、file-local 文本搜索限定、上下文窗口命令）与 dts/dtsi 支持（标签/节点跳转、语义高亮、折叠）；测试基线 21/170。
 - 2026-11-27：0.1.29 新增调用层级（CallHierarchyProvider）：入边按调用者分组、出边解析被调用者；测试基线 22/175。
+- 2026-11-27：0.1.30 新库不再创建未使用的 `idx_symbols_qualified`（实测 173 MB，无 WHERE/ORDER BY 使用）；老库不 DROP、schema 保持 10；测试基线 22/177。
