@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -197,6 +197,25 @@
           "default": 1,
           "minimum": 1,
           "description": "Parse worker threads; default 1, clamped to half of CPU/memory. / 解析 Worker 线程数；默认 1，超过机器一半 CPU/内存会自动夹紧。"
+        },
+        "codeatlas.index.dialect": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "kernel",
+            "uboot",
+            "none"
+          ],
+          "default": "auto",
+          "description": "Source-tree dialect for transparent macros. auto detects Linux kernel / U-Boot trees per file and leaves other C/C++ untouched. / 源码树方言：auto 按文件识别 Linux 内核 / U-Boot 源码树，其他 C/C++ 不受影响；kernel / uboot 强制启用，none 关闭。"
+        },
+        "codeatlas.index.transparentMacros": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra transparent macros masked (same length) before parsing; write name(...) to also mask the argument list. / 追加的透明宏，解析前按等长遮掉；写成 name(...) 可连同括号参数。"
         },
         "codeatlas.diagnostics.enabled": {
           "type": "boolean",

@@ -3,7 +3,7 @@
  * Project config parser for the data fields of `.vscode/codeatlas.json`.
  *
  * 职责 / Responsibilities:
- * - 校验并规范化 include/exclude/includePaths/defines/maxFileSizeKB/cacheDir。
+ * - 校验并规范化 include/exclude/includePaths/defines/maxFileSizeKB/cacheDir/dialect。
  * - 对非法 JSON 或错误类型返回空配置，不阻塞索引。
  *
  * 边界 / Boundaries:
@@ -12,6 +12,8 @@
  */
 
 import path from 'node:path';
+import { normalizeDialectMode } from './dialect/presets';
+import type { DialectMode } from './dialect/types';
 
 /** 项目配置文件字段 / Project config file fields. */
 export interface ProjectConfig {
@@ -33,6 +35,16 @@ export interface ProjectConfig {
   maxFileSizeKB?: number;
   /** 解析 Worker 线程数；默认 1，按 CPU/内存夹紧 / Parse worker threads. */
   parseWorkersThread?: number;
+  /**
+   * 源码树方言；缺省为 `auto`，按文件所在源码树识别。
+   * Source-tree dialect; `auto` by default, detected per file.
+   */
+  dialect?: DialectMode;
+  /**
+   * 用户追加的透明宏；`name` 只遮宏名，`name(...)` 连同括号参数。
+   * Extra transparent macros; `name` or `name(...)`.
+   */
+  transparentMacros?: string[];
   /**
    * 索引库所在目录（不是文件路径）。
    * Directory that holds the index database(s), not a file path.
@@ -93,6 +105,14 @@ export function parseProjectConfig(text: string): ProjectConfig {
     record.parseWorkersThread > 0
   ) {
     config.parseWorkersThread = Math.floor(record.parseWorkersThread);
+  }
+  if (typeof record.dialect === 'string') {
+    // 非法值回落到 auto，和缺省行为一致。
+    config.dialect = normalizeDialectMode(record.dialect);
+  }
+  const transparentMacros = stringArray(record.transparentMacros);
+  if (transparentMacros) {
+    config.transparentMacros = transparentMacros;
   }
   return config;
 }

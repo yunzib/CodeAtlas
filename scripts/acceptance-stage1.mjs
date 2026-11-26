@@ -6,6 +6,7 @@
  * - 生成临时工作区与缓存目录，启动 dist/indexWorker.js。
  * - 通过 RPC 完成 init → ready → stats → search → definitions。
  * - 断言全局搜索与名字跳转可用，并输出验收摘要。
+ * - 断言内核源码树里的透明宏被遮罩，树外的 C++ 不受影响（单文件、语法、诊断、解析池）。
  *
  * 边界 / Boundaries:
  * - 不启动 VS Code 扩展宿主，因此不验证 UI 渲染。
@@ -206,6 +207,8 @@ function createClient() {
 
 const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-ws-'));
 const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-cache-'));
+// 内核树之外的目录，用来确认方言预设不影响普通 C++。
+const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-outside-'));
 const client = createClient();
 
 try {
@@ -289,6 +292,97 @@ try {
   console.log('[acceptance] scan only:', scanReady.message);
   console.log('[acceptance] index existing:', existingReady.message);
 
+  // 内核方言：透明宏遮罩只作用于被识别为内核树的文件，树外的普通 C++ 不受影响。
+  await fs.writeFile(path.join(workspace, 'include', 'linux', 'kernel.h'), '#define __init\n');
+  await fs.writeFile(path.join(workspace, 'include', 'linux', 'init.h'), '#define __initdata\n');
+  const driverPath = path.join(workspace, 'kernel', 'sched', 'foo.c');
+  const widgetPath = path.join(outsideDir, 'widget.cpp');
+  const driverSource = [
+    'static int __init foo_init(void) { return 0; }',
+    'static struct foo_priv { int count; } foo_default;',
+    // 未遮罩时这一行会留下 ERROR 节点，用作下面的对照。
+    'static struct foo_priv foo_plain __initdata;',
+    'static DEVICE_ATTR_RW(foo_rw);',
+    '',
+  ].join('\n');
+  await fs.writeFile(driverPath, driverSource);
+  await fs.writeFile(widgetPath, 'struct Widget { void __init(); };\n');
+  await client.request('indexFile', { path: driverPath });
+  await client.request('indexFile', { path: widgetPath });
+
+  /**
+   * 断言内核驱动被遮罩 / Assert the kernel driver is masked.
+   *
+   * @param label 断言来源 / Label of the indexing path.
+   * @param expectOutside 是否同时断言树外 C++；全量索引会清理扫描范围之外的文件记录。
+   * @returns 驱动文件的 URI / Driver file URI.
+   */
+  async function assertDialect(label, expectOutside) {
+    const indexed = await client.request('files');
+    const driverUri = indexed.find((file) => file.path === driverPath)?.uri;
+    const widgetUri = indexed.find((file) => file.path === widgetPath)?.uri;
+    assert(driverUri, `${label}: files were not indexed`);
+    assert(!expectOutside || widgetUri, `${label}: outside C++ was not indexed`);
+    const symbols = await client.request('symbolsByFile', { uri: driverUri, limit: 50 });
+    const names = symbols.map((symbol) => symbol.name);
+    const init = symbols.find((symbol) => symbol.name === 'foo_init');
+    assert(
+      init && init.kind === 'function' && init.scope === '',
+      `${label}: foo_init should be a plain function, got ${JSON.stringify(init)}`,
+    );
+    assert(
+      names.includes('foo_default') && names.includes('count') && names.includes('foo_plain'),
+      `${label}: annotated struct/variable symbols are missing: ${names.join(', ')}`,
+    );
+    assert(
+      !names.includes('foo_rw') && !names.includes('__initdata'),
+      `${label}: macro names leaked into the index: ${names.join(', ')}`,
+    );
+    if (!expectOutside) {
+      return driverUri;
+    }
+    const widget = await client.request('symbolsByFile', { uri: widgetUri, limit: 50 });
+    assert(
+      widget.some((symbol) => symbol.name === '__init'),
+      `${label}: C++ outside the kernel tree must stay untouched`,
+    );
+    return driverUri;
+  }
+
+  const driverUri = await assertDialect('indexFile', true);
+
+  // 语法提示与 L1 诊断共用遮罩；不传 path 时无法探测源码树，假错误仍然存在，作为对照。
+  const maskedSyntax = await client.request('syntax', {
+    uri: driverUri,
+    text: driverSource,
+    version: 1,
+    path: driverPath,
+  });
+  assert(maskedSyntax.diagnostics.length === 0, `masked kernel file should have no syntax error: ${JSON.stringify(maskedSyntax.diagnostics)}`);
+  const unmaskedSyntax = await client.request('syntax', {
+    uri: `${driverUri}?unmasked`,
+    text: driverSource,
+    version: 1,
+  });
+  assert(unmaskedSyntax.diagnostics.length > 0, 'control: unmasked kernel idioms should report a syntax error');
+  const issues = await client.request('diagnostics', {
+    path: driverPath,
+    text: driverSource,
+    version: 2,
+    includeIndexRules: false,
+  });
+  assert(
+    Array.isArray(issues) && issues.length === 0,
+    `L1 diagnostics should be empty for a masked kernel file: ${JSON.stringify(issues)}`,
+  );
+
+  // 全量索引经过解析 Worker 池；workerData 里的方言必须同样生效。
+  const reindexMarker = client.statuses.length;
+  await client.request('reindex', { force: true });
+  await waitForReady(client, reindexMarker);
+  await assertDialect('reindex', false);
+  console.log('[acceptance] dialect: kernel tree masked, C++ outside the tree untouched');
+
   console.log('[acceptance] ready:', ready.message);
   console.log('[acceptance] stats:', JSON.stringify(stats));
   console.log('[acceptance] search task_str:', search.map((symbol) => symbol.name).join(', '));
@@ -301,4 +395,5 @@ try {
   await client.terminate();
   await fs.rm(workspace, { recursive: true, force: true });
   await fs.rm(cacheDir, { recursive: true, force: true });
+  await fs.rm(outsideDir, { recursive: true, force: true });
 }

@@ -218,4 +218,49 @@ describe('IndexerService', () => {
       await fs.rm(blockedRoot, { recursive: true, force: true });
     }
   });
+
+  it('masks kernel transparent macros only inside a detected kernel tree', async () => {
+    const sdk = await createTempDir('codeatlas-sdk-');
+    await fs.mkdir(path.join(sdk, 'kernel', 'include', 'linux'), { recursive: true });
+    await fs.writeFile(path.join(sdk, 'kernel', 'include', 'linux', 'kernel.h'), '#define __init\n');
+    await fs.writeFile(path.join(sdk, 'kernel', 'include', 'linux', 'init.h'), '#define __initdata\n');
+    await fs.mkdir(path.join(sdk, 'kernel', 'drivers'), { recursive: true });
+    await fs.mkdir(path.join(sdk, 'app'), { recursive: true });
+    const driver = path.join(sdk, 'kernel', 'drivers', 'foo.c');
+    const widget = path.join(sdk, 'app', 'widget.cpp');
+    await fs.writeFile(
+      driver,
+      'static int __init foo_init(void) { return 0; }\nstatic int foo_data __initdata;\n',
+    );
+    await fs.writeFile(widget, 'struct Widget { void __init(); };\n');
+
+    const logs: string[] = [];
+    const service = new IndexerService({
+      folders: [sdk],
+      cacheDir: path.join(sdk, '.cache'),
+      wasmDir,
+      config,
+      onLog: (message) => logs.push(message),
+    });
+    try {
+      await service.init();
+      await service.startFullIndex();
+
+      const driverSymbols = service.getSymbolsByFile(canonicalFileUri(driver), 20);
+      const init = driverSymbols.find((symbol) => symbol.name === 'foo_init');
+      expect(init?.kind).toBe('function');
+      expect(init?.scope).toBe('');
+      expect(driverSymbols.map((symbol) => symbol.name)).toContain('foo_data');
+      expect(driverSymbols.map((symbol) => symbol.name)).not.toContain('__initdata');
+
+      // 同一工作区里的普通 C++ 不受预设影响。
+      expect(
+        service.getSymbolsByFile(canonicalFileUri(widget), 20).map((symbol) => symbol.name),
+      ).toContain('__init');
+      expect(logs.some((message) => message.includes('detected kernel tree'))).toBe(true);
+    } finally {
+      await service.dispose();
+      await fs.rm(sdk, { recursive: true, force: true });
+    }
+  });
 });

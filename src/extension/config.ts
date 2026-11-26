@@ -18,6 +18,7 @@ import {
   MAX_DIAGNOSTICS_PER_FILE,
 } from '../core/diagnostics/types';
 import type { DiagnosticsConfig } from '../core/diagnostics/types';
+import { normalizeDialectMode } from '../core/dialect/presets';
 import type { ProjectConfig } from '../core/projectConfig';
 import { parseProjectConfig } from '../core/projectConfig';
 import type { IndexConfig } from '../core/types';
@@ -112,6 +113,17 @@ export function readIndexConfig(): IndexConfig {
     maxCandidates: configuration.get<number>('search.maxCandidates', 500),
     parseWorkersThread:
       project.parseWorkersThread ?? configuration.get<number>('index.parseWorkersThread', 1),
+    // 非法值回落到 auto，与缺省行为一致。
+    dialect: normalizeDialectMode(
+      project.dialect ?? configuration.get<string>('index.dialect', 'auto'),
+    ),
+    // 用户追加的透明宏在预设之外生效；项目配置与 VS Code 设置合并去重。
+    transparentMacros: [
+      ...new Set([
+        ...(project.transparentMacros ?? []),
+        ...configuration.get<string[]>('index.transparentMacros', []),
+      ]),
+    ],
   };
 }
 
@@ -197,6 +209,10 @@ export async function createProjectConfig(): Promise<vscode.Uri | undefined> {
       cacheDir: '',
       // 解析 Worker 数；默认 1，超过机器一半 CPU/内存会被自动夹紧。
       parseWorkersThread: 1,
+      // auto 按文件所在源码树识别内核/U-Boot；也可填 kernel / uboot / none。
+      dialect: 'auto',
+      // 追加的透明宏：name 只遮宏名，name(...) 连同括号参数。
+      transparentMacros: [],
     };
     try {
       await vscode.workspace.fs.createDirectory(directory);

@@ -184,7 +184,9 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
       }
       case 'function_definition': {
         const declarator = node.childForFieldName('declarator');
-        if (declarator) {
+        // `SYSCALL_DEFINE2(name, unsigned int, fd) { … }` 没有返回类型，是宏生成的函数定义，
+        // 源码里并不存在名为 SYSCALL_DEFINE2 的函数。
+        if (declarator && !isTypelessMacroDefinition(node, declarator)) {
           // `Size LazyListRow::onMeasure()` 是类外定义，语法树里没有 class 祖先；
           // 只能靠限定名判断它是方法。否则会索引成自由函数，种类偏好完全错位。
           const kind: SymbolKind =
@@ -197,6 +199,11 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         return;
       }
       case 'declaration': {
+        // `static DEVICE_ATTR_RW(attr);` 会被解析成“类型 DEVICE_ATTR_RW + 括号声明符 (attr)”，
+        // 这里只有宏调用，没有被声明的符号。
+        if (isMacroInvocationDeclaration(node)) {
+          return;
+        }
         // 一条声明可能包含多个 declarator（int a, b = 2;），必须逐个提取，
         // 否则会漏掉除第一个以外的变量。
         const declarators = node.childrenForFieldName('declarator');
@@ -207,6 +214,13 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
           const kind: SymbolKind = functionDeclarator ? (isMethod ? 'method' : 'function') : 'variable';
           const role: SymbolRole = functionDeclarator ? 'declaration' : variableRole(node, declarator);
           emitDeclarator(declarator, kind, role, context, node, fileLocal);
+        }
+        // `static struct foo { … } foo;` 的结构体定义位于声明的类型位置；
+        // 本分支提前 return，必须显式下钻，否则结构体与字段整体丢失。
+        for (const child of node.namedChildren) {
+          if (isNamedTypeSpecifier(child.type) && child.childForFieldName('body')) {
+            visit(child, context);
+          }
         }
         return;
       }
@@ -313,6 +327,10 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
         }
         return;
       }
+      case 'compound_literal_expression':
+        // `(struct clk_init_data){ … }` 里的类型名只是引用，不是结构体定义；
+        // 记成 definition 会让同文件的 F12 抢在头文件里的真定义前面。
+        return;
       case 'friend_declaration':
       case 'using_declaration':
       case 'static_assert_declaration':
@@ -643,6 +661,12 @@ function qualifiedScopeOf(node: Node | null): string | null {
   }
   switch (node.type) {
     case 'qualified_identifier': {
+      // `__init foo_init` 会被猜成 `__init :: foo_init`，其中的 `::` 是补出来的 MISSING 节点。
+      // 这不是真实限定名：前面的标识符是宏标注，作用域必须丢弃，否则函数会记成
+      // 挂在假作用域下的 method。
+      if (node.children.some((child) => child.isMissing)) {
+        return null;
+      }
       const scope = node.childForFieldName('scope');
       const name = node.childForFieldName('name');
       const outer = scope ? scope.text.replace(/\s+/g, '') : '';
@@ -665,6 +689,52 @@ function qualifiedScopeOf(node: Node | null): string | null {
     default:
       return null;
   }
+}
+
+/**
+ * 判断函数定义是否由宏生成、没有返回类型。
+ * Whether a function definition is macro-generated and has no return type.
+ *
+ * 合法的 C/C++ 函数定义都有返回类型，只有构造与析构函数例外；
+ * 它们的名字是限定名或析构名，不会被这里排除。
+ * Only constructors and destructors lack a return type; they are kept.
+ *
+ * @param node 函数定义节点 / Function definition node.
+ * @param declarator 声明符节点 / Declarator node.
+ * @returns 没有任何类型或存储类说明符、且名字是普通标识符时为 true / True when typeless with a plain name.
+ */
+function isTypelessMacroDefinition(node: Node, declarator: Node): boolean {
+  // 子节点每次访问都是新的包装对象，不能用对象身份比较，只能比节点 id。
+  // Child accessors return fresh wrappers, so nodes are compared by id.
+  const body = node.childForFieldName('body');
+  const hasSpecifier = node.namedChildren.some(
+    (child) =>
+      child.id !== declarator.id && child.id !== body?.id && child.type !== 'comment',
+  );
+  if (hasSpecifier) {
+    return false;
+  }
+  return findNameNode(declarator)?.type === 'identifier';
+}
+
+/**
+ * 判断声明节点是否其实是一条宏调用语句。
+ * Whether a declaration node is really a macro invocation statement.
+ *
+ * `static DEVICE_ATTR_RW(attr);` 会被解析成“类型 DEVICE_ATTR_RW + 括号声明符 (attr)”。
+ * 真实声明的类型与声明符之间总有空白或 `*`，而宏名后紧贴左括号。
+ * A macro name is immediately followed by `(`; a real type never is.
+ *
+ * @param node 声明节点 / Declaration node.
+ * @returns 类型标识符紧贴括号声明符时为 true / True when the type touches a parenthesized declarator.
+ */
+function isMacroInvocationDeclaration(node: Node): boolean {
+  const declarator = node.childForFieldName('declarator');
+  if (!declarator || declarator.type !== 'parenthesized_declarator') {
+    return false;
+  }
+  const typeNode = node.childForFieldName('type');
+  return typeNode?.type === 'type_identifier' && typeNode.endIndex === declarator.startIndex;
 }
 
 /**

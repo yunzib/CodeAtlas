@@ -126,7 +126,12 @@ export class SyntaxController implements vscode.Disposable {
 
     // 失败时退化为空快照：语法提示不可用不应影响编辑器其他功能。
     const promise = this.controller
-      .analyzeSyntax(key, text, document.version)
+      .analyzeSyntax(
+        key,
+        text,
+        document.version,
+        document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
+      )
       .catch(() => emptySyntaxSnapshot());
     this.cache.set(key, { version: document.version, promise });
     return promise;

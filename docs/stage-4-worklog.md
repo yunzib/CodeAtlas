@@ -806,3 +806,41 @@ npm run package
 - 原因：`unresolved-include` 把尖括号 include 也当作项目候选路径检查；系统/编译器 include 路径不在 CodeAtlas 的零配置范围内。
 - 修复：规则只检查双引号 include；尖括号 include 默认跳过，避免系统头刷屏。双引号 include 仍检查候选路径与索引路径后缀。
 - 测试：新增“angle include 不调用解析器、不产生诊断”的规则测试；`acceptance:stage1..5` 回归。
+
+## 25. 0.1.26：内核 / U-Boot 方言遮罩
+
+### 25.1 问题
+
+- RK3566 SDK 索引库快照（2026-11-26）：只入库 2,813 个文件（几乎全是 `kernel/arch`），其中 51% 带解析错误标记；`__init` 假作用域 2,641 个，属性名当符号名 236 个，宏名当符号名 181 个。
+- 合成片段实测（未遮罩）：
+  - `static int __init foo_init(void)` 被解析成带 MISSING `::` 的 `qualified_identifier`，函数记成 method、作用域 `__init`；
+  - `foo __initdata;`、`u8 n __packed;`、`*p __free(kfree) = NULL;` 让变量或字段丢失，或名字记成属性名；
+  - `static DEVICE_ATTR_RW(x)` 记成变量 `x`；`SYSCALL_DEFINEn(…){…}` 记成函数；`&(struct T){…}` 记成 struct 定义，同文件 F12 会抢在头文件真定义前面。
+
+### 25.2 设计决策
+
+- 内核方言处理单独成模块，只在文件被判定为内核 / U-Boot 源码树时生效，普通 C++ 不经过它（用户确认）。
+- 遮罩不是宏展开：只把词表里的名字替换成等长空格，位置不变。不改 grammar、不做常开词表、不做独立扩展或进程。
+- 文本预筛 + 树根前缀缓存：不含 `__` 的文本不探测，识别到树根后同树文件只做字符串比较，避免在 SMB 上逐目录 stat。
+
+### 25.3 实现
+
+- 新增 `src/core/dialect/`：`types.ts`、`presets.ts`（内核 / U-Boot 词表）、`mask.ts`（等长遮罩器）、`detect.ts`（源码树探测）、`resolver.ts`（按文件给出查找表）。
+- 接入三条解析路径：索引主线程 `indexOne()`、解析 Worker `parseWorker.ts`、语法提示 `SyntaxService.analyzeDocument()`；`syntax` RPC 新增 `path`。
+- 提取器通用兜底（对所有文件生效）：MISSING `::` 丢弃假作用域；类型标识符紧贴括号声明符的声明按宏调用跳过；无返回类型且名字是普通标识符的函数定义跳过；复合字面量不入库；声明类型位置的结构体定义下钻。
+- 配置：`codeatlas.index.dialect`（`auto`/`kernel`/`uboot`/`none`）、`codeatlas.index.transparentMacros`；项目配置 `dialect` / `transparentMacros`。
+- schema 9 → 10，旧索引自动重建。
+
+### 25.4 过程中的发现
+
+- web-tree-sitter 每次取子节点都返回新的包装对象，`child !== declarator` 永远为真，兜底一度完全不生效；改为按节点 `id` 比较。
+- `collectDiagnostics` 只遍历命名子节点，匿名的 MISSING `::` 不会报出。此前“`__init` 函数会报假语法错误”的判断不成立：未遮罩的内核驱动夹具只有 2 条假诊断（参数里的 `__iomem`、`struct foo x __initdata;`）。
+- `SYSCALL_DEFINE*` 不含 `__`，放进预设会把预筛子串从 `__` 拉低成 `_`；这类语句本来解析无错，改由提取器兜底处理。
+- 全量索引会清理扫描范围之外的文件记录（既有行为，与本模块无关），验收脚本据此调整。
+
+### 25.5 验证
+
+- 新增 `test/dialect.test.ts`（18 个用例）与 `test/fixtures/kernel_driver.c`；`extractor` +4、`syntax` +1、`indexer` +1、`projectConfig` +1。
+- 整份内核驱动夹具：遮罩后 `hasError=false`，`foo_default` / `foo_bank` / `foo_data` / `regs` 等符号恢复，无属性名或宏名符号。
+- `npm run check`：18 个测试文件、139 个测试通过；`acceptance:stage1..5` 全绿。
+- `acceptance-stage1` 新增方言链路：单文件索引、树外 C++ 不受影响、`syntax` RPC 遮罩、未遮罩对照、L1 诊断、解析 Worker 池全量重索引。

@@ -10,11 +10,14 @@
  * 边界 / Boundaries:
  * - 不访问 SymbolStore，不依赖 vscode。
  * - 不做类型推导、宏展开或跨文件语义分析。
+ * - 透明宏遮罩的词表由调用方解析后传入；这里只负责按等长替换。
  * - 只分析单个文档；工作区级诊断不在此层。
  */
 
 import type { Node, Tree } from '@willbooster/web-tree-sitter';
 import { extractDirectives } from './extractor';
+import { maskTransparentMarkers } from './dialect/mask';
+import type { MaskLookup } from './dialect/mask';
 import type { CppParser } from './parser';
 import type { DocumentDirectives } from './types';
 
@@ -233,16 +236,24 @@ export class SyntaxService {
    * @param uri 文档 URI / Document URI.
    * @param text 文档全文 / Full document text.
    * @param version VS Code 文档版本号 / VS Code document version.
+   * @param lookup 透明宏遮罩查找表；省略时按原文解析 / Dialect mask lookup, optional.
    * @returns 语法快照与模块/include/import 指令 / Snapshot and directives.
    * @throws 当 Tree-sitter 解析失败时抛出 / If parsing fails.
    */
-  analyzeDocument(uri: string, text: string, version: number): SyntaxDocumentAnalysis {
+  analyzeDocument(
+    uri: string,
+    text: string,
+    version: number,
+    lookup?: MaskLookup,
+  ): SyntaxDocumentAnalysis {
     const cached = this.cache.get(uri);
     if (cached?.version === version) {
       return cached.analysis;
     }
 
-    const tree = this.parser.parse(text);
+    // 遮罩是等长替换，行列位置与原文一致；读取标识符文本仍使用原文。
+    // Masking preserves every position, so token text is still read from the original.
+    const tree = this.parser.parse(lookup ? maskTransparentMarkers(text, lookup) : text);
     try {
       const analysis: SyntaxDocumentAnalysis = {
         snapshot: {
@@ -274,11 +285,12 @@ export class SyntaxService {
    * @param uri 文档 URI / Document URI.
    * @param text 文档全文 / Full document text.
    * @param version VS Code 文档版本号 / VS Code document version.
+   * @param lookup 透明宏遮罩查找表；省略时按原文解析 / Dialect mask lookup, optional.
    * @returns 诊断、折叠与语义标记 / Diagnostics, folds, and semantic tokens.
    * @throws 当 Tree-sitter 解析失败时抛出 / If parsing fails.
    */
-  analyze(uri: string, text: string, version: number): SyntaxSnapshot {
-    return this.analyzeDocument(uri, text, version).snapshot;
+  analyze(uri: string, text: string, version: number, lookup?: MaskLookup): SyntaxSnapshot {
+    return this.analyzeDocument(uri, text, version, lookup).snapshot;
   }
 
   /** 释放解析器与缓存 / Release the parser and cache. */

@@ -15,6 +15,7 @@
 import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import type { ExtractionResult } from './extractor';
+import type { DialectMode } from './dialect/types';
 
 /** 单个文件的解析任务 / Parse task for one file. */
 export interface ParseTask {
@@ -55,6 +56,10 @@ export interface ParseWorkerData {
   defines: string[];
   /** 单文件大小上限（字节）/ Per-file size cap in bytes. */
   maxFileSizeBytes: number;
+  /** 源码方言模式 / Source-tree dialect mode. */
+  dialect?: DialectMode;
+  /** 用户追加的透明宏 / Extra transparent macros. */
+  transparentMacros?: string[];
 }
 
 /** 解析 Worker 数量解析结果 / Resolved parse worker count. */

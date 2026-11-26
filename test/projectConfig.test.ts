@@ -46,6 +46,14 @@ describe('parseProjectConfig', () => {
     expect(parseProjectConfig('{"excludeDirs":["out"]}')).toEqual({ exclude: ['out'] });
   });
 
+  it('parses the dialect and extra transparent macros, falling back to auto', () => {
+    expect(
+      parseProjectConfig('{"dialect":"kernel","transparentMacros":["MY_API","MY_ATTR(...)"]}'),
+    ).toEqual({ dialect: 'kernel', transparentMacros: ['MY_API', 'MY_ATTR(...)'] });
+    expect(parseProjectConfig('{"dialect":"linux"}')).toEqual({ dialect: 'auto' });
+    expect(parseProjectConfig('{"transparentMacros":"MY_API"}')).toEqual({});
+  });
+
   it('returns an empty config for invalid JSON or wrong root types', () => {
     expect(parseProjectConfig('{')).toEqual({});
     expect(parseProjectConfig('[]')).toEqual({});

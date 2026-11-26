@@ -11,19 +11,20 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.25）
+## 当前状态（0.1.26）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
 - 全量索引：扫描 → 增量判定（mtime/size）→ 批量解析/写库；默认启用解析 Worker 池 `parseWorkersThread=1`。
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
-- 存储：schema 9；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。
+- 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
-- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`diagnostics.*`。
+- 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
+- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：17 个测试文件、114 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：18 个测试文件、139 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -31,6 +32,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 ```text
 src/core/      解析、提取、扫描、模块、SQLite/FTS5、排序、URI、Worker RPC
 src/core/diagnostics/  问题模型、规则注册表、syntax/unindexed/include/import 规则
+src/core/dialect/      透明宏词表、遮罩器、源码树探测、方言解析器
 src/worker/    indexWorker（唯一写库者）与 parseWorker（只解析）
 src/extension/ Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
 test/          单元测试与 C/C++ 夹具
@@ -40,7 +42,7 @@ docs/          项目构想、阶段工作日志；task-list.md 为本地忽略�
 
 ```bash
 npm run check              # typecheck + 注释规范 + 单元测试
-npm run acceptance:stage1  # 打包后 Worker：索引/搜索/跳转
+npm run acceptance:stage1  # 打包后 Worker：索引/搜索/跳转/方言遮罩
 npm run acceptance:stage2  # 语法分析与单文件模式
 npm run acceptance:stage3  # L1 配置与搜索响应
 npm run acceptance:stage4  # 模块导出/import 图与 C++26
@@ -70,6 +72,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 4. 变化文件按批次送入解析：
    - 有 `parseWorkerPath`：`parsePool` 并发解析，每个 Worker 同时一个文件；
    - 无解析池（测试/嵌入）：批量预读，最多 8 文件 / 16 MB，单线程解析；
+   - 解析前经 `DialectResolver` 判断是否需要透明宏遮罩；索引主线程、解析 Worker、语法提示三条路径共用同一规则；
    - 写库始终由索引 Worker 顺序执行，SQLite 只有一个写者。
 5. 解析结果经 `writeExtraction()` 写文件、符号、include、module 与 FTS 表。
 6. 每 60 秒落盘一次，结束强制落盘并合并 FTS；全量索引结束释放解析池。
@@ -84,7 +87,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 
 ## 存储与查询
 
-- `store.ts` 是唯一 SymbolStore；`schema 9` 包含 `file_local`、符号结束位置、`file_includes`。
+- `store.ts` 是唯一 SymbolStore；`schema 10` 包含 `file_local`、符号结束位置、`file_includes`。
 - `sqlBackend.ts` 抽象 `SqlBackend`：
   - `NodeSqliteBackend`：`node:sqlite`，磁盘库、WAL、保存时 checkpoint；
   - `SqlJsBackend`：sql.js，整库内存 + `db.export()`；
@@ -131,6 +134,18 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 新增规则：在 `rules/` 加纯函数、在 registry 注册、在 package.json 加默认开关、在 `test/diagnostics.test.ts` 补 fixture；首期只支持 file scope，工作区级规则进健康度/命令而不是逐条 Problems。
 - 禁止：`listFiles()`、全量符号、为诊断触发后台索引、调用 clangd/clang-tidy。
 
+## 方言遮罩（0.1.26）
+
+- 结构：`src/core/dialect/` 下 `types.ts`（模式与规则）、`presets.ts`（内核/U-Boot 词表）、`mask.ts`（等长遮罩器）、`detect.ts`（源码树探测）、`resolver.ts`（按文件给出查找表）。
+- 定位：内核的 `__init`、`__iomem`、`__initdata`、`__aligned(n)` 这类宏展开后只是属性，C++ 语法会把它们当成类型、作用域或名字。遮罩只把已知词表里的名字替换成等长空格，**不是宏展开**：不读宏定义、不求值。
+- 隔离：默认 `dialect: auto`，只有文件被判定为内核/U-Boot 源码树才遮罩；其他 C/C++ 原样解析，C++ 里叫 `__init` 的成员不受影响。
+- 探测：从文件所在目录向上找同时含 `include/linux/kernel.h` + `include/linux/init.h`（内核）或 `include/command.h` + `include/asm-generic/global_data.h`（U-Boot）的目录；只判断文件是否存在。识别到树根后按路径前缀缓存，同一棵树内不再 stat。
+- 预筛：文本不含 `__`（且不含用户追加的词）时直接跳过探测；因此预设词表里的词必须全部含 `__`，新增条目时不要破坏这一点。
+- 遮罩器：整词匹配；跳过注释、字符串、原始字符串和预处理指令（含反斜杠续行），`#define __init …` 仍是可跳转的宏；带参数的宏（`call` 类）连同其后配对括号一起遮。
+- 位置：输出与输入等长，行列完全不变；`SyntaxService` 读取标识符文本时仍用原文。
+- 通用兜底（对所有文件生效，必须保持很窄）：`qualified_identifier` 的 `::` 为 MISSING 时丢弃假作用域；类型标识符紧贴括号声明符的声明按宏调用跳过；没有返回类型且名字是普通标识符的函数定义跳过；复合字面量里的类型不入库；声明类型位置的结构体定义要下钻。
+- 词表维护：不收录类型名（如 `__aligned_u64`）和会声明符号的宏（如 `DEFINE_MUTEX`）；能正常解析、只是产出假符号的语句（`SYSCALL_DEFINE*`、`DEVICE_ATTR_*`）交给提取器兜底，不进词表。
+
 ## 配置语义
 
 - `include` / `includePaths`：工作区**外**额外扫描根；不是工作区内白名单。
@@ -139,6 +154,8 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。
 - `parseWorkersThread`：默认 1；按 `floor(CPU/2)` 与内存一半夹紧；每 Worker 约 80–150 MB，4 GB 机器建议保持 1。
 - `diagnostics.enabled` / `maxPerFile` / `rules`：L1+L2 总开关、每文件上限（1–500）与逐规则开关；修改只重跑可见文档，不触发 reindex/Worker 重启。
+- `dialect`：`auto`（默认）按文件识别内核/U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭预设。非法值回落到 `auto`。
+- `transparentMacros`：用户追加的透明宏，`name` 只遮宏名、`name(...)` 连同括号参数；与预设合并，对所有文件生效。改动后需要重建索引（解析池按配置键重建）。
 - 配置只读取第一个工作区根目录；修改后 Worker 自动重启，旧索引目录不迁移。
 
 ## 远程与 URI
@@ -153,7 +170,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 1. 零配置默认：不读取 `compile_commands.json`、CMake、Makefile/Kbuild，不依赖 clangd/bear 等外部工具。
 2. 编译上下文只有 L0 源码启发式与 L1 用户配置；L1 缺失时核心功能不得降级。
 3. 单一平台无关 VSIX；不引入原生二进制、独立进程、LSP/JSON-RPC，除非用户明确批准。
-4. 只用 Tree-sitter；不做宏展开、模板实例化、重载决议、类型推导。
+4. 只用 Tree-sitter；不做宏展开、模板实例化、重载决议、类型推导。透明宏遮罩只把已知词表里的名字替换成等长空格，不属于宏展开。
 5. 索引与语法提示共享解析服务；不得各自加载 Tree-sitter。
 6. 所有 Provider/TreeView/Webview 通过同一 SymbolStore 查询。
 7. 解析、索引、SQLite I/O 在 `worker_threads`；主线程只做注册、转发与渲染。
@@ -187,6 +204,11 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 诊断解析必须显式传 `indexMissing:false, scanFallback:false`；不要复用导航默认的 `resolveInclude` 策略。
 - VSIX 打包必须排除 `dist/pack/**` 与 `**/*.vsix`，否则安装包会包含自身。
 - 索引目录不可写时保存会失败；通过 `onSaveError` 提示，不要让异常吞掉。
+- web-tree-sitter 每次取子节点都返回新的包装对象，`child !== other` 永远为真；比较节点要用 `id` 或位置。
+- `collectDiagnostics` 只遍历命名子节点，匿名的 MISSING（如缺失的 `::`、`;`）不会报出来；“没有诊断”不等于“没有解析错误”。
+- 内核名字后的属性是否留下 ERROR 节点取决于写法：`struct foo x __initdata;` 会，`int x __read_mostly;` 与 `struct foo *p __initdata;` 不会。
+- 语法路径只有拿到本地文件路径才能探测源码树；`syntax` RPC 必须带 `path`，非本地文档不遮罩。
+- 全量索引会清理扫描范围之外的文件记录（例如工作区外单独打开并索引过的文件），这是既有行为，不是方言模块引入的。
 
 ## 文档与发布
 
@@ -203,3 +225,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-25：按 0.1.23 实现重写；移除早期“SQLite WASM 待验证”“阶段一脚手架”等过期描述，补充 `node:sqlite`、解析 Worker、URI 规范化、打包与当前测试基线。
 - 2026-11-26：0.1.24 增加扫描/索引独立控制（扫描清单、四种入口）与对应测试；更新流水线边界与清单缓存注意事项。
 - 2026-11-26：0.1.25 新增诊断模块（L1 开关 + 未索引/include/import 规则）、诊断设置与 acceptance:stage5；测试基线 17/114；尖括号系统头不参与 unresolved-include。
+- 2026-11-26：0.1.26 新增方言遮罩模块（内核/U-Boot 透明宏、源码树探测、`dialect`/`transparentMacros` 配置）与提取器通用兜底；schema 10；测试基线 18/139；stage1 增加方言链路验收。

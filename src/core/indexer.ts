@@ -26,6 +26,9 @@ import { readScanManifest, writeScanManifest } from './scanManifest';
 import { isProjectModuleName } from './modules';
 import { SqliteStore } from './store';
 import { GRAMMAR_VERSION, SCHEMA_VERSION } from './constants';
+import { normalizeDialectMode } from './dialect/presets';
+import { DialectResolver } from './dialect/resolver';
+import type { MaskLookup } from './dialect/mask';
 import type {
   FileMeta,
   FileRecord,
@@ -212,6 +215,8 @@ export class IndexerService {
   private parseWorkers = 0;
   /** 配置的解析 Worker 数 / Configured parse worker count. */
   private parseWorkersConfigured = 0;
+  /** 方言解析器：决定文件是否需要透明宏遮罩 / Dialect resolver for transparent-macro masking. */
+  private dialect: DialectResolver;
 
   /**
    * 创建索引服务。
@@ -223,6 +228,12 @@ export class IndexerService {
     this.config = normalizeConfig(options.config);
     // 预先编译排除规则：文件监听会高频触发，每次重新编译正则代价过高。
     this.excludeMatchers = this.config.exclude.map(compileGlob);
+    this.dialect = new DialectResolver(
+      this.config.dialect ?? 'auto',
+      this.config.transparentMacros ?? [],
+      undefined,
+      (root, dialect) => this.options.onLog?.(`dialect: detected ${dialect} tree at ${root}`),
+    );
   }
 
   /**
@@ -436,9 +447,12 @@ export class IndexerService {
     // 扫描根、排除规则或 includePaths 变化后，旧的对端缓存不再可信。
     this.rootScans.clear();
     this.moduleMaps.clear();
+    this.dialect.configure(this.config.dialect, this.config.transparentMacros);
     if (
       previous.parseWorkersThread !== this.config.parseWorkersThread ||
       previous.maxFileSizeKB !== this.config.maxFileSizeKB ||
+      previous.dialect !== this.config.dialect ||
+      previous.transparentMacros?.join('\u0000') !== this.config.transparentMacros?.join('\u0000') ||
       previous.defines.join('\u0000') !== this.config.defines.join('\u0000')
     ) {
       // 解析池的 workerData/大小上限已过期；下次全量索引重建。
@@ -976,7 +990,14 @@ export class IndexerService {
     const resolved = resolveParseWorkersThread(this.config.parseWorkersThread);
     this.parseWorkers = resolved.count;
     this.parseWorkersConfigured = resolved.configured;
-    const key = `${workerPath}|${resolved.count}|${this.config.maxFileSizeKB}|${this.config.defines.join('\u0000')}`;
+    const key = [
+      workerPath,
+      resolved.count,
+      this.config.maxFileSizeKB,
+      this.config.defines.join('\u0001'),
+      this.config.dialect ?? '',
+      (this.config.transparentMacros ?? []).join('\u0001'),
+    ].join('|');
     if (this.parsePool && this.parsePoolKey === key) {
       return this.parsePool;
     }
@@ -988,6 +1009,8 @@ export class IndexerService {
         grammarWasm: path.join(this.options.wasmDir, 'tree-sitter-cpp.wasm'),
         defines: this.config.defines,
         maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
+        dialect: this.config.dialect,
+        transparentMacros: this.config.transparentMacros,
       },
       resolved.count,
     );
@@ -1718,7 +1741,8 @@ export class IndexerService {
       return { indexed: false, symbols: 0 };
     }
 
-    const source = decodeSource(buffer);
+    // 透明宏遮罩只作用于交给 Tree-sitter 的副本，位置不变；未识别的源码树原样返回。
+    const source = await this.dialect.mask(decodeSource(buffer), filePath);
     const uri = canonicalFileUri(filePath);
     const tree = parser.parse(source);
     try {
@@ -1727,6 +1751,21 @@ export class IndexerService {
     } finally {
       tree.delete();
     }
+  }
+
+  /**
+   * 解析一个文件的方言遮罩查找表。
+   * Resolve the dialect mask lookup for one file.
+   *
+   * 语法提示在调用方同步解析，所以由这里先异步完成源码树探测。
+   * The caller parses synchronously, so tree detection happens here.
+   *
+   * @param filePath 文件绝对路径；非本地文件可省略 / Absolute file path, optional.
+   * @param text 源码全文，用于预筛 / Full source text, used for pre-filtering.
+   * @returns 查找表；不需要遮罩时为 undefined / Lookup, or undefined when nothing is masked.
+   */
+  dialectLookup(filePath: string | undefined, text: string): Promise<MaskLookup | undefined> {
+    return this.dialect.resolve(filePath, text);
   }
 
   /**
@@ -2115,6 +2154,8 @@ function normalizeConfig(config: IndexConfig): IndexConfig {
     ...config,
     includePaths: config.includePaths ?? [],
     parseWorkersThread: config.parseWorkersThread ?? 1,
+    dialect: normalizeDialectMode(config.dialect),
+    transparentMacros: Array.isArray(config.transparentMacros) ? config.transparentMacros : [],
   };
 }
 

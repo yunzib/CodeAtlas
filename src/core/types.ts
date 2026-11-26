@@ -8,6 +8,8 @@
  * - 不包含运行时逻辑，不依赖 vscode。
  */
 
+import type { DialectMode } from './dialect/types';
+
 /**
  * 文件内位置，用于 include/module 跳转结果。
  * A file location used by include/module resolution.
@@ -255,6 +257,16 @@ export interface IndexConfig {
    * Parse worker thread count; default 1, clamped by CPU/memory limits.
    */
   parseWorkersThread: number;
+  /**
+   * 源码方言；默认 `auto`，按文件所在的源码树识别，识别不出时不做任何处理。
+   * Source-tree dialect; `auto` detects per file and leaves unknown trees untouched.
+   */
+  dialect?: DialectMode;
+  /**
+   * 用户追加的透明宏；`name` 只遮宏名，`name(...)` 连同括号参数。
+   * Extra transparent macros; `name` or `name(...)`.
+   */
+  transparentMacros?: string[];
 }
 
 /** 索引阶段 / Indexing phases exposed to the status bar. */

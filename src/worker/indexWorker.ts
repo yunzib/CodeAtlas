@@ -111,8 +111,15 @@ const rpc = serveWorkerRpc({
 
   async syntax(params: unknown) {
     await ready;
-    const { uri, text, version } = params as { uri: string; text: string; version: number };
-    return syntax?.analyze(uri, text, version) ?? emptySyntaxSnapshot();
+    const { uri, text, version, path } = params as {
+      uri: string;
+      text: string;
+      version: number;
+      path?: string;
+    };
+    // 方言探测是异步的，而解析本身同步；先在这里解析出遮罩查找表。
+    const lookup = service ? await service.dialectLookup(path, text) : undefined;
+    return syntax?.analyze(uri, text, version, lookup) ?? emptySyntaxSnapshot();
   },
 
   async diagnostics(params: unknown) {
@@ -146,7 +153,13 @@ const rpc = serveWorkerRpc({
     const uri = canonicalFileUri(filePath);
     let analysis: SyntaxDocumentAnalysis;
     try {
-      analysis = syntaxService.analyzeDocument(uri, text, typeof version === 'number' ? version : 0);
+      const lookup = await indexer.dialectLookup(filePath, text);
+      analysis = syntaxService.analyzeDocument(
+        uri,
+        text,
+        typeof version === 'number' ? version : 0,
+        lookup,
+      );
     } catch {
       // 解析失败时语法诊断不可用；不能把异常冒泡成 Worker 未捕获错误。
       return [];

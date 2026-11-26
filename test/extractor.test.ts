@@ -14,6 +14,9 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { extractDirectives, extractSymbols } from '../src/core/extractor';
 import type { ExtractionResult } from '../src/core/extractor';
+import { DIALECT_PRESETS } from '../src/core/dialect/presets';
+import { compileMaskLookup, maskTransparentMarkers } from '../src/core/dialect/mask';
+import type { MaskLookup } from '../src/core/dialect/mask';
 import { CppParser } from '../src/core/parser';
 import { createWasmDir, projectRoot } from './helpers';
 
@@ -276,5 +279,110 @@ describe('extractSymbols', () => {
 
     const broken = await extractFixture('broken.cpp');
     expect(broken.parseErrors).toBe(1);
+  });
+});
+
+/**
+ * 读取夹具、按查找表遮罩后解析提取。
+ * Read a fixture, mask it with a lookup, then parse and extract.
+ *
+ * @param name 夹具文件名 / Fixture file name.
+ * @param lookup 透明宏查找表；省略时按原文解析 / Transparent-macro lookup, optional.
+ * @returns 提取结果与原文 / Extraction result plus the original text.
+ */
+async function extractWithMask(name: string, lookup?: MaskLookup): Promise<{
+  result: ExtractionResult;
+  source: string;
+  treeHasError: boolean;
+}> {
+  const source = await fs.readFile(path.join(projectRoot, 'test', 'fixtures', name), 'utf8');
+  const tree = parser.parse(lookup ? maskTransparentMarkers(source, lookup) : source);
+  try {
+    return {
+      result: extractSymbols(tree, `file:///fixtures/${name}`),
+      source,
+      treeHasError: tree.rootNode.hasError,
+    };
+  } finally {
+    tree.delete();
+  }
+}
+
+describe('extractSymbols with kernel idioms', () => {
+  it('keeps the function name when the tree guesses a MISSING "::" qualifier', async () => {
+    // 未遮罩时 `__init foo_init` 被猜成 `__init :: foo_init`；兜底只丢弃假作用域。
+    const { result } = await extractWithMask('kernel_driver.c');
+    const init = result.symbols.find((symbol) => symbol.name === 'foo_init');
+    expect(init?.kind).toBe('function');
+    expect(init?.scope).toBe('');
+    expect(init?.fileLocal).toBe(true);
+  });
+
+  it('skips macro invocations, compound literals and typeless macro definitions', async () => {
+    const { result } = await extractWithMask('kernel_driver.c');
+    const names = result.symbols.map((symbol) => symbol.name);
+    // `static DEVICE_ATTR_RW(foo_rw);` 不是变量声明。
+    expect(names).not.toContain('foo_rw');
+    // `(struct clk_init_data){ … }` 只是类型引用，不是 struct 定义。
+    expect(result.symbols.filter((symbol) => symbol.name === 'clk_init_data')).toHaveLength(0);
+    // `SYSCALL_DEFINE0(foo_sys) { … }` 没有返回类型，是宏生成的函数定义。
+    expect(names).not.toContain('foo_sys');
+    expect(names).not.toContain('SYSCALL_DEFINE0');
+  });
+
+  it('extracts annotated functions and variables once transparent macros are masked', async () => {
+    const { result, source, treeHasError } = await extractWithMask(
+      'kernel_driver.c',
+      compileMaskLookup(DIALECT_PRESETS.kernel),
+    );
+    const byName = (name: string) => result.symbols.find((symbol) => symbol.name === name);
+    const names = result.symbols.map((symbol) => symbol.name);
+
+    expect(treeHasError).toBe(false);
+    for (const name of ['foo_init', 'foo_exit', 'foo_map', 'foo_ioctl']) {
+      expect(byName(name)?.kind).toBe('function');
+      expect(byName(name)?.scope).toBe('');
+    }
+    expect(byName('foo_default')?.kind).toBe('variable');
+    expect(byName('foo_debug')?.kind).toBe('variable');
+    expect(byName('foo_bank')?.kind).toBe('variable');
+    expect(byName('foo_data')?.kind).toBe('variable');
+    expect(byName('foo_desc')?.kind).toBe('struct');
+    expect(byName('foo_descs')?.kind).toBe('variable');
+    expect(byName('regs')?.kind).toBe('field');
+    expect(byName('pr_fmt')?.kind).toBe('macro');
+
+    for (const name of [
+      '__init',
+      '__exit',
+      '__iomem',
+      '__initdata',
+      '__initconst',
+      '__free',
+      'CPU_METHOD_OF_DECLARE',
+      'SYSCALL_DEFINE0',
+      'foo_rw',
+    ]) {
+      expect(names).not.toContain(name);
+    }
+
+    // 遮罩是等长替换：符号行列与原文完全一致。
+    const expectedLine = source.slice(0, source.indexOf('foo_init(void)')).split('\n').length - 1;
+    expect(byName('foo_init')?.line).toBe(expectedLine);
+  });
+
+  it('indexes struct bodies declared together with a variable', async () => {
+    const tree = parser.parse('static struct desc { unsigned int nr; } descs;\n');
+    try {
+      const result = extractSymbols(tree, 'file:///fixtures/inline.c');
+      // 声明符先于类型位置的结构体写入；读取时按行号排序。
+      expect(result.symbols.map((symbol) => `${symbol.kind}:${symbol.qualifiedName}`)).toEqual([
+        'variable:descs',
+        'struct:desc',
+        'field:desc::nr',
+      ]);
+    } finally {
+      tree.delete();
+    }
   });
 });

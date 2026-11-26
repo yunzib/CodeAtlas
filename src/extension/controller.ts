@@ -501,14 +501,20 @@ export class IndexController implements vscode.Disposable {
    * @param uri 文档 URI / Document URI.
    * @param text 文档全文 / Full text.
    * @param version 文档版本号 / Document version.
+   * @param filePath 文档的本地路径，用于源码树探测；非本地文档省略 / Local file path, optional.
    * @returns 诊断、折叠与语义标记 / Diagnostics, folds, and tokens.
    * @throws 当 Worker 请求失败时抛出 / If the worker request fails.
    */
-  async analyzeSyntax(uri: string, text: string, version: number): Promise<SyntaxSnapshot> {
+  async analyzeSyntax(
+    uri: string,
+    text: string,
+    version: number,
+    filePath?: string,
+  ): Promise<SyntaxSnapshot> {
     if (!this.client) {
       return emptySyntaxSnapshot();
     }
-    return this.client.request<SyntaxSnapshot>('syntax', { uri, text, version });
+    return this.client.request<SyntaxSnapshot>('syntax', { uri, text, version, path: filePath });
   }
 
   /**

@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.25-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.26-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -32,6 +32,7 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
 - `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
 - 诊断：L1 语法错误实时提示；L2 在打开/保存后检查未索引文件、未解析 include/import，可按规则关闭。
+- 内核 / U-Boot 方言：自动识别源码树，解析前把 `__init`、`__iomem`、`__initdata` 这类透明宏按等长遮掉，内核函数和变量不再丢失或记错名字；其他 C/C++ 不受影响。可用 `dialect` 与 `transparentMacros` 调整。
 - 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
@@ -131,6 +132,8 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.includePaths` | `[]` | 工作区**外**额外扫描目录，相对工作区根目录或绝对路径 |
 | `codeatlas.index.defines` | `[]` | L1 宏，仅参与条件分支排序 |
 | `codeatlas.index.parseWorkersThread` | `1` | 全量索引的解析 Worker 数；超过机器一半 CPU/内存会自动夹紧 |
+| `codeatlas.index.dialect` | `auto` | 源码树方言：`auto` 按文件识别 Linux 内核 / U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭 |
+| `codeatlas.index.transparentMacros` | `[]` | 追加的透明宏：`name` 只遮宏名，`name(...)` 连同括号参数；对所有文件生效 |
 | `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
 | `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
 | `codeatlas.diagnostics.rules` | 全部 `true` | 按规则开关：`syntax-error` / `unindexed-file` / `unresolved-include` / `unresolved-import` |
@@ -153,7 +156,9 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
   "defines": ["CONFIG_SMP"],
   "maxFileSizeKB": 4096,
   "cacheDir": ".cache/codeatlas",
-  "parseWorkersThread": 1
+  "parseWorkersThread": 1,
+  "dialect": "auto",
+  "transparentMacros": []
 }
 ```
 
@@ -165,13 +170,15 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
 - `parseWorkersThread`：全量索引使用的解析 Worker 数，默认 `1`。超过当前机器一半 CPU 或一半可用内存时自动压到上限；每个 Worker 同时只处理一个文件，SQLite 仍只有一个写库线程。全量索引结束后解析池会释放，避免空闲内存占用。
 - 文件变化会自动重读并触发全量重建索引。
 - 配置文件目前按第一个工作区根目录读取；多根工作区用 `exclude` 缩小工作区范围，用 `include`/`includePaths` 加入外部根。
+- `dialect`：`auto`（默认）按文件所在的源码树识别 Linux 内核 / U-Boot；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭预设。
+- `transparentMacros`：追加的透明宏，与预设合并后对所有文件生效；`name` 只遮宏名，`name(...)` 连同括号参数。
 - **生成的配置模板默认排除 `third_party` / `3rdparty` / `vendor` 与 `build-*`**：依赖源码通常是索引体积和内存的主要来源；需要浏览它们时，从 `exclude` 中删除对应条目并重建索引。
 
 > 0.1.18 语义修正：旧版本的 `include` 是“工作区内白名单”，现在改为“工作区外扫描根”。旧配置请把工作区内的路径限制改到 `exclude`。
 
 ## 5.3 Linux SDK 示例
 
-在一个 Linux SDK 里只读内核，可以排除其它顶层目录：
+在一个 Linux SDK 里只读内核，可以排除其它顶层目录。内核源码树（根目录有 `include/linux/kernel.h`）会被自动识别，`__init` / `__iomem` / `__initdata` 这类宏不需要额外配置：
 
 ```json
 {
@@ -256,7 +263,7 @@ npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：17 个测试文件、114 个测试通过。
+- 当前测试基线：18 个测试文件、139 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -301,6 +308,7 @@ media/        扩展图标
 - 工作区外 `includePaths` 的增量文件变化不会触发现成 watcher，需要重新索引。
 - 补全只按工作区符号前缀匹配，不提供类型感知的成员补全。
 - 诊断只做语法与索引一致性，不是编译诊断；L1 来自 Tree-sitter ERROR/MISSING，消息通用，可能对新语法误报。
+- 方言遮罩只覆盖预设词表和 `transparentMacros` 里列出的宏，其他宏写法仍可能产生假符号或解析错误标记；被遮掉的词不再有 CodeAtlas 语义高亮（编辑器自带的语法高亮不受影响）。方言识别只判断识别文件是否存在，不读取构建系统内容。
 - L2 只在打开/保存后运行：`unresolved-include` 只检查双引号 include，尖括号由编译器系统路径解析，默认不报；检查候选路径与已索引路径后缀，不做工作区文件名扫描；`unresolved-import` 只查索引库，`std` / header unit / 模块分区不报；`unindexed-file` 为 Information。
 - 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
 - 单文件模式（无工作区）会索引打开的源码、模块对端与直接 import；推断项目根依赖 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 布局，找不到时只补齐同目录同名文件。
@@ -308,7 +316,7 @@ media/        扩展图标
 - include 解析不读取构建系统：尖括号 include 只查当前文件目录、工作区、`includePaths`、祖先目录与已索引路径后缀；引号 include 额外按文件名扫描工作区（受 `exclude` 限制），首次可能触发一次元数据扫描。宏形式 include（`#include HEADER`）不支持。
 - `import` 具名模块解析到模块文件；`import <header>;` 按 include 解析；`import std;` 保持不跳转。
 - Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；Shift+F12 语义引用尚未实现。
-- 索引 schema 9：`file_local` 与 `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
+- 索引 schema 10：提取语义或 `file_local` / `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
 - 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。
 - `parseWorkersThread` 只加速全量索引的解析阶段；SQLite 写库仍是单线程。每个解析 Worker 约 80–150 MB（大生成头文件更高），4 GB 内存建议保持默认 `1`。
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。

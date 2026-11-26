@@ -9,12 +9,15 @@
  * - 不依赖 vscode；只测试与编辑器解耦的纯数据。
  */
 
+import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DIALECT_PRESETS } from '../src/core/dialect/presets';
+import { compileMaskLookup } from '../src/core/dialect/mask';
 import { CppParser } from '../src/core/parser';
 import { SyntaxService } from '../src/core/syntax';
 import type { SyntaxSnapshot } from '../src/core/syntax';
-import { createWasmDir } from './helpers';
+import { createWasmDir, projectRoot } from './helpers';
 
 let wasmDir: string;
 let syntax: SyntaxService;
@@ -197,5 +200,18 @@ template <typename T> concept C = requires(T t) { t.foo(); };
     const first = syntax.analyze(uri, SOURCE, 1);
     const second = syntax.analyze(uri, SOURCE, 1);
     expect(second).toBe(first);
+  });
+
+  it('drops false syntax errors from kernel attribute macros when a mask lookup is given', async () => {
+    const kernelUri = 'file:///kernel/kernel_driver.c';
+    const source = await fsp.readFile(
+      path.join(projectRoot, 'test', 'fixtures', 'kernel_driver.c'),
+      'utf8',
+    );
+    // 参数里的 `__iomem` 与名字后的属性宏会留下 ERROR 节点，未遮罩时被报成语法错误；
+    // 缺失的 `::` 是匿名节点，本来就不会被 collectDiagnostics 报出。
+    expect(syntax.analyze(kernelUri, source, 1).diagnostics).toHaveLength(2);
+    const masked = syntax.analyze(kernelUri, source, 2, compileMaskLookup(DIALECT_PRESETS.kernel));
+    expect(masked.diagnostics).toEqual([]);
   });
 });

@@ -4,12 +4,12 @@
  *
  * 职责 / Responsibilities:
  * - 加载共享 grammar 的独立 Parser 实例。
- * - 读取、二进制探测、解析、提取，并把结果回传给索引 Worker。
+ * - 读取、二进制探测、遮罩透明宏、解析、提取，并把结果回传给索引 Worker。
  * - 不访问 SQLite；符号写库仍由唯一索引 Worker 完成。
  *
  * 边界 / Boundaries:
  * - 每个 Worker 同时只处理一个文件，避免结果无限堆积。
- * - 不读取配置/项目文件；defines 与大小上限由主 Worker 通过 workerData 传入。
+ * - 不读取配置/项目文件；defines、方言与大小上限由主 Worker 通过 workerData 传入。
  */
 
 import { promises as fs } from 'node:fs';
@@ -17,6 +17,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { CppParser } from '../core/parser';
 import { extractSymbols } from '../core/extractor';
 import type { ExtractionResult } from '../core/extractor';
+import { DialectResolver } from '../core/dialect/resolver';
 import type { ParseTask, ParseTaskResult, ParseWorkerData } from '../core/parsePool';
 import { canonicalFileUri } from '../core/uri';
 
@@ -36,6 +37,9 @@ const data = workerData as ParseWorkerData | undefined;
 if (!data || !parentPort) {
   throw new Error('parseWorker must run inside a worker thread with workerData');
 }
+
+/** 透明宏遮罩的方言解析器；每个 Worker 各持一份探测缓存 / Dialect resolver, one cache per worker. */
+const dialect = new DialectResolver(data.dialect ?? 'auto', data.transparentMacros ?? []);
 
 /** Parser 初始化；失败时每个任务都返回错误 / Parser initialization; failures surface per task. */
 const ready = CppParser.create({
@@ -78,8 +82,9 @@ async function parseFile(task: ParseTask): Promise<ParseTaskResult> {
   }
 
   const parser = await ready;
-  const source = decodeSource(buffer);
   const uri = canonicalFileUri(task.path);
+  // 透明宏遮罩只作用于交给 Tree-sitter 的副本，位置不变；未识别的源码树原样返回。
+  const source = await dialect.mask(decodeSource(buffer), task.path);
   const tree = parser.parse(source);
   try {
     const result: ExtractionResult = extractSymbols(tree, uri, data!.defines);

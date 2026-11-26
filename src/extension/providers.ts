@@ -186,6 +186,7 @@ async function definitionKinds(
       : document.uri.toString(),
     document.getText(),
     document.version,
+    document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
   );
   const token = snapshot.tokens.find(
     (candidate) =>
