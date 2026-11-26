@@ -117,6 +117,8 @@ export function readIndexConfig(): IndexConfig {
     dialect: normalizeDialectMode(
       project.dialect ?? configuration.get<string>('index.dialect', 'auto'),
     ),
+    // 架构名只影响 include 解析与路径排序；留空时按文件路径推断。
+    arch: project.arch ?? configuration.get<string>('index.arch', '').trim(),
     // 用户追加的透明宏在预设之外生效；项目配置与 VS Code 设置合并去重。
     transparentMacros: [
       ...new Set([

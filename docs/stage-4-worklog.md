@@ -844,3 +844,38 @@ npm run package
 - 整份内核驱动夹具：遮罩后 `hasError=false`，`foo_default` / `foo_bank` / `foo_data` / `regs` 等符号恢复，无属性名或宏名符号。
 - `npm run check`：18 个测试文件、139 个测试通过；`acceptance:stage1..5` 全绿。
 - `acceptance-stage1` 新增方言链路：单文件索引、树外 C++ 不受影响、`syntax` RPC 遮罩、未遮罩对照、L1 诊断、解析 Worker 池全量重索引。
+
+## 26. 0.1.27：C 跳转消歧
+
+### 26.1 问题
+
+- F12 一个局部变量或参数，可能跳到其他文件里同名的全局变量或字段：定义查询只按名字与光标 scope 匹配，C 没有类作用域可用。
+- `p->member` 只能按名字碰运气；`container_of(ptr, struct T, m)` 的 `m` 同样无法收窄到 `T`。
+- `<asm/io.h>` 在 23 个 arch 下同名（`arch/sh/include/asm/io.h` 最短），include 解析会落到错误架构。
+- 候选跨 `kernel/` 与 `u-boot/`、跨各 arch 时，跨文件行号排序毫无意义。
+
+### 26.2 局部符号
+
+- 新增 `src/core/locals.ts`：`collectLocalVariables(tree, source)` 收集函数参数与局部变量（名字、声明位置、声明类型文本、类型名、可见块范围），上限 1000 条。
+- 参数的类型前缀截到参数自己的 `declarator` 之前；`for` 初始化变量以整条循环语句为可见范围。
+- `findVisibleLocal()` 按块范围 + 声明位置判断可见性，同名遮蔽取最靠后的声明。
+- 成员类型提示：`memberAccessBefore()` 解析 `p->` / `p.` 的接收者；`memberTypeHintFromMacro()` 解析光标所在最内层未闭合的 `container_of` / `offsetof` 类型参数，支持跨行与嵌套调用。
+- `SyntaxSnapshot` 增加 `locals`，与 tokens/folds 共用同一次解析；F12 时局部命中直接跳到声明，不查询索引。
+
+### 26.3 排序与解析
+
+- `SearchOptions.preferredScopes`：成员访问/类型宏推断出的作用域，作为软偏好（`s.scope = ? OR s.scope GLOB '*::<name>'`），不匹配的候选保留。
+- 同子树亲和：取当前文件前 4 层目录前缀，`substr(f.path,1,?) = ?` 逐级比较；当前文件未索引时跳过。
+- include 候选根：`<root>/include/...`、`<root>/include/uapi/...`、`<root>/arch/<arch>/include/...`；祖先目录同样尝试 `include/` 与 `include/uapi/`。
+- 架构提示：`arch` 配置优先，其次从文件路径 `/arch/<name>/` 推断；后缀兜底排序改为先按架构命中、再按路径长度，`<asm/...>` 不再固定落到 `arch/sh`。
+
+### 26.4 边界
+
+- 只做语法级推断：typedef 别名按名字匹配同名结构体，函数指针返回值、宏包装类型无法解析；推断失败退回普通同名候选，不做硬过滤。
+- 同子树亲和依赖“各自子树内都有 include/”的布局（真实 SDK 的 `kernel/include` vs `u-boot/include`）；内核头文件平铺在工作区顶层时前缀相同，仍按行号排序。
+
+### 26.5 验证
+
+- 新增 `test/locals.test.ts`（12 个用例）；`store` +3（preferredScopes、同子树亲和、当前文件未索引）、`resolution` +2（arch 直连与后缀兜底）、`syntax` +1、`projectConfig` +1。
+- `npm run check`：19 个测试文件、158 个测试通过；`acceptance:stage1..5` 全绿。
+- `acceptance-stage1` 改为真实 SDK 布局（`kernel/` 与 `u-boot/` 各自带 `include/`），新增同子树亲和与 `<asm/io.h>` 架构解析断言。

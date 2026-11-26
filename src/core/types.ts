@@ -263,6 +263,14 @@ export interface IndexConfig {
    */
   dialect?: DialectMode;
   /**
+   * 目标架构名（如 `arm64`），只影响 include 解析与路径排序。
+   * Target architecture name (e.g. `arm64`); affects include resolution and ordering only.
+   *
+   * 留空时从当前文件路径里的 `/arch/<name>/` 推断；仍推断不出则不做架构偏好。
+   * Empty means infer from the current file's `/arch/<name>/` segment.
+   */
+  arch?: string;
+  /**
    * 用户追加的透明宏；`name` 只遮宏名，`name(...)` 连同括号参数。
    * Extra transparent macros; `name` or `name(...)`.
    */
@@ -324,6 +332,14 @@ export interface SearchOptions {
   preferredKinds?: SymbolKind[];
   /** 光标前的限定作用域，例如 `Button` 或 `ui::Button` / Qualifier before the cursor. */
   scope?: string;
+  /**
+   * 优先匹配的符号作用域，例如成员访问推断出的结构体标签。
+   * Preferred symbol scopes, e.g. a struct tag inferred from a member access.
+   *
+   * 与 `scope` 不同，这是软偏好：不匹配的候选仍保留，只排后。
+   * Unlike `scope`, this only reorders candidates and never filters them.
+   */
+  preferredScopes?: string[];
 }
 
 /**

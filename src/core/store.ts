@@ -459,6 +459,10 @@ export class SqliteStore {
     );
   }
 
+  private filePathOf(uri: string): string {
+    return this.getFile(uri)?.path ?? '';
+  }
+
   /**
    * 按路径后缀查找已索引文件。
    * Find an indexed file by path suffix.
@@ -629,6 +633,20 @@ export class SqliteStore {
       params.push(...preferredKinds);
     }
 
+    // 4b. 成员访问推断出的类型作用域：命中的字段/方法排前，但不做硬过滤，
+    //     推断错误时仍能落到同名的其他候选。
+    const preferredScopes = (options.preferredScopes ?? []).filter(Boolean);
+    if (preferredScopes.length > 0) {
+      // `s.scope` 可能是完整限定名（ns::Type），因此同时接受后缀形式。
+      const clauses = preferredScopes
+        .map(() => 'WHEN (s.scope = ? OR s.scope GLOB ?) THEN 0')
+        .join(' ');
+      order.push(`CASE ${clauses} ELSE 1 END`);
+      for (const preferred of preferredScopes) {
+        params.push(preferred, `*::${preferred}`);
+      }
+    }
+
     // 5. 定义优先于前向声明，其次同文件。
     //    把 role 放在 same-file 之前：点击一个前向声明时，另一文件的真正定义
     //    应优先于同文件的声明，否则会跳到原地附近。
@@ -655,11 +673,27 @@ export class SqliteStore {
        ) THEN 0 ELSE 1 END`,
     );
 
-    // 7. 条件分支与 L1 排序分。
+    // 7. 同子树亲和：候选与当前文件的最长公共目录前缀越近越靠前。
+    //    kernel/ 与 u-boot/、各 arch 之间常有同名头文件与符号，
+    //    只有路径前缀能区分它们；跨文件行号对此毫无帮助。
+    // Nearest common directory prefix wins; only path structure separates sibling trees.
+    const currentPath = currentUri ? this.filePathOf(currentUri) : '';
+    const prefixes = subtreePrefixes(currentPath);
+    if (prefixes.length > 0) {
+      const clauses = prefixes
+        .map((_prefix, index) => `WHEN substr(${normalizedPath}, 1, ?) = ? THEN ${index}`)
+        .join(' ');
+      order.push(`CASE ${clauses} ELSE ${prefixes.length} END`);
+      for (const prefix of prefixes) {
+        params.push(prefix.length, prefix);
+      }
+    }
+
+    // 8. 条件分支与 L1 排序分。
     order.push('s.conditional ASC');
     order.push('s.condition_score DESC');
 
-    // 8. 只有同文件的行号距离有意义；跨文件比较 ABS(line) 会把任意行号当成“近”。
+    // 9. 只有同文件的行号距离有意义；跨文件比较 ABS(line) 会把任意行号当成“近”。
     order.push('CASE WHEN f.uri = ? THEN ABS(s.line - ?) ELSE 0 END');
     params.push(currentUri, currentLine);
     order.push('s.line ASC');
@@ -1111,4 +1145,37 @@ export function splitIdentifier(value: string): string[] {
  */
 function clampLimit(limit: number): number {
   return Math.max(1, Math.min(5000, Math.floor(limit)));
+}
+
+/** 同子树亲和最多比较的目录层数 / Directory levels compared for subtree affinity. */
+const SUBTREE_PREFIX_DEPTH = 4;
+
+/**
+ * 生成当前文件的目录前缀链，供同子树亲和排序使用。
+ * Build the directory-prefix chain of the current file for subtree affinity.
+ *
+ * 依次返回所在目录、上级目录……直到根；路径统一为正斜杠，
+ * Windows 上转小写以匹配 SQL 侧的规范化表达式。
+ * Returns the file's directory and its ancestors, normalized for SQL comparison.
+ *
+ * @param filePath 当前文件路径 / Current file path.
+ * @returns 前缀列表，最长在最前；没有目录时为空 / Prefixes, most specific first.
+ */
+function subtreePrefixes(filePath: string): string[] {
+  if (!filePath) {
+    return [];
+  }
+  const normalized =
+    process.platform === 'win32' ? filePath.replace(/\\/g, '/').toLowerCase() : filePath.replace(/\\/g, '/');
+  const prefixes: string[] = [];
+  let directory = normalized.slice(0, normalized.lastIndexOf('/') + 1);
+  for (let depth = 0; depth < SUBTREE_PREFIX_DEPTH && directory.length > 0; depth++) {
+    prefixes.push(directory);
+    const parent = directory.slice(0, directory.lastIndexOf('/', directory.length - 2) + 1);
+    if (parent === directory) {
+      break;
+    }
+    directory = parent;
+  }
+  return prefixes;
 }

@@ -7,6 +7,7 @@
  * - 通过 RPC 完成 init → ready → stats → search → definitions。
  * - 断言全局搜索与名字跳转可用，并输出验收摘要。
  * - 断言内核源码树里的透明宏被遮罩，树外的 C++ 不受影响（单文件、语法、诊断、解析池）。
+ * - 断言同子树亲和与 `<asm/...>` 的架构解析在打包后的 Worker 里生效。
  *
  * 边界 / Boundaries:
  * - 不启动 VS Code 扩展宿主，因此不验证 UI 渲染。
@@ -48,11 +49,19 @@ function waitForReady(client, marker, timeoutMs = 60_000) {
   });
 }
 
-/** 写入无构建文件的内核子集 / Write a kernel subset without build files. */
+/**
+ * 写入无构建文件的内核子集。
+ * Write a kernel subset without build files.
+ *
+ * 布局与真实 SDK 一致：内核树在 `kernel/`，U-Boot 树在 `u-boot/`，
+ * 各自带自己的 `include/`。这样同子树亲和才有区分度。
+ * Mirrors a real SDK layout so subtree affinity has something to separate.
+ */
 async function writeKernelSubset(workspace) {
-  const includeDir = path.join(workspace, 'include', 'linux');
-  const schedDir = path.join(workspace, 'kernel', 'sched');
-  const archDir = path.join(workspace, 'arch', 'x86', 'kernel');
+  const kernelRoot = path.join(workspace, 'kernel');
+  const includeDir = path.join(kernelRoot, 'include', 'linux');
+  const schedDir = path.join(kernelRoot, 'kernel', 'sched');
+  const archDir = path.join(kernelRoot, 'arch', 'x86', 'kernel');
   await fs.mkdir(includeDir, { recursive: true });
   await fs.mkdir(schedDir, { recursive: true });
   await fs.mkdir(archDir, { recursive: true });
@@ -81,6 +90,21 @@ int raw_smp_processor_id(void);
 #endif
 `,
   );
+
+  // 同名头文件的兄弟树：kernel/ 与 u-boot/ 各有一份，用于验证同子树亲和。
+  const ubootDir = path.join(workspace, 'u-boot', 'include', 'linux');
+  await fs.mkdir(ubootDir, { recursive: true });
+  await fs.writeFile(
+    path.join(ubootDir, 'sched.h'),
+    'struct task_struct { int uboot_pid; };\nvoid schedule(void);\n',
+  );
+
+  // 各架构各自的 asm/io.h：`<asm/io.h>` 必须解析到当前文件所在的 arch。
+  for (const arch of ['x86', 'arm']) {
+    const asmDir = path.join(kernelRoot, 'arch', arch, 'include', 'asm');
+    await fs.mkdir(asmDir, { recursive: true });
+    await fs.writeFile(path.join(asmDir, 'io.h'), `static inline void ${arch}_writeb(void) {}\n`);
+  }
 
   await fs.writeFile(
     path.join(schedDir, 'core.c'),
@@ -260,9 +284,41 @@ try {
     assert(conditional.conditional === true, 'CONFIG_SMP symbol should be marked conditional');
   }
 
+  // 同子树亲和：kernel/ 与 u-boot/ 有同名 task_struct 时，从 kernel 文件出发优先 kernel/。
+  const ubootDefinitions = await client.request('definitions', {
+    query: 'task_struct',
+    limit: 10,
+    currentUri: coreUri,
+    currentLine: 0,
+  });
+  assert(
+    ubootDefinitions[0]?.uri.endsWith('/kernel/include/linux/sched.h'),
+    `subtree affinity must prefer kernel/: ${ubootDefinitions.map((item) => item.uri).join(', ')}`,
+  );
+
+  // `<asm/io.h>` 按当前文件所在架构解析，不能落到别的 arch。
+  const archInclude = await client.request('resolveInclude', {
+    path: path.join(workspace, 'kernel', 'arch', 'x86', 'kernel', 'smp.c'),
+    name: 'asm/io.h',
+    quoted: false,
+  });
+  assert(
+    archInclude?.uri.endsWith('/arch/x86/include/asm/io.h'),
+    `asm/io.h must resolve to the current arch, got ${archInclude?.uri}`,
+  );
+  const genericInclude = await client.request('resolveInclude', {
+    path: path.join(workspace, 'kernel', 'kernel', 'sched', 'core.c'),
+    name: 'linux/sched.h',
+    quoted: false,
+  });
+  assert(
+    genericInclude?.uri.endsWith('/include/linux/sched.h'),
+    `<linux/sched.h> must resolve through include/, got ${genericInclude?.uri}`,
+  );
+
   // 只扫描：新文件进入清单但符号索引不变。
   await fs.writeFile(
-    path.join(workspace, 'kernel', 'sched', 'scan_only.c'),
+    path.join(workspace, 'kernel', 'kernel', 'sched', 'scan_only.c'),
     'int scan_only_new(void) { return 0; }\n',
   );
   const scanMarker = client.statuses.length;
@@ -293,10 +349,11 @@ try {
   console.log('[acceptance] index existing:', existingReady.message);
 
   // 内核方言：透明宏遮罩只作用于被识别为内核树的文件，树外的普通 C++ 不受影响。
-  await fs.writeFile(path.join(workspace, 'include', 'linux', 'kernel.h'), '#define __init\n');
-  await fs.writeFile(path.join(workspace, 'include', 'linux', 'init.h'), '#define __initdata\n');
-  const driverPath = path.join(workspace, 'kernel', 'sched', 'foo.c');
+  await fs.writeFile(path.join(workspace, 'kernel', 'include', 'linux', 'kernel.h'), '#define __init\n');
+  await fs.writeFile(path.join(workspace, 'kernel', 'include', 'linux', 'init.h'), '#define __initdata\n');
+  const driverPath = path.join(workspace, 'kernel', 'drivers', 'foo.c');
   const widgetPath = path.join(outsideDir, 'widget.cpp');
+  await fs.mkdir(path.dirname(driverPath), { recursive: true });
   const driverSource = [
     'static int __init foo_init(void) { return 0; }',
     'static struct foo_priv { int count; } foo_default;',

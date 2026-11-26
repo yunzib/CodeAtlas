@@ -839,12 +839,24 @@ export class IndexerService {
     if (quoted) {
       candidates.add(relative);
     }
-    for (const root of this.scanRoots()) {
+    const arch = this.resolveArchHint(filePath);
+    // 内核/源码树的常见布局：`<root>/include/<target>` 与 `<root>/arch/<arch>/include/<target>`。
+    // 只增加候选，不改变“文件必须存在才算命中”的判定。
+    const addRootCandidates = (root: string): void => {
       candidates.add(path.resolve(root, target));
+      candidates.add(path.resolve(root, 'include', target));
+      candidates.add(path.resolve(root, 'include', 'uapi', target));
+      if (arch) {
+        candidates.add(path.resolve(root, 'arch', arch, 'include', target));
+        candidates.add(path.resolve(root, 'arch', arch, 'include', 'uapi', target));
+      }
+    };
+    for (const root of this.scanRoots()) {
+      addRootCandidates(root);
     }
     const inferred = await inferProjectRoot(filePath);
     if (inferred) {
-      candidates.add(path.resolve(inferred, target));
+      addRootCandidates(inferred);
     }
     if (!quoted) {
       // 尖括号按 includePaths 优先；最后仍试当前目录，兼容零配置工程的相对写法。
@@ -855,6 +867,11 @@ export class IndexerService {
     let ancestor = path.dirname(path.dirname(path.resolve(filePath)));
     for (let depth = 0; depth < 6; depth++) {
       candidates.add(path.resolve(ancestor, target));
+      candidates.add(path.resolve(ancestor, 'include', target));
+      candidates.add(path.resolve(ancestor, 'include', 'uapi', target));
+      if (arch) {
+        candidates.add(path.resolve(ancestor, 'arch', arch, 'include', target));
+      }
       const parent = path.dirname(ancestor);
       if (parent === ancestor) {
         break;
@@ -862,6 +879,26 @@ export class IndexerService {
       ancestor = parent;
     }
     return candidates;
+  }
+
+  /**
+   * 解析目标架构名。
+   * Resolve the target architecture name.
+   *
+   * 优先使用 L1 配置；未配置时从当前文件路径的 `/arch/<name>/` 段推断，
+   * 这正是内核 `<asm/...>` 头文件的约定。两者都没有时返回 undefined。
+   * Configured value wins; otherwise the current file's own arch segment is used.
+   *
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @returns 架构名 / Architecture name, or undefined.
+   */
+  private resolveArchHint(filePath: string): string | undefined {
+    const configured = this.config.arch?.trim();
+    if (configured) {
+      return configured;
+    }
+    const match = /[\\/]arch[\\/]([A-Za-z0-9_]+)[\\/]/.exec(filePath);
+    return match?.[1];
   }
 
   /**
@@ -886,13 +923,24 @@ export class IndexerService {
     const files = await this.scanRootsCached(roots);
     const suffix = `/${target.replace(/\\/g, '/').replace(/^\.?\//, '')}`;
     const normalizedSuffix = process.platform === 'win32' ? suffix.toLowerCase() : suffix;
+    const arch = this.resolveArchHint(currentPath);
     const matches = files.filter((file) => {
       const normalized = file.path.replace(/\\/g, '/');
       return (process.platform === 'win32' ? normalized.toLowerCase() : normalized).endsWith(
         normalizedSuffix,
       );
     });
-    matches.sort((left, right) => left.path.length - right.path.length);
+    // 先按架构提示排：`<asm/io.h>` 在 23 个 arch 下同名，最短路径是 arch/sh，
+    // 不能靠长度决定。没有提示时仍退回最短路径，保证结果稳定。
+    const archRank = (filePath: string): number => {
+      if (!arch) {
+        return 0;
+      }
+      return filePath.replace(/\\/g, '/').includes(`/arch/${arch}/`) ? 0 : 1;
+    };
+    matches.sort(
+      (left, right) => archRank(left.path) - archRank(right.path) || left.path.length - right.path.length,
+    );
     return matches[0]?.path;
   }
 
@@ -2150,12 +2198,15 @@ export class IndexerService {
 
 /** 兼容旧配置/脚本缺失字段 / Normalize configs from older callers. */
 function normalizeConfig(config: IndexConfig): IndexConfig {
+  const arch = typeof config.arch === 'string' ? config.arch.trim() : '';
   return {
     ...config,
     includePaths: config.includePaths ?? [],
     parseWorkersThread: config.parseWorkersThread ?? 1,
     dialect: normalizeDialectMode(config.dialect),
     transparentMacros: Array.isArray(config.transparentMacros) ? config.transparentMacros : [],
+    // 非法架构名（含路径分隔符/空白）忽略，避免拼接出越界路径。
+    arch: /^[A-Za-z0-9_-]+$/.test(arch) ? arch : undefined,
   };
 }
 

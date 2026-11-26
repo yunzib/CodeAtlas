@@ -628,3 +628,75 @@ describe('SqliteStore persistence', () => {
     }
   });
 });
+
+describe('SqliteStore definition ranking', () => {
+  it('ranks the inferred struct scope before same-named fields elsewhere', () => {
+    const uri = 'file:///kernel/net/probe.c';
+    const symbols = [
+      makeSymbol({ uri, name: 'count', qualifiedName: 'foo::count', kind: 'field', scope: 'foo', line: 1 }),
+      makeSymbol({ uri, name: 'count', qualifiedName: 'bar::count', kind: 'field', scope: 'bar', line: 2 }),
+    ];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    // 没有类型提示时按声明顺序；有提示时命中作用域的排前。
+    const plain = store.findDefinitions({ query: 'count', limit: 10, currentUri: uri });
+    expect(plain.map((record) => record.scope)).toEqual(['foo', 'bar']);
+    const inferred = store.findDefinitions({
+      query: 'count',
+      limit: 10,
+      currentUri: uri,
+      preferredScopes: ['bar'],
+    });
+    expect(inferred.map((record) => record.scope)).toEqual(['bar', 'foo']);
+    // 软偏好：不匹配的候选必须保留。
+    expect(inferred).toHaveLength(2);
+  });
+
+  it('prefers candidates from the nearest common directory prefix', () => {
+    const kernel = 'file:///sdk/kernel/include/linux/sched.h';
+    const uboot = 'file:///sdk/u-boot/include/linux/sched.h';
+    const current = 'file:///sdk/kernel/drivers/net/probe.c';
+    const kernelSymbol = makeSymbol({
+      uri: kernel,
+      name: 'schedule',
+      qualifiedName: 'schedule',
+      kind: 'function',
+    });
+    const ubootSymbol = makeSymbol({
+      uri: uboot,
+      name: 'schedule',
+      qualifiedName: 'schedule',
+      kind: 'function',
+    });
+    store.upsertFile(makeMeta(kernel, [kernelSymbol]), [kernelSymbol]);
+    store.upsertFile(makeMeta(uboot, [ubootSymbol]), [ubootSymbol]);
+    store.upsertFile(makeMeta(current, []), []);
+
+    const records = store.findDefinitions({
+      query: 'schedule',
+      limit: 10,
+      currentUri: current,
+      currentLine: 0,
+    });
+    expect(records.map((record) => record.uri)).toEqual([kernel, uboot]);
+  });
+
+  it('keeps the ranking stable when the current file is not indexed', () => {
+    const first = 'file:///a/one.c';
+    const second = 'file:///b/two.c';
+    const symbols = [
+      makeSymbol({ uri: first, name: 'shared', qualifiedName: 'shared', line: 3 }),
+      makeSymbol({ uri: second, name: 'shared', qualifiedName: 'shared', line: 1 }),
+    ];
+    store.upsertFile(makeMeta(first, [symbols[0]!]), [symbols[0]!]);
+    store.upsertFile(makeMeta(second, [symbols[1]!]), [symbols[1]!]);
+
+    const records = store.findDefinitions({
+      query: 'shared',
+      limit: 10,
+      currentUri: 'file:///not-indexed/here.c',
+    });
+    // 没有当前文件路径时不做同子树亲和，跨文件按既有规则（行号升序）排序。
+    expect(records.map((record) => record.uri)).toEqual([second, first]);
+  });
+});

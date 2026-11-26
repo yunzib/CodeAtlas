@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.26-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.27-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -33,6 +33,8 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
 - 诊断：L1 语法错误实时提示；L2 在打开/保存后检查未索引文件、未解析 include/import，可按规则关闭。
 - 内核 / U-Boot 方言：自动识别源码树，解析前把 `__init`、`__iomem`、`__initdata` 这类透明宏按等长遮掉，内核函数和变量不再丢失或记错名字；其他 C/C++ 不受影响。可用 `dialect` 与 `transparentMacros` 调整。
+- C 跳转消歧：局部变量与参数优先跳本函数内的声明；`p->m`、`container_of(p, struct T, m)`、`offsetof(T, m)` 用推断出的类型收窄成员候选；同名符号按与当前文件的公共目录前缀排序（`kernel/` 与 `u-boot/`、各 arch 之间）。
+- `#include` 解析增加 `<root>/include/...`、`<root>/include/uapi/...`、`<root>/arch/<arch>/include/...` 候选；`<asm/...>` 按当前文件所在架构解析，可用 `arch` 覆盖。
 - 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
@@ -83,7 +85,8 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 # 3. 定义跳转
 
 - `F12` / `Ctrl+Click` 直接跳到 Store 排名最高的候选，不再弹出多候选选择框。
-- **`#include` 跳转**：支持 `#include "quickjs.h"` / `#include <sys/types.h>`。引号形式先相对当前文件，再查工作区、`includePaths`、文件祖先目录；最后按文件名在已扫描工作区中兜底（`third_party/quickjs/quickjs.h` 这类未写入 includePaths 的头文件也能找到）。未索引头文件会先打开，再后台补索引。
+- **`#include` 跳转**：支持 `#include "quickjs.h"` / `#include <sys/types.h>`。引号形式先相对当前文件，再查工作区、`includePaths`、文件祖先目录；尖括号形式还会尝试 `<根>/include/...`、`<根>/include/uapi/...` 与 `<根>/arch/<arch>/include/...`，最后按文件名在已扫描工作区中兜底（`third_party/quickjs/quickjs.h` 这类未写入 includePaths 的头文件也能找到）。未索引头文件会先打开，再后台补索引。
+- **架构感知**：`<asm/io.h>` 这类头文件在不同 arch 下同名，解析时按当前文件路径里的 `/arch/<name>/` 段（或被 `arch` 设置覆盖）挑选，不再落到最短路径的 `arch/sh`。
 - **`import` / `module` 跳转**：光标在模块名内时直接解析到模块接口或实现对端；`import std;` 不跳转，`import <header>;` / `import "x.h";` 按 include 方式解析。
 - 只按**大小写敏感的精确同名**匹配；找不到同名符号时不跳转，不再退化为前缀搜索（前缀回退是“乱跳”的根源）。
 - 语义标记只影响符号种类排序，不做硬过滤：基类/类型名优先类/结构体/枚举/别名，变量名优先变量/字段。
@@ -93,6 +96,9 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 - 排序：同模块 / import 模块 → 光标 scope → 语法种类 → 定义优先 → 同文件 → 无条件分支 → L1 defines → 同文件行距。
 - 类/结构体/枚举的前向声明标记为 `declaration`，不会抢占真正的 `definition`；点击类型定义本身不会跳到前向声明。
 - 源文件中的 `static`/匿名 namespace 符号标记为 file-local：当前文件优先，其他文件的同名 file-local 候选会被排除；头文件 `static inline` 不标记。
+- **局部变量优先**：光标处标识符如果命中当前函数内可见的参数/局部变量，F12 直接跳到它的声明，不再查询全局索引。C 里同名全局、同名字段极常见，这条规则避免大片误跳。
+- **成员访问收窄**：`p->m` / `p.m` 会按 `p` 的声明类型（结构体/联合体标签或 typedef 名）优先匹配该类型的成员；`container_of(p, struct T, m)` 与 `offsetof(T, m)` 用第二个参数的类型收窄。推断不出来时仍是普通同名候选，不会过滤掉。
+- **同子树亲和**：候选与当前文件的公共目录前缀越近越靠前，用于区分 `kernel/` 与 `u-boot/`、各 `arch/` 之间的同名符号。
 - 定义排序参考当前文件的直接 `#include`：同角色、非当前文件的候选中，被 include 的头文件优先；不做传递闭包。
 - 光标位于实现函数自身时，会跳过当前符号：`.cpp` 实现优先跳回同模块 `.cppm` 声明，`.cppm` 声明优先跳到 `.cpp` 定义。
 - 模块对端按**模块名**配对，不依赖文件名：`text_face.cppm` 可以对应 `text_face_ft.cpp`。
@@ -133,6 +139,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.defines` | `[]` | L1 宏，仅参与条件分支排序 |
 | `codeatlas.index.parseWorkersThread` | `1` | 全量索引的解析 Worker 数；超过机器一半 CPU/内存会自动夹紧 |
 | `codeatlas.index.dialect` | `auto` | 源码树方言：`auto` 按文件识别 Linux 内核 / U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭 |
+| `codeatlas.index.arch` | `（空）` | 目标架构名（如 `arm64`），用于 `<asm/...>` 等 include 解析；留空时按文件路径的 `/arch/<name>/` 段推断 |
 | `codeatlas.index.transparentMacros` | `[]` | 追加的透明宏：`name` 只遮宏名，`name(...)` 连同括号参数；对所有文件生效 |
 | `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
 | `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
@@ -158,6 +165,7 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
   "cacheDir": ".cache/codeatlas",
   "parseWorkersThread": 1,
   "dialect": "auto",
+  "arch": "arm64",
   "transparentMacros": []
 }
 ```
@@ -171,6 +179,7 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
 - 文件变化会自动重读并触发全量重建索引。
 - 配置文件目前按第一个工作区根目录读取；多根工作区用 `exclude` 缩小工作区范围，用 `include`/`includePaths` 加入外部根。
 - `dialect`：`auto`（默认）按文件所在的源码树识别 Linux 内核 / U-Boot；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭预设。
+- `arch`：目标架构名，用于 `<asm/...>` 等 include 解析与路径排序；留空时从文件路径的 `/arch/<name>/` 段推断，两者都没有时不做架构偏好。
 - `transparentMacros`：追加的透明宏，与预设合并后对所有文件生效；`name` 只遮宏名，`name(...)` 连同括号参数。
 - **生成的配置模板默认排除 `third_party` / `3rdparty` / `vendor` 与 `build-*`**：依赖源码通常是索引体积和内存的主要来源；需要浏览它们时，从 `exclude` 中删除对应条目并重建索引。
 
@@ -263,7 +272,7 @@ npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：18 个测试文件、139 个测试通过。
+- 当前测试基线：19 个测试文件、158 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -309,6 +318,7 @@ media/        扩展图标
 - 补全只按工作区符号前缀匹配，不提供类型感知的成员补全。
 - 诊断只做语法与索引一致性，不是编译诊断；L1 来自 Tree-sitter ERROR/MISSING，消息通用，可能对新语法误报。
 - 方言遮罩只覆盖预设词表和 `transparentMacros` 里列出的宏，其他宏写法仍可能产生假符号或解析错误标记；被遮掉的词不再有 CodeAtlas 语义高亮（编辑器自带的语法高亮不受影响）。方言识别只判断识别文件是否存在，不读取构建系统内容。
+- 局部变量与成员类型提示都是语法级推断：`typedef` 别名只能按名字匹配同名结构体，跨文件的 `static` 局部类型、函数指针返回值、宏包装的类型都无法解析；推断不出来时退回普通同名候选。局部符号只在当前文档内生效，不对未保存内容做跨文件分析。
 - L2 只在打开/保存后运行：`unresolved-include` 只检查双引号 include，尖括号由编译器系统路径解析，默认不报；检查候选路径与已索引路径后缀，不做工作区文件名扫描；`unresolved-import` 只查索引库，`std` / header unit / 模块分区不报；`unindexed-file` 为 Information。
 - 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
 - 单文件模式（无工作区）会索引打开的源码、模块对端与直接 import；推断项目根依赖 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 布局，找不到时只补齐同目录同名文件。

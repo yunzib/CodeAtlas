@@ -12,8 +12,11 @@
 import * as vscode from 'vscode';
 import { containsLocation, isSameLocation, selectDefinitionCandidates } from '../core/definitions';
 import { headerUnitImportAt, includeDirectiveAt, moduleDirectiveAt } from '../core/directives';
+import { findVisibleLocal, memberAccessBefore, memberTypeHintFromMacro } from '../core/locals';
+import type { LocalVariable } from '../core/locals';
 import { qualifierBeforeCursor } from '../core/scopes';
 import type { SourceLocation, SymbolKind, SymbolRecord } from '../core/types';
+import type { SyntaxSnapshot } from '../core/syntax';
 import { canonicalFileUri } from '../core/uri';
 import { IndexController } from './controller';
 
@@ -110,19 +113,50 @@ class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
       return [];
     }
     const word = document.getText(wordRange);
-    const preferredKinds = await definitionKinds(this.controller, document, position);
+    // 局部符号与语义标记来自同一次解析，避免为一次 F12 解析两遍文档。
+    const analysis = await this.controller.analyzeSyntax(
+      canonicalFileUri(document.uri.fsPath),
+      document.getText(),
+      document.version,
+      document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
+    );
+    let preferredKinds = kindsForCursor(analysis, position);
     if (preferredKinds && preferredKinds.length === 0) {
       // 注释、字符串、关键字等位置不应跳转；这与“语法分类出错”不同。
       return [];
     }
     const linePrefix = document.lineAt(position.line).text.slice(0, wordRange.start.character);
     const scope = qualifierBeforeCursor(linePrefix) ?? undefined;
+
+    // 局部变量与参数优先：C 里同名全局/字段极常见，跳到全局几乎总是错的。
+    // 局部符号只在本文件有效，因此直接返回声明位置，不再查询索引。
+    const locals = analysis.locals ?? [];
+    const local = findVisibleLocal(locals, word, position.line, position.character);
+    if (
+      local &&
+      !(local.line === wordRange.start.line && local.character === wordRange.start.character)
+    ) {
+      return [
+        new vscode.Location(
+          document.uri,
+          new vscode.Range(local.line, local.character, local.endLine, local.endCharacter),
+        ),
+      ];
+    }
+
+    // 成员访问与 container_of/offsetof 只能推断出“成员所属类型”，
+    // 作为软偏好交给索引层，推断错误时仍会落到其他同名候选。
+    const preferredScopes = memberTypeHint(document, position, linePrefix, locals);
+    if (preferredScopes.length > 0 && (!preferredKinds || preferredKinds.length === 0)) {
+      preferredKinds = MEMBER_KINDS;
+    }
     const records = await this.controller.findDefinitions(
       word,
       document.uri,
       position.line,
       scope,
       preferredKinds,
+      preferredScopes,
     );
     if (token.isCancellationRequested || records.length === 0) {
       return [];
@@ -161,6 +195,9 @@ class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
 /** 类型上下文可匹配的符号种类 / Symbol kinds matching a type context. */
 const TYPE_KINDS: SymbolKind[] = ['class', 'struct', 'union', 'enum', 'type_alias', 'concept'];
 
+/** 成员访问可匹配的符号种类 / Symbol kinds matching a member access. */
+const MEMBER_KINDS: SymbolKind[] = ['field', 'method', 'variable'];
+
 /**
  * 用语义标记判断光标处应匹配哪些符号种类。
  * Use semantic tokens to decide which symbol kinds the cursor context allows.
@@ -170,24 +207,14 @@ const TYPE_KINDS: SymbolKind[] = ['class', 'struct', 'union', 'enum', 'type_alia
  * 无法判断时返回 undefined；空数组表示注释/字符串等不应跳转的位置。
  * Kinds bias ranking only; [] means the position is not navigable.
  *
- * @param controller 索引控制器 / Index controller.
- * @param document 当前文档 / Current document.
+ * @param snapshot 当前文档的语法快照 / Syntax snapshot of the current document.
  * @param position 光标位置 / Cursor position.
  * @returns 优先的符号种类；空数组表示不应返回候选 / Preferred kinds; [] means none.
  */
-async function definitionKinds(
-  controller: IndexController,
-  document: vscode.TextDocument,
+function kindsForCursor(
+  snapshot: SyntaxSnapshot,
   position: vscode.Position,
-): Promise<SymbolKind[] | undefined> {
-  const snapshot = await controller.analyzeSyntax(
-    document.uri.scheme === 'file'
-      ? canonicalFileUri(document.uri.fsPath)
-      : document.uri.toString(),
-    document.getText(),
-    document.version,
-    document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
-  );
+): SymbolKind[] | undefined {
   const token = snapshot.tokens.find(
     (candidate) =>
       candidate.line === position.line &&
@@ -228,6 +255,46 @@ async function definitionKinds(
     default:
       return undefined;
   }
+}
+
+/**
+ * 推断光标处成员所属的类型名。
+ * Infer the owning type of the member under the cursor.
+ *
+ * 两条来源：`p->m` / `p.m` 里 `p` 的声明类型，以及 `container_of(p, struct T, m)`
+ * / `offsetof(T, m)` 的类型参数。只看当前函数与光标附近的文本，不做类型推导。
+ * Only local declarations and the surrounding macro call are consulted.
+ *
+ * @param document 当前文档 / Current document.
+ * @param position 光标位置 / Cursor position.
+ * @param linePrefix 光标所在行的前缀 / Text on the current line before the cursor.
+ * @param locals 当前文档的局部符号 / Local symbols of the current document.
+ * @returns 类型名提示；无法推断时为空数组 / Inferred type names, empty when unknown.
+ */
+function memberTypeHint(
+  document: vscode.TextDocument,
+  position: vscode.Position,
+  linePrefix: string,
+  locals: readonly LocalVariable[],
+): string[] {
+  const names: string[] = [];
+  const access = memberAccessBefore(linePrefix);
+  if (access) {
+    const receiver = findVisibleLocal(locals, access.receiver, position.line, position.character);
+    if (receiver?.typeName) {
+      names.push(receiver.typeName);
+    }
+  }
+  // 宏参数可能跨行；只回看少量行，避免为一次跳转复制整个文档。
+  const startLine = Math.max(0, position.line - 6);
+  const nearby = document.getText(
+    new vscode.Range(startLine, 0, position.line, position.character),
+  );
+  const hint = memberTypeHintFromMacro(nearby);
+  if (hint?.typeName && !names.includes(hint.typeName)) {
+    names.push(hint.typeName);
+  }
+  return names;
 }
 
 /**

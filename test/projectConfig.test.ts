@@ -54,6 +54,12 @@ describe('parseProjectConfig', () => {
     expect(parseProjectConfig('{"transparentMacros":"MY_API"}')).toEqual({});
   });
 
+  it('parses the target architecture and ignores empty values', () => {
+    expect(parseProjectConfig('{"arch":" arm64 "}')).toEqual({ arch: 'arm64' });
+    expect(parseProjectConfig('{"arch":"   "}')).toEqual({});
+    expect(parseProjectConfig('{"arch":42}')).toEqual({});
+  });
+
   it('returns an empty config for invalid JSON or wrong root types', () => {
     expect(parseProjectConfig('{')).toEqual({});
     expect(parseProjectConfig('[]')).toEqual({});

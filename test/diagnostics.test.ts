@@ -75,6 +75,7 @@ function makeContext(
       folds: [],
       tokens: [],
       features: [],
+      locals: [],
     },
     directives: {
       moduleName: '',

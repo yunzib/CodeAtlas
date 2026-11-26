@@ -41,6 +41,11 @@ export interface ProjectConfig {
    */
   dialect?: DialectMode;
   /**
+   * 目标架构名；留空时从文件路径的 `/arch/<name>/` 推断。
+   * Target architecture; inferred from the file's `/arch/<name>/` segment when empty.
+   */
+  arch?: string;
+  /**
    * 用户追加的透明宏；`name` 只遮宏名，`name(...)` 连同括号参数。
    * Extra transparent macros; `name` or `name(...)`.
    */
@@ -109,6 +114,9 @@ export function parseProjectConfig(text: string): ProjectConfig {
   if (typeof record.dialect === 'string') {
     // 非法值回落到 auto，和缺省行为一致。
     config.dialect = normalizeDialectMode(record.dialect);
+  }
+  if (typeof record.arch === 'string' && record.arch.trim()) {
+    config.arch = record.arch.trim();
   }
   const transparentMacros = stringArray(record.transparentMacros);
   if (transparentMacros) {

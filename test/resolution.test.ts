@@ -173,3 +173,77 @@ describe('include and module resolution', () => {
     expect(await indexer.resolveModule('unknown.module', cppPath)).toBeUndefined();
   });
 });
+
+describe('kernel include roots and arch hint', () => {
+  const KERNEL_CONFIG: IndexConfig = {
+    exclude: [],
+    maxFileSizeKB: 1024,
+    includePaths: [],
+    defines: [],
+    maxCandidates: 100,
+    parseWorkersThread: 1,
+  };
+
+  it('resolves <asm/...> through the current arch and <linux/...> through include/', async () => {
+    const sdk = await createTempDir('codeatlas-kernel-inc-');
+    const probe = path.join(sdk, 'arch', 'arm64', 'kernel', 'probe.c');
+    const arm64Io = path.join(sdk, 'arch', 'arm64', 'include', 'asm', 'io.h');
+    const shIo = path.join(sdk, 'arch', 'sh', 'include', 'asm', 'io.h');
+    const sched = path.join(sdk, 'include', 'linux', 'sched.h');
+    await fs.mkdir(path.dirname(probe), { recursive: true });
+    await fs.mkdir(path.dirname(arm64Io), { recursive: true });
+    await fs.mkdir(path.dirname(shIo), { recursive: true });
+    await fs.mkdir(path.dirname(sched), { recursive: true });
+    await fs.writeFile(arm64Io, 'static inline void writeb(void) {}\n');
+    await fs.writeFile(shIo, 'static inline void sh_writeb(void) {}\n');
+    await fs.writeFile(sched, 'struct task_struct { int pid; };\n');
+    await fs.writeFile(probe, '#include <asm/io.h>\n#include <linux/sched.h>\n');
+
+    const service = new IndexerService({
+      folders: [sdk],
+      cacheDir: path.join(sdk, '.cache'),
+      wasmDir,
+      config: KERNEL_CONFIG,
+    });
+    try {
+      await service.init();
+      const io = await service.resolveInclude(probe, 'asm/io.h', false);
+      expect(io?.uri).toBe(canonicalFileUri(arm64Io));
+      const header = await service.resolveInclude(probe, 'linux/sched.h', false);
+      expect(header?.uri).toBe(canonicalFileUri(sched));
+    } finally {
+      await service.dispose();
+      await fs.rm(sdk, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers the configured arch when the include only matches scanned files', async () => {
+    const sdk = await createTempDir('codeatlas-kernel-scan-');
+    const probe = path.join(sdk, 'arch', 'arm64', 'kernel', 'probe.c');
+    // 目标路径与任何候选根都不匹配，只能靠已扫描文件的后缀兜底；
+    // sh 路径更短，没有架构提示会先命中它。
+    const shOnly = path.join(sdk, 'vendor', 'arch', 'sh', 'include', 'asm', 'qux.h');
+    const armOnly = path.join(sdk, 'vendor', 'arch', 'arm64', 'include', 'asm', 'qux.h');
+    await fs.mkdir(path.dirname(probe), { recursive: true });
+    await fs.mkdir(path.dirname(shOnly), { recursive: true });
+    await fs.mkdir(path.dirname(armOnly), { recursive: true });
+    await fs.writeFile(shOnly, 'int sh_qux;\n');
+    await fs.writeFile(armOnly, 'int arm_qux;\n');
+    await fs.writeFile(probe, '#include "asm/qux.h"\n');
+
+    const service = new IndexerService({
+      folders: [sdk],
+      cacheDir: path.join(sdk, '.cache'),
+      wasmDir,
+      config: { ...KERNEL_CONFIG, arch: 'arm64' },
+    });
+    try {
+      await service.init();
+      const target = await service.resolveInclude(probe, 'asm/qux.h', true);
+      expect(target?.uri).toBe(canonicalFileUri(armOnly));
+    } finally {
+      await service.dispose();
+      await fs.rm(sdk, { recursive: true, force: true });
+    }
+  });
+});

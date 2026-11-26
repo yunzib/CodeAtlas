@@ -469,6 +469,7 @@ export class IndexController implements vscode.Disposable {
    * @param currentLine 当前行（0-based），用于上下文与距离排序 / Cursor line for context ranking.
    * @param scope 光标前的限定作用域 / Qualifier before the cursor.
    * @param preferredKinds 语法上下文倾向的符号种类 / Kind preference from the syntax context.
+   * @param preferredScopes 成员访问推断出的作用域，仅影响排序 / Inferred scopes, ranking only.
    * @returns 已排序的候选符号 / Ranked candidates.
    */
   async findDefinitions(
@@ -477,6 +478,7 @@ export class IndexController implements vscode.Disposable {
     currentLine: number,
     scope?: string,
     preferredKinds?: SymbolKind[],
+    preferredScopes?: string[],
   ): Promise<SymbolRecord[]> {
     if (!this.client || word.trim().length === 0) {
       return [];
@@ -490,6 +492,9 @@ export class IndexController implements vscode.Disposable {
     };
     if (scope) {
       options.scope = scope;
+    }
+    if (preferredScopes && preferredScopes.length > 0) {
+      options.preferredScopes = preferredScopes;
     }
     return this.client.request<SymbolRecord[]>('definitions', options);
   }

@@ -202,6 +202,14 @@ template <typename T> concept C = requires(T t) { t.foo(); };
     expect(second).toBe(first);
   });
 
+  it('exposes parameters and locals from the same parse', () => {
+    const analysis = syntax.analyzeDocument(uri, SOURCE, 1);
+    const task = analysis.snapshot.locals.find((local) => local.name === 'task');
+    expect(task?.kind).toBe('parameter');
+    expect(task?.typeName).toBe('Task');
+    expect(analysis.snapshot.locals.map((local) => local.name)).not.toContain('pid');
+  });
+
   it('drops false syntax errors from kernel attribute macros when a mask lookup is given', async () => {
     const kernelUri = 'file:///kernel/kernel_driver.c';
     const source = await fsp.readFile(

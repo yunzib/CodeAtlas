@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -208,6 +208,11 @@
           ],
           "default": "auto",
           "description": "Source-tree dialect for transparent macros. auto detects Linux kernel / U-Boot trees per file and leaves other C/C++ untouched. / 源码树方言：auto 按文件识别 Linux 内核 / U-Boot 源码树，其他 C/C++ 不受影响；kernel / uboot 强制启用，none 关闭。"
+        },
+        "codeatlas.index.arch": {
+          "type": "string",
+          "default": "",
+          "description": "Target architecture (e.g. arm64) used for include resolution; empty infers it from the file's /arch/<name>/ segment. / 目标架构名（如 arm64），用于 <asm/...> 等 include 解析；留空时按文件路径的 /arch/<name>/ 段推断。"
         },
         "codeatlas.index.transparentMacros": {
           "type": "array",

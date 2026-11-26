@@ -18,6 +18,8 @@ import type { Node, Tree } from '@willbooster/web-tree-sitter';
 import { extractDirectives } from './extractor';
 import { maskTransparentMarkers } from './dialect/mask';
 import type { MaskLookup } from './dialect/mask';
+import { collectLocalVariables } from './locals';
+import type { LocalVariable } from './locals';
 import type { CppParser } from './parser';
 import type { DocumentDirectives } from './types';
 
@@ -72,6 +74,14 @@ export interface SyntaxSnapshot {
   folds: FoldingRangeInfo[];
   tokens: SemanticTokenInfo[];
   features: SyntaxFeatureInfo[];
+  /**
+   * 函数参数与局部变量；用于定义跳转的局部优先与成员类型提示。
+   * Function parameters and locals used by definition disambiguation.
+   *
+   * 旧调用方（测试/嵌入）可能不提供该字段，读取时按空数组处理。
+   * Older callers may omit it; readers treat it as empty.
+   */
+  locals: LocalVariable[];
 }
 
 /**
@@ -108,7 +118,7 @@ export interface SyntaxFeatureInfo {
  * @returns 空数组 / Empty arrays.
  */
 export function emptySyntaxSnapshot(): SyntaxSnapshot {
-  return { diagnostics: [], folds: [], tokens: [], features: [] };
+  return { diagnostics: [], folds: [], tokens: [], features: [], locals: [] };
 }
 
 /** 可折叠的语法节点 / Node types that produce folding ranges. */
@@ -261,6 +271,8 @@ export class SyntaxService {
           folds: collectFoldingRanges(tree),
           tokens: collectSemanticTokens(tree, text),
           features: collectSyntaxFeatures(tree),
+          // 局部符号与语义标记共用同一棵树；遮罩是等长替换，位置与原文一致。
+          locals: collectLocalVariables(tree, text),
         },
         directives: extractDirectives(tree),
       };

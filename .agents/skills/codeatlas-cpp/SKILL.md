@@ -11,20 +11,20 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.26）
+## 当前状态（0.1.27）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
 - 全量索引：扫描 → 增量判定（mtime/size）→ 批量解析/写库；默认启用解析 Worker 池 `parseWorkersThread=1`。
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
 - 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。
-- 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度。
+- 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
-- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`、`diagnostics.*`。
+- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：18 个测试文件、139 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：19 个测试文件、158 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -33,6 +33,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 src/core/      解析、提取、扫描、模块、SQLite/FTS5、排序、URI、Worker RPC
 src/core/diagnostics/  问题模型、规则注册表、syntax/unindexed/include/import 规则
 src/core/dialect/      透明宏词表、遮罩器、源码树探测、方言解析器
+src/core/locals.ts     参数/局部变量收集、可见性、成员类型提示（纯语法）
 src/worker/    indexWorker（唯一写库者）与 parseWorker（只解析）
 src/extension/ Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
 test/          单元测试与 C/C++ 夹具
@@ -105,7 +106,11 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 类/结构体/枚举前向声明标记 `declaration`，不能抢占 `definition`。
 - 光标位于实现函数自身时跳过当前符号：`.cpp` 优先回 `.cppm` 声明，`.cppm` 优先回 `.cpp` 定义。
 - 同一模块多个文件时，接口（`.cppm/.ixx/.mpp`）与实现按模块名和角色选择，不按文件名硬编码。
-- `#include` 解析只依赖源码路径、工作区、`includePaths` 与祖先目录；不读取构建系统。
+- `#include` 解析只依赖源码路径、工作区、`includePaths` 与祖先目录；不读取构建系统。候选根还包括 `<root>/include/...`、`<root>/include/uapi/...` 与 `<root>/arch/<arch>/include/...`。
+- **局部变量优先**：F12 先查当前文档语法快照里的参数/局部变量（按块范围判断可见性），命中即跳到声明，不再查询索引。局部符号不进全局库。
+- **成员类型收窄**：`p->m` / `p.m` 用 `p` 的声明类型名、`container_of(p, struct T, m)` / `offsetof(T, m)` 用类型参数，作为 `preferredScopes` 软偏好传给 Store；推断错误时仍保留其他同名候选，不得改成硬过滤。
+- **同子树亲和**：Store 用当前文件路径的前 4 层目录前缀做排名，区分 `kernel/` 与 `u-boot/`、各 arch；当前文件未索引时跳过该排名。
+- **架构提示**：`arch` 配置优先，其次从文件路径 `/arch/<name>/` 推断；只影响 include 解析与后缀兜底排序，不影响索引文件集合。
 
 ## 语法功能边界
 
@@ -155,6 +160,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `parseWorkersThread`：默认 1；按 `floor(CPU/2)` 与内存一半夹紧；每 Worker 约 80–150 MB，4 GB 机器建议保持 1。
 - `diagnostics.enabled` / `maxPerFile` / `rules`：L1+L2 总开关、每文件上限（1–500）与逐规则开关；修改只重跑可见文档，不触发 reindex/Worker 重启。
 - `dialect`：`auto`（默认）按文件识别内核/U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭预设。非法值回落到 `auto`。
+- `arch`：目标架构名，只影响 include 解析与路径排序；留空并从路径推断不出时不做架构偏好。修改只需 `updateConfig`，不触发 reindex。
 - `transparentMacros`：用户追加的透明宏，`name` 只遮宏名、`name(...)` 连同括号参数；与预设合并，对所有文件生效。改动后需要重建索引（解析池按配置键重建）。
 - 配置只读取第一个工作区根目录；修改后 Worker 自动重启，旧索引目录不迁移。
 
@@ -209,6 +215,10 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 内核名字后的属性是否留下 ERROR 节点取决于写法：`struct foo x __initdata;` 会，`int x __read_mostly;` 与 `struct foo *p __initdata;` 不会。
 - 语法路径只有拿到本地文件路径才能探测源码树；`syntax` RPC 必须带 `path`，非本地文档不遮罩。
 - 全量索引会清理扫描范围之外的文件记录（例如工作区外单独打开并索引过的文件），这是既有行为，不是方言模块引入的。
+- `SyntaxSnapshot.locals` 只收集函数体内的参数/局部变量；`for` 初始化变量以整条循环语句为可见范围。字段、全局变量与函数内嵌套函数不在其中。
+- 参数的类型前缀必须截到参数自己的 `declarator` 之前；用参数节点本身当声明符会得到空类型。
+- `container_of` / `offsetof` 的类型提示只解析光标所在的最内层未闭合调用；已闭合或参数不足时返回 undefined，不能报错。
+- 同子树亲和只在候选真正位于各自子树内时才区分（`kernel/include/...` vs `u-boot/include/...`）。如果内核头文件放在工作区顶层 `include/`，两者前缀相同，仍会退回到行号排序。
 
 ## 文档与发布
 
@@ -226,3 +236,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-26：0.1.24 增加扫描/索引独立控制（扫描清单、四种入口）与对应测试；更新流水线边界与清单缓存注意事项。
 - 2026-11-26：0.1.25 新增诊断模块（L1 开关 + 未索引/include/import 规则）、诊断设置与 acceptance:stage5；测试基线 17/114；尖括号系统头不参与 unresolved-include。
 - 2026-11-26：0.1.26 新增方言遮罩模块（内核/U-Boot 透明宏、源码树探测、`dialect`/`transparentMacros` 配置）与提取器通用兜底；schema 10；测试基线 18/139；stage1 增加方言链路验收。
+- 2026-11-27：0.1.27 新增 C 跳转消歧：局部变量优先跳转、成员访问与 container_of/offsetof 类型收窄（`preferredScopes`）、同子树目录亲和、include 候选根与 `arch` 配置；测试基线 19/158；stage1 增加子树与架构解析验收。
