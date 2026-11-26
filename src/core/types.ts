@@ -124,6 +124,61 @@ export interface ExtractedInclude {
   endCharacter: number;
 }
 
+/**
+ * 一条 `import` 指令及其位置。
+ * One `import` directive with its source range.
+ *
+ * 只用于当前文档诊断；不写入索引库，避免为 import 位置增加存储成本。
+ * Used by current-document diagnostics only; import ranges are not persisted.
+ */
+export interface ImportDirective {
+  /** 模块名或 header unit 文本 / Module name or header-unit text. */
+  name: string;
+  /** 行（0-based）/ 0-based line. */
+  line: number;
+  /** 列（0-based）/ 0-based column. */
+  character: number;
+  /** 结束行 / End line. */
+  endLine: number;
+  /** 结束列 / End column. */
+  endCharacter: number;
+}
+
+/**
+ * 当前文档的模块与指令信息。
+ * Module and directive information for one document.
+ *
+ * 由同一次 Tree-sitter 解析产出，供诊断规则使用；不构建完整符号表。
+ * Produced by the same parse as the syntax snapshot; no full symbol list is built.
+ */
+export interface DocumentDirectives {
+  /** `module` 声明名；没有时为空串 / Declared module name, empty when absent. */
+  moduleName: string;
+  /** import 指令 / Import directives. */
+  imports: ImportDirective[];
+  /** include 指令 / Include directives. */
+  includes: ExtractedInclude[];
+}
+
+/**
+ * include 解析结果。
+ * Result of resolving one include target.
+ *
+ * `found` 表示目标存在；`indexed` 表示目标已在索引库。诊断只能使用
+ * `indexMissing: false` 的解析，避免为了报错而触发后台索引。
+ * `indexed` tells whether the target is in the index; diagnostics must not trigger indexing.
+ */
+export interface IncludeResolution {
+  /** 是否找到目标 / Whether a target was found. */
+  found: boolean;
+  /** 目标是否已索引 / Whether the target is already indexed. */
+  indexed: boolean;
+  /** 跳转位置；未找到时省略 / Navigation location, omitted when not found. */
+  location?: SourceLocation;
+  /** 解析途径 / Resolution route. */
+  via: 'candidate' | 'index-suffix' | 'scan-suffix' | 'none';
+}
+
 /** 数据库中的符号记录 / A symbol record loaded from the database. */
 export interface SymbolRecord extends ExtractedSymbol {
   id: number;

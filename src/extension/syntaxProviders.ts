@@ -1,16 +1,16 @@
 /**
- * @file 语法功能 Provider：诊断、悬停、补全、折叠、语义高亮与当前文件大纲。
- * Syntax providers: diagnostics, hover, completion, folding, semantic tokens, and document symbols.
+ * @file 语法功能 Provider：悬停、补全、折叠、语义高亮与当前文件大纲。
+ * Syntax providers: hover, completion, folding, semantic tokens, and document symbols.
  *
  * 职责 / Responsibilities:
- * - 把语法分析快照映射为 VS Code 的 Diagnostic/FoldingRange/SemanticTokens。
+ * - 把语法分析快照映射为 VS Code 的 FoldingRange/SemanticTokens。
  * - 用 SymbolStore 的结果提供悬停、补全与大纲。
- * - 对文档变化做防抖分析，并按 URI + 版本缓存 RPC 结果。
+ * - 按 URI + 版本缓存 RPC 结果，供多个 Provider 共享。
  *
  * 边界 / Boundaries:
  * - 不直接解析源码；解析在 Worker 内完成。
  * - 不实现类型推导、成员补全或跨文件语义分析。
- * - 诊断只针对打开的单文件，不做工作区级诊断。
+ * - 诊断由独立的 DiagnosticsController 发布，本文件不创建 DiagnosticCollection。
  */
 
 import * as vscode from 'vscode';
@@ -18,6 +18,7 @@ import { moduleScopeAt, parseImportedModules } from '../core/modules';
 import { emptySyntaxSnapshot } from '../core/syntax';
 import type { SemanticTokenType, SyntaxFeatureInfo, SyntaxSnapshot } from '../core/syntax';
 import type { SymbolKind, SymbolRecord } from '../core/types';
+import { canonicalFileUri } from '../core/uri';
 import { IndexController } from './controller';
 import { toSymbolKind } from './providers';
 
@@ -51,24 +52,26 @@ const LEGEND = new vscode.SemanticTokensLegend(TOKEN_TYPES.map(String), []);
 /** 超过该长度的文档不做交互式语法分析 / Skip very large documents. */
 const MAX_SYNTAX_LENGTH = 2 * 1024 * 1024;
 
-/** 诊断防抖时间 / Diagnostics debounce. */
-const DIAGNOSTIC_DEBOUNCE_MS = 300;
-
 /** 悬停与补全的候选上限 / Candidate caps for hover and completion. */
 const HOVER_LIMIT = 5;
 const COMPLETION_LIMIT = 100;
+
+/** 文档 URI 缓存键；file 文档使用与索引一致的规范 URI / Canonical cache key. */
+function syntaxUri(document: vscode.TextDocument): string {
+  return document.uri.scheme === 'file'
+    ? canonicalFileUri(document.uri.fsPath)
+    : document.uri.toString();
+}
 
 /**
  * 语法功能控制器。
  * Syntax feature controller.
  *
- * 同一个文档版本只发起一次 Worker 分析，诊断/折叠/语义标记共享结果。
+ * 同一个文档版本只发起一次 Worker 分析，折叠/语义标记/悬停共享结果。
  * One analysis per document version is shared across providers.
  */
 export class SyntaxController implements vscode.Disposable {
-  private readonly diagnostics = vscode.languages.createDiagnosticCollection('codeatlas');
   private readonly cache = new Map<string, { version: number; promise: Promise<SyntaxSnapshot> }>();
-  private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly disposables: vscode.Disposable[] = [];
 
   /**
@@ -92,19 +95,11 @@ export class SyntaxController implements vscode.Disposable {
         new CodeAtlasSemanticTokensProvider(this),
         LEGEND,
       ),
-      vscode.workspace.onDidOpenTextDocument((document) => this.scheduleDiagnostics(document)),
-      vscode.workspace.onDidChangeTextDocument((event) => {
-        if (event.contentChanges.length > 0) {
-          this.scheduleDiagnostics(event.document);
-        }
+      // 诊断已迁移到 DiagnosticsController；这里只负责释放每版本文档的语法快照缓存。
+      vscode.workspace.onDidCloseTextDocument((document) => {
+        this.cache.delete(syntaxUri(document));
       }),
-      vscode.workspace.onDidCloseTextDocument((document) => this.clearDocument(document)),
-      this.diagnostics,
     );
-
-    for (const document of vscode.workspace.textDocuments) {
-      this.scheduleDiagnostics(document);
-    }
   }
 
   /**
@@ -123,7 +118,7 @@ export class SyntaxController implements vscode.Disposable {
       return emptySyntaxSnapshot();
     }
 
-    const key = document.uri.toString();
+    const key = syntaxUri(document);
     const cached = this.cache.get(key);
     if (cached?.version === document.version) {
       return cached.promise;
@@ -137,12 +132,8 @@ export class SyntaxController implements vscode.Disposable {
     return promise;
   }
 
-  /** 释放 Provider、诊断集合与缓存 / Release providers, diagnostics, and caches. */
+  /** 释放 Provider 与缓存 / Release providers and caches. */
   dispose(): void {
-    for (const timer of this.timers.values()) {
-      clearTimeout(timer);
-    }
-    this.timers.clear();
     this.cache.clear();
     for (const disposable of this.disposables) {
       disposable.dispose();
@@ -153,56 +144,6 @@ export class SyntaxController implements vscode.Disposable {
   /** 文档是否属于支持的语言 / Whether the document uses a supported language. */
   private isSupported(document: vscode.TextDocument): boolean {
     return LANGUAGES.includes(document.languageId);
-  }
-
-  /** 防抖刷新诊断 / Debounced diagnostics refresh. */
-  private scheduleDiagnostics(document: vscode.TextDocument): void {
-    if (!this.isSupported(document)) {
-      return;
-    }
-    const key = document.uri.toString();
-    const previous = this.timers.get(key);
-    if (previous) {
-      clearTimeout(previous);
-    }
-    const timer = setTimeout(() => {
-      this.timers.delete(key);
-      void this.refreshDiagnostics(document);
-    }, DIAGNOSTIC_DEBOUNCE_MS);
-    this.timers.set(key, timer);
-  }
-
-  /** 重新分析并更新诊断集合 / Re-analyze and update the diagnostic collection. */
-  private async refreshDiagnostics(document: vscode.TextDocument): Promise<void> {
-    if (document.isClosed) {
-      return;
-    }
-    const snapshot = await this.analyze(document);
-    if (document.isClosed) {
-      return;
-    }
-    const diagnostics = snapshot.diagnostics.map((item) => {
-      const diagnostic = new vscode.Diagnostic(
-        new vscode.Range(item.line, item.character, item.endLine, item.endCharacter),
-        item.message,
-        vscode.DiagnosticSeverity.Error,
-      );
-      diagnostic.source = 'CodeAtlas';
-      return diagnostic;
-    });
-    this.diagnostics.set(document.uri, diagnostics);
-  }
-
-  /** 清理关闭文档的缓存与诊断 / Clear caches and diagnostics for a closed document. */
-  private clearDocument(document: vscode.TextDocument): void {
-    const key = document.uri.toString();
-    const timer = this.timers.get(key);
-    if (timer) {
-      clearTimeout(timer);
-      this.timers.delete(key);
-    }
-    this.cache.delete(key);
-    this.diagnostics.delete(document.uri);
   }
 }
 

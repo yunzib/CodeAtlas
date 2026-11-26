@@ -97,6 +97,34 @@ describe('include and module resolution', () => {
     });
   });
 
+  it('returns detailed include resolution without indexing missing targets', async () => {
+    const header = path.join(workspace, 'include', 'new_header.h');
+    await fs.writeFile(header, 'int new_header_symbol;\n');
+
+    const result = await indexer.resolveIncludeTarget(
+      path.join(workspace, 'src', 'main.cpp'),
+      'new_header.h',
+      false,
+      { indexMissing: false, scanFallback: false },
+    );
+    expect(result).toMatchObject({ found: true, indexed: false, via: 'candidate' });
+    expect(result.location?.uri).toBe(canonicalFileUri(header));
+
+    // 诊断模式不能触发后台索引。
+    await indexer.waitForIdle();
+    expect(indexer.getFileRecord(canonicalFileUri(header))).toBeUndefined();
+  });
+
+  it('reports a missing include without scanning the workspace', async () => {
+    const result = await indexer.resolveIncludeTarget(
+      path.join(workspace, 'src', 'main.cpp'),
+      'definitely_missing_xyz.h',
+      true,
+      { indexMissing: false, scanFallback: false },
+    );
+    expect(result).toEqual({ found: false, indexed: false, via: 'none' });
+  });
+
   it('resolves a quoted relative header and indexes it in the background', async () => {
     const target = await indexer.resolveInclude(
       path.join(workspace, 'src', 'main.cpp'),

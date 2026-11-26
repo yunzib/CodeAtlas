@@ -23,11 +23,13 @@ import {
 } from './parsePool';
 import { compileGlob, isExcluded, isSupportedSourceFile, scanFolders, ScannedFile } from './scanner';
 import { readScanManifest, writeScanManifest } from './scanManifest';
+import { isProjectModuleName } from './modules';
 import { SqliteStore } from './store';
 import { GRAMMAR_VERSION, SCHEMA_VERSION } from './constants';
 import type {
   FileMeta,
   FileRecord,
+  IncludeResolution,
   IndexConfig,
   IndexExistingResult,
   IndexHealth,
@@ -655,6 +657,42 @@ export class IndexerService {
   }
 
   /**
+   * 读取单个文件索引记录。
+   * Read one indexed file record.
+   *
+   * 诊断只做存在性判断，不能走 `listFiles()` 拉取全表。
+   * Diagnostics use this O(1) lookup instead of loading the full file table.
+   *
+   * @param uri 规范文件 URI / Canonical file URI.
+   * @returns 记录；未索引时为 undefined / Record, or undefined when not indexed.
+   */
+  getFileRecord(uri: string): FileRecord | undefined {
+    return this.store?.getFile(uri);
+  }
+
+  /**
+   * 文件是否被工作区排除规则忽略。
+   * Whether a file is ignored by workspace exclusions.
+   *
+   * @param filePath 文件绝对路径 / Absolute file path.
+   * @returns 命中 exclude 时为 true / True when excluded.
+   */
+  isIgnoredFile(filePath: string): boolean {
+    return this.isIgnoredPath(filePath);
+  }
+
+  /**
+   * 模块名是否已有索引文件。
+   * Whether a module name has indexed files.
+   *
+   * @param name 模块名 / Module name.
+   * @returns 存在时返回 true / True when indexed.
+   */
+  hasModule(name: string): boolean {
+    return this.store?.hasModule(name) ?? false;
+  }
+
+  /**
    * 查询模块导出符号。
    * Query exported symbols of modules.
    *
@@ -691,10 +729,94 @@ export class IndexerService {
    * @returns 规范 URI 与起始位置；无法解析时为 undefined / Target location, or undefined.
    */
   async resolveInclude(filePath: string, name: string, quoted: boolean): Promise<SourceLocation | undefined> {
+    const resolution = await this.resolveIncludeTarget(filePath, name, quoted, {
+      indexMissing: true,
+      scanFallback: true,
+    });
+    return resolution.location;
+  }
+
+  /**
+   * 解析 include 目标的详细结果。
+   * Resolve an include target with detail for diagnostics.
+   *
+   * 与导航使用同一候选顺序，但可以关闭“未索引时后台补索引”和
+   * “按文件名扫描工作区”兜底；诊断必须只读、不能触发索引风暴。
+   * Diagnostics can disable background indexing and the workspace scan fallback.
+   *
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param name include 目标原文 / Raw include target.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @param options 解析策略 / Resolution policy.
+   * @returns 是否找到、是否已索引与跳转位置 / Found/indexed flags and location.
+   */
+  async resolveIncludeTarget(
+    filePath: string,
+    name: string,
+    quoted: boolean,
+    options: { indexMissing?: boolean; scanFallback?: boolean } = {},
+  ): Promise<IncludeResolution> {
     const target = name.trim();
     if (!target) {
-      return undefined;
+      return { found: false, indexed: false, via: 'none' };
     }
+    const indexMissing = options.indexMissing ?? true;
+    const scanFallback = options.scanFallback ?? true;
+
+    const candidates = await this.includeCandidates(filePath, target, quoted);
+    for (const candidate of candidates) {
+      if (await isFile(candidate)) {
+        const uri = canonicalFileUri(candidate);
+        const indexed = this.store?.getFile(uri) !== undefined;
+        return {
+          found: true,
+          indexed,
+          location: this.locationForFile(candidate, { indexMissing }),
+          via: 'candidate',
+        };
+      }
+    }
+    // 磁盘解析失败时，用索引中的路径后缀兜底。
+    const indexed = this.store?.findFileByPathSuffix(target);
+    if (indexed) {
+      return {
+        found: true,
+        indexed: true,
+        location: { uri: indexed.uri, line: 0, character: 0 },
+        via: 'index-suffix',
+      };
+    }
+    // 引号 include 允许按文件名扫描工作区；诊断默认关闭该兜底。
+    if (!quoted || !scanFallback) {
+      return { found: false, indexed: false, via: 'none' };
+    }
+    const scanned = await this.findScannedFileBySuffix(filePath, target);
+    if (!scanned) {
+      return { found: false, indexed: false, via: 'none' };
+    }
+    const scannedUri = canonicalFileUri(scanned);
+    return {
+      found: true,
+      indexed: this.store?.getFile(scannedUri) !== undefined,
+      location: this.locationForFile(scanned, { indexMissing }),
+      via: 'scan-suffix',
+    };
+  }
+
+  /**
+   * 生成 include 候选路径。
+   * Build include candidate paths in resolution order.
+   *
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param target include 目标 / Include target.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @returns 去重后的候选路径 / De-duplicated candidate paths.
+   */
+  private async includeCandidates(
+    filePath: string,
+    target: string,
+    quoted: boolean,
+  ): Promise<Set<string>> {
     const candidates = new Set<string>();
     if (path.isAbsolute(target)) {
       candidates.add(path.normalize(target));
@@ -725,25 +847,7 @@ export class IndexerService {
       }
       ancestor = parent;
     }
-
-    for (const candidate of candidates) {
-      if (await isFile(candidate)) {
-        return this.locationForFile(candidate);
-      }
-    }
-    // 磁盘解析失败时，用索引中的路径后缀兜底。
-    const indexed = this.store?.findFileByPathSuffix(target);
-    if (indexed) {
-      return { uri: indexed.uri, line: 0, character: 0 };
-    }
-    // 引号 include 允许按文件名在工作区内搜索：`"quickjs.h"` 常位于
-    // third_party/quickjs/ 这类未写入 includePaths 的目录。
-    // 尖括号 include 不做这种兜底，避免把 `<stdio.h>` 解析到 vendored 头文件。
-    if (!quoted) {
-      return undefined;
-    }
-    const scanned = await this.findScannedFileBySuffix(filePath, target);
-    return scanned ? this.locationForFile(scanned) : undefined;
+    return candidates;
   }
 
   /**
@@ -822,11 +926,12 @@ export class IndexerService {
    * Convert a file path to a location, indexing it in the background when needed.
    *
    * @param filePath 目标文件绝对路径 / Target absolute file path.
+   * @param options.indexMissing 未索引时是否后台补索引 / Whether to index missing targets.
    * @returns 规范 URI 与文件起始位置 / Canonical URI and start position.
    */
-  private locationForFile(filePath: string): SourceLocation {
+  private locationForFile(filePath: string, options: { indexMissing?: boolean } = {}): SourceLocation {
     const uri = canonicalFileUri(filePath);
-    if (!this.store?.getFile(uri)) {
+    if (options.indexMissing !== false && !this.store?.getFile(uri)) {
       // 不 await：Ctrl+Click 应先打开文件，符号索引可以稍后完成。
       void this.indexFile(filePath).catch(() => undefined);
     }
@@ -2048,22 +2153,6 @@ async function isFile(candidate: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * 判断 import 名是否像项目模块。
- * Whether an import name looks like a project module.
- *
- * 头文件 import（`<string>`、`"foo.h"`）、`std` 与 `std.*` 不会存在于项目的
- * 模块映射里；把它们计入“缺失模块”会让每次保存都触发一次全根目录扫描。
- * Header imports and the standard library are excluded from peer discovery.
- */
-function isProjectModuleName(name: string): boolean {
-  const trimmed = name.trim();
-  if (!trimmed || trimmed === 'std' || trimmed.startsWith('std.')) {
-    return false;
-  }
-  return /^[A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*$/.test(trimmed);
 }
 
 /**

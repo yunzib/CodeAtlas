@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.24-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.25-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -31,7 +31,8 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - `static` / 匿名 namespace 的 file-local 标记：源文件私有符号不会跨文件误跳；头文件 `static inline` 保持可跳转。
 - `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
 - `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
-- 诊断、悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
+- 诊断：L1 语法错误实时提示；L2 在打开/保存后检查未索引文件、未解析 include/import，可按规则关闭。
+- 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
 - 模块映射：记录 `export module` / `import` 边；侧边栏展示模块 Imports/Exports；import 后补全模块导出。
@@ -105,7 +106,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 语义高亮 | 自定义 Semantic Tokens：类型、类/结构体/枚举、函数/方法、宏、变量、字段、枚举项、命名空间、模块名、关键字、注释、字符串、数字、运算符、C++26 `^^` / `[: :]` | 语法级分类，不做类型解析；与 clangd/C++ 扩展的语义高亮可能重叠或冲突，暂无开关 |
 | 折叠 Folding | 函数、类、命名空间、预处理分支、注释、requires 等 | 语法级 |
 | 大纲 Document Symbols | 来自索引的函数/类/字段等 | 只有索引符号，函数内局部变量不显示；依赖保存后的索引 |
-| 诊断 Diagnostics | Tree-sitter ERROR/MISSING 报为错误，单文件、300ms 防抖 | 只做语法错误，不是编译诊断；宏密集/新语法可能误报；目前没有开关 |
+| 诊断 Diagnostics | L1 语法错误实时提示；L2 打开/保存后检查未索引文件、未解析 include/import | 语法级 + 索引一致性，不是编译诊断；L2 不检查未保存内容；规则可关闭 |
 | 签名提示 Signature Help | 未实现 | — |
 | 代码操作 / 快速修复 / 重命名 / Inlay Hints / 格式化 / 调用层级 | 未实现 | — |
 
@@ -130,7 +131,12 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.includePaths` | `[]` | 工作区**外**额外扫描目录，相对工作区根目录或绝对路径 |
 | `codeatlas.index.defines` | `[]` | L1 宏，仅参与条件分支排序 |
 | `codeatlas.index.parseWorkersThread` | `1` | 全量索引的解析 Worker 数；超过机器一半 CPU/内存会自动夹紧 |
+| `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
+| `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
+| `codeatlas.diagnostics.rules` | 全部 `true` | 按规则开关：`syntax-error` / `unindexed-file` / `unresolved-include` / `unresolved-import` |
 | `codeatlas.search.maxCandidates` | `500` | 单次查询返回上限 |
+
+L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后、文档没有未保存修改时运行，避免打字过程中出现暂时的未解析警告。
 
 工作区默认全扫；缩小范围用 `exclude`，加入工作区外目录用 `includePaths`。`defines` 只影响条件分支的候选排序，不做活跃分支判断。
 
@@ -245,11 +251,12 @@ npm run acceptance:stage1  # 打包后 Worker 的索引/搜索/跳转验收
 npm run acceptance:stage2  # 语法分析与单文件模式验收
 npm run acceptance:stage3  # L1 配置与搜索响应验收
 npm run acceptance:stage4  # 模块导出/import 图与 C++26 特性验收
+npm run acceptance:stage5  # 诊断规则、开关、上限与未索引文件验收
 npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：16 个测试文件、99 个测试通过。
+- 当前测试基线：17 个测试文件、114 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -269,9 +276,10 @@ npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 
 ```text
 src/
-  core/       Tree-sitter 解析、提取、SQLite/FTS5、符号排序、URI 规范化
+  core/       Tree-sitter 解析、提取、扫描、SQLite/FTS5、符号排序、URI 规范化
+  core/diagnostics/  诊断问题模型、规则注册表与文件级规则
   worker/     索引 Worker 与解析 Worker（worker_threads）
-  extension/  Provider、命令、状态栏、配置、Webview、符号树
+  extension/  Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
 test/         单元测试与 C/C++ 语法夹具
 scripts/      验收、注释检查、打包脚本
 docs/         项目构想、阶段工作日志、本地任务清单
@@ -292,7 +300,9 @@ media/        扩展图标
 - C++26 支持限于语法级高亮、折叠与悬停，不求值 contract、不执行 reflection/splice。
 - 工作区外 `includePaths` 的增量文件变化不会触发现成 watcher，需要重新索引。
 - 补全只按工作区符号前缀匹配，不提供类型感知的成员补全。
-- 诊断来自 Tree-sitter 的 ERROR/MISSING 节点，消息为通用文本，可能对部分新语法误报。
+- 诊断只做语法与索引一致性，不是编译诊断；L1 来自 Tree-sitter ERROR/MISSING，消息通用，可能对新语法误报。
+- L2 只在打开/保存后运行：`unresolved-include` 只检查双引号 include，尖括号由编译器系统路径解析，默认不报；检查候选路径与已索引路径后缀，不做工作区文件名扫描；`unresolved-import` 只查索引库，`std` / header unit / 模块分区不报；`unindexed-file` 为 Information。
+- 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
 - 单文件模式（无工作区）会索引打开的源码、模块对端与直接 import；推断项目根依赖 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 布局，找不到时只补齐同目录同名文件。
 - 模块对端发现只读取 `.cppm/.ixx/.mpp` 与 `.cpp/.cc/.cxx` 的头部 16 KiB；单次最多读取 2000 个实现文件，超出后可能漏掉文件名与接口完全不同的实现单元。
 - include 解析不读取构建系统：尖括号 include 只查当前文件目录、工作区、`includePaths`、祖先目录与已索引路径后缀；引号 include 额外按文件名扫描工作区（受 `exclude` 限制），首次可能触发一次元数据扫描。宏形式 include（`#include HEADER`）不支持。

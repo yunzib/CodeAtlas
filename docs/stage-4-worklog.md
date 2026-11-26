@@ -736,3 +736,73 @@ npm run package
   - 清单外旧记录不会被误删。
 - `acceptance:stage1` 扩展：打包后 Worker 依次执行 `startFullIndex` → `scanOnly` → `indexExisting`，验证新符号可搜索。
 - `npm run check`：16 个测试文件、99 个测试通过；`acceptance:stage1..4` 全绿。
+
+## 24. 0.1.25：诊断模块与索引一致性规则
+
+### 24.1 问题
+
+- 诊断只有 L1 语法错误：`collectDiagnostics()` 产出 ERROR/MISSING，扩展层固定映射为 Error，没有开关。
+- 跳转失败时无法区分“没索引 / include 没解析 / import 模块不在索引 / 确实没有符号”。
+- 诊断与 clangd 可能重叠，但没有按规则关闭的入口。
+
+### 24.2 模块边界
+
+- 新增 `src/core/diagnostics/`：
+  - `types.ts`：`DiagnosticIssue`、`DiagnosticRule`、`DiagnosticsConfig`、`DiagnosticIndexView`；
+  - `registry.ts`：规则表、开关、逐规则异常隔离、排序与 `maxPerFile` 截断；
+  - `rules/syntaxError.ts`、`unindexedFile.ts`、`unresolvedInclude.ts`、`unresolvedImport.ts`。
+- 新增 `src/extension/diagnostics.ts`：
+  - 单一 `DiagnosticCollection('codeatlas')`；
+  - 300ms 防抖、L1/L2 时机、配置变化、索引 ready 后刷新可见文档；
+  - `codeatlas.diagnostics.enabled=false` 时清空并停止请求。
+- `SyntaxController` 不再创建 DiagnosticCollection/防抖，只保留语法快照缓存与 Provider。
+
+### 24.3 数据与解析
+
+- `extractDirectives(tree)`：一次树遍历只提取 `module_declaration` / `import_declaration` / `preproc_include` 及位置，不构建符号表。
+- `SyntaxService.analyzeDocument()`：同一次解析产出 `snapshot + directives`，`analyze()` 继续返回 snapshot。
+- `IndexerService` 增加有界查询：
+  - `getFileRecord(uri)`（O(1)）；
+  - `isIgnoredFile(path)`；
+  - `hasModule(name)`（走 `idx_files_module`）；
+  - `resolveIncludeTarget(..., { indexMissing, scanFallback })`。
+- `resolveInclude` 重构为复用 `resolveIncludeTarget`，导航行为不变；诊断使用 `indexMissing:false, scanFallback:false`，不触发后台索引或工作区扫描。
+- `isProjectModuleName` 移入 `modules.ts`，索引与诊断共用。
+
+### 24.4 规则与设置
+
+| 规则 | 级别 | 时机 | 行为 |
+| --- | --- | --- | --- |
+| `syntax-error` | Error | 实时 | 映射 Tree-sitter ERROR/MISSING |
+| `unindexed-file` | Information | 打开/保存后 | 当前文件不在索引库；排除目录跳过 |
+| `unresolved-include` | Warning | 打开/保存后 | 只查双引号 include；候选路径 + 索引路径后缀都找不到 |
+| `unresolved-import` | Information | 打开/保存后 | 项目模块不在索引库；跳过 std/header unit/分区 |
+
+设置：
+
+```json
+{
+  "codeatlas.diagnostics.enabled": true,
+  "codeatlas.diagnostics.maxPerFile": 50,
+  "codeatlas.diagnostics.rules": {
+    "syntax-error": true,
+    "unindexed-file": true,
+    "unresolved-include": true,
+    "unresolved-import": true
+  }
+}
+```
+
+### 24.5 验证
+
+- 新增 `test/diagnostics.test.ts`：规则输出、开关、排除目录、未索引跳过、include 位置、import 过滤、L2 开关、截断。
+- `test/extractor.test.ts` 增加 `extractDirectives` 位置测试；`test/syntax.test.ts` 增加 analyzeDocument/缓存测试；`test/store.test.ts` 增加 `hasModule`；`test/resolution.test.ts` 增加 `resolveIncludeTarget` 只读解析测试。
+- 新增 `scripts/acceptance-stage5.mjs`：打包后 Worker 验证有效/缺失 include、有效/缺失模块、未索引文件、`includeIndexRules=false`、`enabled=false` 与 `maxPerFile` 截断。
+- `npm run check`：17 个测试文件、114 个测试通过；`acceptance:stage1..5` 全绿。
+
+### 24.6 误报修复：系统头 include
+
+- 实测 `#include <stdbool.h>` / `<stdio.h>` / `<stdint.h>` / `<string.h>` 被报 `Cannot resolve include`。
+- 原因：`unresolved-include` 把尖括号 include 也当作项目候选路径检查；系统/编译器 include 路径不在 CodeAtlas 的零配置范围内。
+- 修复：规则只检查双引号 include；尖括号 include 默认跳过，避免系统头刷屏。双引号 include 仍检查候选路径与索引路径后缀。
+- 测试：新增“angle include 不调用解析器、不产生诊断”的规则测试；`acceptance:stage1..5` 回归。

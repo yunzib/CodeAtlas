@@ -12,7 +12,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { extractSymbols } from '../src/core/extractor';
+import { extractDirectives, extractSymbols } from '../src/core/extractor';
 import type { ExtractionResult } from '../src/core/extractor';
 import { CppParser } from '../src/core/parser';
 import { createWasmDir, projectRoot } from './helpers';
@@ -229,6 +229,45 @@ describe('extractSymbols', () => {
     expect(result.imports).toContain('<string>');
     expect(result.symbols.find((symbol) => symbol.name === 'Widget')?.isExport).toBe(true);
     expect(result.symbols.find((symbol) => symbol.name === 'compute')?.isExport).toBe(true);
+  });
+
+  it('extracts directives and positions without building symbols', async () => {
+    const source = await fs.readFile(
+      path.join(projectRoot, 'test', 'fixtures', 'module.cppm'),
+      'utf8',
+    );
+    const tree = parser.parse(source);
+    try {
+      const directives = extractDirectives(tree);
+      expect(directives.moduleName).toBe('demo.core');
+      expect(directives.imports.map((item) => item.name)).toContain('<string>');
+      const headerUnit = directives.imports.find((item) => item.name === '<string>');
+      expect(headerUnit?.line).toBeGreaterThanOrEqual(0);
+      expect(headerUnit?.endCharacter).toBeGreaterThan(0);
+      expect(directives.includes).toEqual([]);
+    } finally {
+      tree.delete();
+    }
+  });
+
+  it('extracts include positions through extractDirectives', async () => {
+    const source = await fs.readFile(
+      path.join(projectRoot, 'test', 'fixtures', 'includes.cpp'),
+      'utf8',
+    );
+    const tree = parser.parse(source);
+    try {
+      const directives = extractDirectives(tree);
+      expect(directives.includes.map((item) => item.name)).toEqual([
+        'quickjs.h',
+        'linux/sched.h',
+      ]);
+      expect(directives.includes[0]?.line).toBe(0);
+      expect(directives.includes[0]?.character).toBeGreaterThan(0);
+      expect(directives.includes[1]?.quoted).toBe(false);
+    } finally {
+      tree.delete();
+    }
   });
 
   it('parses contracts without failing and marks broken files', async () => {

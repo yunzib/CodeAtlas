@@ -14,7 +14,9 @@
  */
 
 import type { Node, Tree } from '@willbooster/web-tree-sitter';
+import { extractDirectives } from './extractor';
 import type { CppParser } from './parser';
+import type { DocumentDirectives } from './types';
 
 /** 语义标记类型，映射到 VS Code 标准 token type / VS Code semantic token types. */
 export type SemanticTokenType =
@@ -67,6 +69,20 @@ export interface SyntaxSnapshot {
   folds: FoldingRangeInfo[];
   tokens: SemanticTokenInfo[];
   features: SyntaxFeatureInfo[];
+}
+
+/**
+ * 一次解析同时产出语法快照与指令信息。
+ * A single parse producing both the syntax snapshot and document directives.
+ *
+ * 诊断需要 include/import 位置；与快照共享同一棵树，避免重复解析。
+ * Diagnostics reuse the same tree for directive positions instead of parsing again.
+ */
+export interface SyntaxDocumentAnalysis {
+  /** 语法快照 / Syntax snapshot. */
+  snapshot: SyntaxSnapshot;
+  /** 模块与 include/import 指令 / Module and include/import directives. */
+  directives: DocumentDirectives;
 }
 
 /** C++20/26 语法特性范围，用于无符号命中时的悬停 / Syntax feature range for hover fallback. */
@@ -194,7 +210,10 @@ const KEYWORDS = new Set([
  * Uses a separate parser and a small per-URI cache.
  */
 export class SyntaxService {
-  private readonly cache = new Map<string, { version: number; snapshot: SyntaxSnapshot }>();
+  private readonly cache = new Map<
+    string,
+    { version: number; analysis: SyntaxDocumentAnalysis }
+  >();
 
   /**
    * 创建语法分析服务。
@@ -203,6 +222,50 @@ export class SyntaxService {
    * @param parser 由 IndexerService 派生的独立解析器 / Independent parser from IndexerService.
    */
   constructor(private readonly parser: CppParser) {}
+
+  /**
+   * 分析一个文档版本并返回快照与指令。
+   * Analyze a document version and return the snapshot plus directives.
+   *
+   * 相同 URI + 版本直接复用缓存；快照与 directives 来自同一次解析。
+   * Cached by URI + version; both results come from one parse.
+   *
+   * @param uri 文档 URI / Document URI.
+   * @param text 文档全文 / Full document text.
+   * @param version VS Code 文档版本号 / VS Code document version.
+   * @returns 语法快照与模块/include/import 指令 / Snapshot and directives.
+   * @throws 当 Tree-sitter 解析失败时抛出 / If parsing fails.
+   */
+  analyzeDocument(uri: string, text: string, version: number): SyntaxDocumentAnalysis {
+    const cached = this.cache.get(uri);
+    if (cached?.version === version) {
+      return cached.analysis;
+    }
+
+    const tree = this.parser.parse(text);
+    try {
+      const analysis: SyntaxDocumentAnalysis = {
+        snapshot: {
+          diagnostics: collectDiagnostics(tree),
+          folds: collectFoldingRanges(tree),
+          tokens: collectSemanticTokens(tree, text),
+          features: collectSyntaxFeatures(tree),
+        },
+        directives: extractDirectives(tree),
+      };
+      this.cache.delete(uri);
+      this.cache.set(uri, { version, analysis });
+      if (this.cache.size > 8) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest) {
+          this.cache.delete(oldest);
+        }
+      }
+      return analysis;
+    } finally {
+      tree.delete();
+    }
+  }
 
   /**
    * 分析一个文档版本；相同 URI + 版本直接复用缓存。
@@ -215,31 +278,7 @@ export class SyntaxService {
    * @throws 当 Tree-sitter 解析失败时抛出 / If parsing fails.
    */
   analyze(uri: string, text: string, version: number): SyntaxSnapshot {
-    const cached = this.cache.get(uri);
-    if (cached?.version === version) {
-      return cached.snapshot;
-    }
-
-    const tree = this.parser.parse(text);
-    try {
-      const snapshot: SyntaxSnapshot = {
-        diagnostics: collectDiagnostics(tree),
-        folds: collectFoldingRanges(tree),
-        tokens: collectSemanticTokens(tree, text),
-        features: collectSyntaxFeatures(tree),
-      };
-      this.cache.delete(uri);
-      this.cache.set(uri, { version, snapshot });
-      if (this.cache.size > 8) {
-        const oldest = this.cache.keys().next().value;
-        if (oldest) {
-          this.cache.delete(oldest);
-        }
-      }
-      return snapshot;
-    } finally {
-      tree.delete();
-    }
+    return this.analyzeDocument(uri, text, version).snapshot;
   }
 
   /** 释放解析器与缓存 / Release the parser and cache. */

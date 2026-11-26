@@ -5,6 +5,7 @@
  * 职责 / Responsibilities:
  * - 从文档文本中提取 `import foo;` 的模块名。
  * - 从光标所在行提取 `foo::` 形式的作用域前缀。
+ * - 判断 import 名是否可能属于当前项目的具名模块。
  *
  * 边界 / Boundaries:
  * - 不做模块依赖解析、不验证模块是否存在。
@@ -31,6 +32,25 @@ export function parseImportedModules(text: string): string[] {
     }
   }
   return [...modules];
+}
+
+/**
+ * 判断 import 名是否可能属于当前项目的具名模块。
+ * Whether an import name can be a project module name.
+ *
+ * 头文件 import（`<string>`、`"foo.h"`）、`std` 与 `std.*` 不会存在于项目的
+ * 模块映射里；诊断规则用同一判定避免把标准库/外部头文件报成缺失模块。
+ * Header imports and the standard library are excluded from project-module checks.
+ *
+ * @param name import 名 / Import name.
+ * @returns 可能是项目模块时为 true / True when it can be a project module.
+ */
+export function isProjectModuleName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === 'std' || trimmed.startsWith('std.')) {
+    return false;
+  }
+  return /^[A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*$/.test(trimmed);
 }
 
 /**

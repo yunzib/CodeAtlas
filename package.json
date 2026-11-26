@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -197,6 +197,51 @@
           "default": 1,
           "minimum": 1,
           "description": "Parse worker threads; default 1, clamped to half of CPU/memory. / 解析 Worker 线程数；默认 1，超过机器一半 CPU/内存会自动夹紧。"
+        },
+        "codeatlas.diagnostics.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable CodeAtlas diagnostics (syntax errors and index consistency). / 启用 CodeAtlas 诊断（语法错误与索引一致性）。"
+        },
+        "codeatlas.diagnostics.maxPerFile": {
+          "type": "number",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 500,
+          "description": "Maximum diagnostics per file. / 每个文件最多显示的诊断数量。"
+        },
+        "codeatlas.diagnostics.rules": {
+          "type": "object",
+          "default": {
+            "syntax-error": true,
+            "unindexed-file": true,
+            "unresolved-include": true,
+            "unresolved-import": true
+          },
+          "properties": {
+            "syntax-error": {
+              "type": "boolean",
+              "default": true,
+              "description": "Tree-sitter syntax errors. / Tree-sitter 语法错误。"
+            },
+            "unindexed-file": {
+              "type": "boolean",
+              "default": true,
+              "description": "Warn when the current file is not in the index. / 当前文件未索引时提示。"
+            },
+            "unresolved-include": {
+              "type": "boolean",
+              "default": true,
+              "description": "Warn when an #include target cannot be resolved. / #include 目标无法解析时提示。"
+            },
+            "unresolved-import": {
+              "type": "boolean",
+              "default": true,
+              "description": "Inform when an imported project module is not indexed. / import 的项目模块未索引时提示。"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Per-rule diagnostic switches. / 按规则开关诊断。"
         }
       }
     }
@@ -212,6 +257,7 @@
     "acceptance:stage2": "npm run build && node scripts/acceptance-stage2.mjs",
     "acceptance:stage3": "npm run build && node scripts/acceptance-stage3.mjs",
     "acceptance:stage4": "npm run build && node scripts/acceptance-stage4.mjs",
+    "acceptance:stage5": "npm run build && node scripts/acceptance-stage5.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "package": "node scripts/package.mjs"

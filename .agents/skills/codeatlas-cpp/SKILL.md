@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.24）
+## 当前状态（0.1.25）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -20,17 +20,19 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 存储：schema 9；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
-- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`。
+- 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
+- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：16 个测试文件、99 个测试；`acceptance:stage1..4` 全绿。
+- 测试基线：17 个测试文件、114 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
 
 ```text
 src/core/      解析、提取、扫描、模块、SQLite/FTS5、排序、URI、Worker RPC
+src/core/diagnostics/  问题模型、规则注册表、syntax/unindexed/include/import 规则
 src/worker/    indexWorker（唯一写库者）与 parseWorker（只解析）
-src/extension/ Provider、命令、状态栏、配置、Webview、符号树
+src/extension/ Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
 test/          单元测试与 C/C++ 夹具
 scripts/       验收、注释检查、打包
 docs/          项目构想、阶段工作日志；task-list.md 为本地忽略文件
@@ -42,6 +44,7 @@ npm run acceptance:stage1  # 打包后 Worker：索引/搜索/跳转
 npm run acceptance:stage2  # 语法分析与单文件模式
 npm run acceptance:stage3  # L1 配置与搜索响应
 npm run acceptance:stage4  # 模块导出/import 图与 C++26
+npm run acceptance:stage5  # 诊断规则、开关、上限与未索引文件
 npm run build              # esbuild 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 ```
@@ -110,9 +113,23 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 | 语义高亮 | 语法分类，含 C++26 | 与 clangd 可能重叠，暂无开关 |
 | 折叠 | 函数/类/命名空间/预处理/注释/requires | 语法级 |
 | 大纲 | 索引中的函数/类/字段 | 无局部变量；依赖保存后的索引 |
-| 诊断 | Tree-sitter ERROR/MISSING，300ms 防抖 | 语法错误，不是编译诊断 |
+| 诊断 | L1 实时语法 + L2 保存后索引一致性 | 不是编译诊断；L2 不检查未保存内容；规则可关闭 |
 
-高亮/折叠/诊断解析当前文档（含未保存内容）；补全/悬停/定义/大纲依赖索引。
+高亮/折叠/L1 诊断解析当前文档（含未保存内容）；补全/悬停/定义/大纲依赖索引；L2 诊断只使用已保存文件与索引。
+
+## 诊断模块（0.1.25）
+
+- 结构：`src/core/diagnostics/types.ts`（问题/规则/配置）、`registry.ts`（规则表、开关、上限）、`rules/*.ts`；`src/extension/diagnostics.ts` 只负责发布 Problems。
+- 数据流：文档事件 → `DiagnosticsController` → Worker `diagnostics` RPC → `SyntaxService.analyzeDocument()`（一次解析产出 snapshot + directives）→ registry → `DiagnosticIssue[]`。
+- 时机：L1 在打开/修改/保存后 300ms 实时运行；L2 只在文档 clean（打开/保存后）运行；索引 `ready` 后刷新可见文档。
+- 首期规则：
+  - `syntax-error`（Error）：映射 Tree-sitter ERROR/MISSING；
+  - `unindexed-file`（Information）：`getFile(uri)` 为空；排除目录跳过；
+  - `unresolved-include`（Warning）：只查双引号 include 的候选路径 + 索引路径后缀；尖括号系统头默认不报；不做工作区扫描、不后台补索引；
+  - `unresolved-import`（Information）：只查 `hasModule()`；跳过 `std`、header unit、`:part`。
+- 设置：`codeatlas.diagnostics.enabled` / `maxPerFile` / `rules`；`enabled=false` 同时关闭 L1+L2 并清空 collection；`exclude` 命中的文件不产生任何诊断。
+- 新增规则：在 `rules/` 加纯函数、在 registry 注册、在 package.json 加默认开关、在 `test/diagnostics.test.ts` 补 fixture；首期只支持 file scope，工作区级规则进健康度/命令而不是逐条 Problems。
+- 禁止：`listFiles()`、全量符号、为诊断触发后台索引、调用 clangd/clang-tidy。
 
 ## 配置语义
 
@@ -121,6 +138,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `defines`：只做条件分支排序，不做活跃分支判断。
 - `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。
 - `parseWorkersThread`：默认 1；按 `floor(CPU/2)` 与内存一半夹紧；每 Worker 约 80–150 MB，4 GB 机器建议保持 1。
+- `diagnostics.enabled` / `maxPerFile` / `rules`：L1+L2 总开关、每文件上限（1–500）与逐规则开关；修改只重跑可见文档，不触发 reindex/Worker 重启。
 - 配置只读取第一个工作区根目录；修改后 Worker 自动重启，旧索引目录不迁移。
 
 ## 远程与 URI
@@ -164,6 +182,9 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `node:sqlite` 在 Node 24 仍是 experimental，必须保留 sql.js 回退并处理 WAL/SHM 文件。
 - 扫描是 I/O 密集型：提高并发不提升 CPU；在 SMB 上盲目增加并发可能变慢，调整前先用同一数据集测 `scan finished` 耗时。
 - 扫描清单是缓存：写入失败/损坏要回退到 `files` 表；`Index Existing Files` 不能删除清单之外的记录，否则过期清单会误删新索引。
+- L2 诊断只在文档 clean 时运行；编辑时 collection 只保留 L1，保存后再恢复 L2，避免未保存文本与索引不一致。
+- `unresolved-include` 不做工作区文件名扫描，也不触发后台索引；尖括号 include 的系统路径不可知，默认跳过，只对双引号 include 报警。仅靠扫描兜底才能找到的未索引头文件可能误报，用户可关闭该规则。
+- 诊断解析必须显式传 `indexMissing:false, scanFallback:false`；不要复用导航默认的 `resolveInclude` 策略。
 - VSIX 打包必须排除 `dist/pack/**` 与 `**/*.vsix`，否则安装包会包含自身。
 - 索引目录不可写时保存会失败；通过 `onSaveError` 提示，不要让异常吞掉。
 
@@ -181,3 +202,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 
 - 2026-11-25：按 0.1.23 实现重写；移除早期“SQLite WASM 待验证”“阶段一脚手架”等过期描述，补充 `node:sqlite`、解析 Worker、URI 规范化、打包与当前测试基线。
 - 2026-11-26：0.1.24 增加扫描/索引独立控制（扫描清单、四种入口）与对应测试；更新流水线边界与清单缓存注意事项。
+- 2026-11-26：0.1.25 新增诊断模块（L1 开关 + 未索引/include/import 规则）、诊断设置与 acceptance:stage5；测试基线 17/114；尖括号系统头不参与 unresolved-include。

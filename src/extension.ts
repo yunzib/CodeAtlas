@@ -13,6 +13,7 @@ import * as vscode from 'vscode';
 import { SOURCE_GLOB } from './core/constants';
 import { createProjectConfig } from './extension/config';
 import { IndexController } from './extension/controller';
+import { DiagnosticsController } from './extension/diagnostics';
 import { registerProviders } from './extension/providers';
 import { SearchPanel } from './extension/searchPanel';
 import { SymbolTreeProvider } from './extension/symbolTree';
@@ -34,10 +35,11 @@ export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('CodeAtlas C++');
   controller = new IndexController(context, output);
   const syntax = new SyntaxController(controller);
+  const diagnostics = new DiagnosticsController(controller);
   const symbolTree = new SymbolTreeProvider(controller);
   const searchPanel = new SearchPanel(controller);
 
-  context.subscriptions.push(output, controller, syntax, symbolTree, searchPanel);
+  context.subscriptions.push(output, controller, syntax, diagnostics, symbolTree, searchPanel);
   context.subscriptions.push(
     vscode.commands.registerCommand('codeatlas.reindex', () => controller?.reindex()),
     vscode.commands.registerCommand('codeatlas.scanOnly', () => controller?.scanOnly()),

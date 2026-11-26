@@ -171,6 +171,28 @@ template <typename T> concept C = requires(T t) { t.foo(); };
     expect(nameToken).toBeDefined();
   });
 
+  it('returns directives from the same analysis as the snapshot', () => {
+    const moduleUri = 'file:///directives.cppm';
+    const moduleSource = 'export module demo.core;\nimport helper;\n';
+    const first = syntax.analyzeDocument(moduleUri, moduleSource, 1);
+    expect(first.snapshot.diagnostics).toEqual([]);
+    expect(first.directives.moduleName).toBe('demo.core');
+    expect(first.directives.imports.map((item) => item.name)).toContain('helper');
+    expect(syntax.analyzeDocument(moduleUri, moduleSource, 1)).toBe(first);
+
+    const includeAnalysis = syntax.analyzeDocument(
+      'file:///directives.cpp',
+      '#include "x.h"\n#include <vector>\nint value;\n',
+      1,
+    );
+    expect(includeAnalysis.directives.includes.map((item) => item.name)).toEqual([
+      'x.h',
+      'vector',
+    ]);
+    expect(includeAnalysis.directives.includes[0]?.quoted).toBe(true);
+    expect(includeAnalysis.directives.includes[1]?.quoted).toBe(false);
+  });
+
   it('reuses the cached snapshot for the same URI and version', () => {
     const first = syntax.analyze(uri, SOURCE, 1);
     const second = syntax.analyze(uri, SOURCE, 1);

@@ -439,6 +439,27 @@ export class SqliteStore {
   }
 
   /**
+   * 判断模块名是否已有索引文件。
+   * Whether a module name has at least one indexed file.
+   *
+   * 只做存在性查询，走 `idx_files_module`；诊断不能为此加载模块符号。
+   * Existence-only query using `idx_files_module`; no symbols are loaded.
+   *
+   * @param name 模块名 / Module name.
+   * @returns 存在时返回 true / True when at least one file declares the module.
+   */
+  hasModule(name: string): boolean {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      return false;
+    }
+    return (
+      this.queryOne('SELECT 1 AS present FROM files WHERE module_name = ? LIMIT 1', [trimmed]) !==
+      undefined
+    );
+  }
+
+  /**
    * 按路径后缀查找已索引文件。
    * Find an indexed file by path suffix.
    *

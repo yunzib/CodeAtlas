@@ -181,7 +181,9 @@ async function definitionKinds(
   position: vscode.Position,
 ): Promise<SymbolKind[] | undefined> {
   const snapshot = await controller.analyzeSyntax(
-    document.uri.toString(),
+    document.uri.scheme === 'file'
+      ? canonicalFileUri(document.uri.fsPath)
+      : document.uri.toString(),
     document.getText(),
     document.version,
   );

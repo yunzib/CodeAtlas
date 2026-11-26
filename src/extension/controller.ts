@@ -13,6 +13,7 @@
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { SOURCE_GLOB } from '../core/constants';
+import type { DiagnosticIssue, DiagnosticsRequest } from '../core/diagnostics/types';
 import { IndexWorkerClient } from '../core/rpc';
 import { isSupportedSourceFile } from '../core/scanner';
 import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
@@ -508,6 +509,30 @@ export class IndexController implements vscode.Disposable {
       return emptySyntaxSnapshot();
     }
     return this.client.request<SyntaxSnapshot>('syntax', { uri, text, version });
+  }
+
+  /**
+   * 分析当前文档诊断。
+   * Analyze diagnostics for one document.
+   *
+   * 诊断失败不应弹出错误打断阅读；只写 Output 并返回空结果。
+   * Failures are logged and yield no diagnostics rather than interrupting the user.
+   *
+   * @param request 诊断请求 / Diagnostics request.
+   * @returns 规则产出的问题 / Issues produced by the rules.
+   */
+  async analyzeDiagnostics(request: DiagnosticsRequest): Promise<DiagnosticIssue[]> {
+    if (!this.client) {
+      return [];
+    }
+    try {
+      return await this.client.request<DiagnosticIssue[]>('diagnostics', request);
+    } catch (error) {
+      this.output.appendLine(
+        `[CodeAtlas] diagnostics failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return [];
+    }
   }
 
   /**

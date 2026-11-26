@@ -5,12 +5,19 @@
  * 职责 / Responsibilities:
  * - 读取 codeatlas.* 设置并提供默认值。
  * - 判断索引是否启用。
+ * - 读取诊断开关、每文件上限与规则表。
  * 边界 / Boundaries:
  * - 不启动 Worker，不包含索引逻辑。
  */
 
 import { readFileSync } from 'node:fs';
 import * as vscode from 'vscode';
+import {
+  DEFAULT_DIAGNOSTIC_RULES,
+  DEFAULT_MAX_DIAGNOSTICS_PER_FILE,
+  MAX_DIAGNOSTICS_PER_FILE,
+} from '../core/diagnostics/types';
+import type { DiagnosticsConfig } from '../core/diagnostics/types';
 import type { ProjectConfig } from '../core/projectConfig';
 import { parseProjectConfig } from '../core/projectConfig';
 import type { IndexConfig } from '../core/types';
@@ -119,6 +126,40 @@ export function readIndexConfig(): IndexConfig {
  */
 export function isIndexEnabled(): boolean {
   return vscode.workspace.getConfiguration('codeatlas').get<boolean>('index.enabled', true);
+}
+
+/**
+ * 读取诊断配置。
+ * Read diagnostics configuration.
+ *
+ * 每次调用重新读取设置；规则表只接受已知 id 的布尔值，上限做 1–500 夹紧。
+ * Read on every call; unknown rule ids are ignored and the cap is clamped.
+ *
+ * @returns 当前生效的诊断配置 / Effective diagnostics configuration.
+ */
+export function readDiagnosticsConfig(): DiagnosticsConfig {
+  const configuration = vscode.workspace.getConfiguration('codeatlas');
+  const rawMax = configuration.get<number>(
+    'diagnostics.maxPerFile',
+    DEFAULT_MAX_DIAGNOSTICS_PER_FILE,
+  );
+  const maxPerFile = Number.isFinite(rawMax)
+    ? Math.max(1, Math.min(MAX_DIAGNOSTICS_PER_FILE, Math.floor(rawMax)))
+    : DEFAULT_MAX_DIAGNOSTICS_PER_FILE;
+  const rules: Record<string, boolean> = { ...DEFAULT_DIAGNOSTIC_RULES };
+  const configured = configuration.get<Record<string, boolean>>('diagnostics.rules', {});
+  if (configured && typeof configured === 'object') {
+    for (const [id, enabled] of Object.entries(configured)) {
+      if (typeof enabled === 'boolean' && id in rules) {
+        rules[id] = enabled;
+      }
+    }
+  }
+  return {
+    enabled: configuration.get<boolean>('diagnostics.enabled', true),
+    maxPerFile,
+    rules,
+  };
 }
 
 /**

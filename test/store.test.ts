@@ -506,6 +506,16 @@ describe('SqliteStore search', () => {
     expect(info.exports.map((record) => record.name)).toEqual(['Widget']);
   });
 
+  it('checks module existence without loading symbols', () => {
+    const uri = 'file:///exists.cppm';
+    store.upsertFile(makeMeta(uri, [], { moduleName: 'demo.core' }), []);
+
+    expect(store.hasModule('demo.core')).toBe(true);
+    expect(store.hasModule('  demo.core  ')).toBe(true);
+    expect(store.hasModule('missing.module')).toBe(false);
+    expect(store.hasModule('')).toBe(false);
+  });
+
   it('reports parse-error files and the database path', () => {
     const goodUri = 'file:///good.cpp';
     const brokenUri = 'file:///broken.cpp';

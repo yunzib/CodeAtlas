@@ -11,7 +11,14 @@
  */
 
 import type { Node, Tree } from '@willbooster/web-tree-sitter';
-import type { ExtractedInclude, ExtractedSymbol, SymbolKind, SymbolRole } from './types';
+import type {
+  DocumentDirectives,
+  ExtractedInclude,
+  ExtractedSymbol,
+  ImportDirective,
+  SymbolKind,
+  SymbolRole,
+} from './types';
 
 /**
  * 一次文件提取的结果。
@@ -453,6 +460,76 @@ export function extractSymbols(tree: Tree, uri: string, defines: string[] = []):
     includes,
     parseErrors: tree.rootNode.hasError ? 1 : 0,
   };
+}
+
+/**
+ * 只提取当前文档的模块与 include/import 指令。
+ * Extract only module, include, and import directives from one document.
+ *
+ * 诊断只想检查指令，不构建完整符号表；这里复用同一棵树与名称解析，
+ * 避免为一个文件生成数千个 ExtractedSymbol。
+ * Diagnostics avoid building the full symbol list; this walk reuses the same tree.
+ *
+ * @param tree 已解析的语法树 / Parsed syntax tree.
+ * @returns 模块名与指令位置 / Module name and directive ranges.
+ */
+export function extractDirectives(tree: Tree): DocumentDirectives {
+  const includes: ExtractedInclude[] = [];
+  const imports: ImportDirective[] = [];
+  let moduleName = '';
+
+  const visit = (node: Node): void => {
+    switch (node.type) {
+      case 'module_declaration': {
+        const name = node.childForFieldName('name')?.text.trim() ?? moduleNameFromText(node.text);
+        if (name) {
+          moduleName = name;
+        }
+        return;
+      }
+      case 'import_declaration': {
+        const nameNode = node.childForFieldName('name');
+        const name = nameNode?.text.trim() ?? importNameFromText(node.text);
+        if (name) {
+          const range = nameNode ?? node;
+          imports.push({
+            name,
+            line: range.startPosition.row,
+            character: range.startPosition.column,
+            endLine: range.endPosition.row,
+            endCharacter: range.endPosition.column,
+          });
+        }
+        return;
+      }
+      case 'preproc_include': {
+        const pathNode = node.childForFieldName('path');
+        if (pathNode) {
+          const raw = pathNode.text.trim();
+          const quoted = raw.startsWith('"');
+          const name = raw.replace(/^["<]/, '').replace(/[">]$/, '').trim();
+          if (name) {
+            includes.push({
+              name,
+              quoted,
+              line: pathNode.startPosition.row,
+              character: pathNode.startPosition.column,
+              endLine: pathNode.endPosition.row,
+              endCharacter: pathNode.endPosition.column,
+            });
+          }
+        }
+        return;
+      }
+      default:
+        for (const child of node.namedChildren) {
+          visit(child);
+        }
+    }
+  };
+
+  visit(tree.rootNode);
+  return { moduleName, imports, includes };
 }
 
 /** 进入一个命名作用域 / Enter a named scope. */

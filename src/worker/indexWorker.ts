@@ -13,7 +13,17 @@ import path from 'node:path';
 import { IndexerService } from '../core/indexer';
 import { serveWorkerRpc } from '../core/rpc';
 import { emptySyntaxSnapshot, SyntaxService } from '../core/syntax';
+import type { SyntaxDocumentAnalysis } from '../core/syntax';
+import { runFileDiagnostics } from '../core/diagnostics/registry';
+import {
+  normalizeDiagnosticsConfig,
+  type DiagnosticIndexView,
+} from '../core/diagnostics/types';
+import { canonicalFileUri } from '../core/uri';
 import type { IndexerInitOptions, IndexConfig, IndexStatus, SearchOptions } from '../core/types';
+
+/** 诊断请求的最大文本长度；与扩展层 MAX_SYNTAX_LENGTH 保持一致 / Diagnostic text cap. */
+const MAX_DIAGNOSTIC_TEXT = 2 * 1024 * 1024;
 
 let service: IndexerService | undefined;
 let syntax: SyntaxService | undefined;
@@ -103,6 +113,68 @@ const rpc = serveWorkerRpc({
     await ready;
     const { uri, text, version } = params as { uri: string; text: string; version: number };
     return syntax?.analyze(uri, text, version) ?? emptySyntaxSnapshot();
+  },
+
+  async diagnostics(params: unknown) {
+    await ready;
+    const indexer = service;
+    const syntaxService = syntax;
+    if (!indexer || !syntaxService) {
+      return [];
+    }
+    const {
+      path: filePath,
+      text,
+      version,
+      config,
+      includeIndexRules,
+    } = params as {
+      path?: string;
+      text?: string;
+      version?: number;
+      config?: unknown;
+      includeIndexRules?: boolean;
+    };
+    if (typeof filePath !== 'string' || typeof text !== 'string' || text.length > MAX_DIAGNOSTIC_TEXT) {
+      return [];
+    }
+    const normalized = normalizeDiagnosticsConfig(config);
+    if (!normalized.enabled) {
+      return [];
+    }
+
+    const uri = canonicalFileUri(filePath);
+    let analysis: SyntaxDocumentAnalysis;
+    try {
+      analysis = syntaxService.analyzeDocument(uri, text, typeof version === 'number' ? version : 0);
+    } catch {
+      // 解析失败时语法诊断不可用；不能把异常冒泡成 Worker 未捕获错误。
+      return [];
+    }
+
+    const index: DiagnosticIndexView = {
+      getFile: (targetUri) => indexer.getFileRecord(targetUri),
+      isIgnored: (targetPath) => indexer.isIgnoredFile(targetPath),
+      hasModule: (name) => indexer.hasModule(name),
+      resolveInclude: (currentPath, name, quoted) =>
+        indexer.resolveIncludeTarget(currentPath, name, quoted, {
+          indexMissing: false,
+          scanFallback: false,
+        }),
+    };
+
+    return runFileDiagnostics(
+      {
+        uri,
+        filePath,
+        text,
+        snapshot: analysis.snapshot,
+        directives: analysis.directives,
+        index,
+        config: normalized,
+      },
+      includeIndexRules !== false,
+    );
   },
 
   async indexFile(params: unknown) {
