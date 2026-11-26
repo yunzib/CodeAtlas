@@ -464,6 +464,53 @@ export class SqliteStore {
   }
 
   /**
+   * 找出 include 了给定头文件的文件。
+   * Find files that include the given header.
+   *
+   * `file_includes` 只存 include 目标原文，因此按“路径后缀等于 include 名”反查：
+   * `linux/sched.h` 能匹配到 `.../include/linux/sched.h`。只取最长的几个匹配名，
+   * 避免 `sched.h` 这类宽泛名字把整棵树的 includer 都拉进来。
+   * Include names are matched as path suffixes; the most specific names win.
+   *
+   * @param headerPath 头文件绝对路径 / Absolute header path.
+   * @param limit 最多返回的文件数 / Maximum files to return.
+   * @returns 直接 include 该头文件的文件记录 / Files that directly include the header.
+   */
+  filesIncluding(headerPath: string, limit = 300): FileRecord[] {
+    if (!headerPath) {
+      return [];
+    }
+    const normalizedHeader = normalizeIncludePath(headerPath);
+    const names = this.queryAll('SELECT DISTINCT name FROM file_includes')
+      .map((row) => String(row.name ?? ''))
+      .filter((name) => {
+        const candidate = normalizeIncludePath(name);
+        return (
+          candidate.length > 0 &&
+          (normalizedHeader === candidate || normalizedHeader.endsWith(`/${candidate}`))
+        );
+      })
+      // 名字越长越具体：优先 `linux/sched.h`，不要把 `sched.h` 也当成同一目标。
+      .sort((left, right) => right.length - left.length)
+      .slice(0, 8);
+    if (names.length === 0) {
+      return [];
+    }
+    const placeholders = names.map(() => '?').join(',');
+    const rows = this.queryAll(
+      `SELECT DISTINCT f.id, f.uri, f.path, f.mtime_ms AS mtimeMs, f.size,
+              f.module_name AS moduleName, f.symbol_count AS symbolCount,
+              f.parse_errors AS parseErrors, f.indexed_at AS indexedAt
+       FROM file_includes i
+       JOIN files f ON f.id = i.file_id
+       WHERE i.name IN (${placeholders})
+       LIMIT ?`,
+      [...names, limit],
+    );
+    return rows.map(mapFileRow);
+  }
+
+  /**
    * 按路径后缀查找已索引文件。
    * Find an indexed file by path suffix.
    *
@@ -1149,6 +1196,21 @@ function clampLimit(limit: number): number {
 
 /** 同子树亲和最多比较的目录层数 / Directory levels compared for subtree affinity. */
 const SUBTREE_PREFIX_DEPTH = 4;
+
+/**
+ * 规范化 include 目标以便做后缀比较。
+ * Normalize an include target for suffix comparison.
+ *
+ * Windows 路径大小写不敏感，统一转小写并去掉前导 `./`；
+ * POSIX 保持大小写，避免把 `Foo.h` 与 `foo.h` 当成同一目标。
+ *
+ * @param value 路径或 include 名 / Path or include name.
+ * @returns 用于比较的规范字符串 / Normalized string for comparison.
+ */
+function normalizeIncludePath(value: string): string {
+  const normalized = value.replace(/\\/g, '/').replace(/^\.?\//, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
 
 /**
  * 生成当前文件的目录前缀链，供同子树亲和排序使用。

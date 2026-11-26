@@ -11,20 +11,20 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.27）
+## 当前状态（0.1.28）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
 - 全量索引：扫描 → 增量判定（mtime/size）→ 批量解析/写库；默认启用解析 Worker 池 `parseWorkersThread=1`。
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
 - 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。
-- 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和。
+- 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：19 个测试文件、158 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：21 个测试文件、170 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -34,6 +34,8 @@ src/core/      解析、提取、扫描、模块、SQLite/FTS5、排序、URI、
 src/core/diagnostics/  问题模型、规则注册表、syntax/unindexed/include/import 规则
 src/core/dialect/      透明宏词表、遮罩器、源码树探测、方言解析器
 src/core/locals.ts     参数/局部变量收集、可见性、成员类型提示（纯语法）
+src/core/references.ts 引用扫描（只收调用与取地址）
+src/core/dts.ts        Device Tree 行级解析：节点、标签、&引用、高亮标记
 src/worker/    indexWorker（唯一写库者）与 parseWorker（只解析）
 src/extension/ Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
 test/          单元测试与 C/C++ 夹具
@@ -164,8 +166,24 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `transparentMacros`：用户追加的透明宏，`name` 只遮宏名、`name(...)` 连同括号参数；与预设合并，对所有文件生效。改动后需要重建索引（解析池按配置键重建）。
 - 配置只读取第一个工作区根目录；修改后 Worker 自动重启，旧索引目录不迁移。
 
-## 远程与 URI
+## 引用与上下文（0.1.28）
 
+- 结构：`src/core/references.ts`（只收调用与取地址）、`Store.filesIncluding()`（按 include 名后缀反查 includer）、`IndexerService.findReferences()`、Worker `references` RPC、`CodeAtlasReferenceProvider`、`src/extension/contextView.ts`。
+- 策略：按需扫描，不维护全量引用表。候选 = 声明文件 + 直接 include 该头文件的文件（`file_includes` 只存 include 名，所以按“路径后缀等于 include 名”反查，取最长的 8 个名字）；file-local 符号只扫声明文件。结果上限 200 条。
+- 只收两类位置：`call_expression` 的函数位置与 `&foo` 取地址；声明、函数指针赋值、普通传参不计入。每个候选文件复用同一套方言遮罩后再解析。
+- Shift+F12 是索引版；`CodeAtlas: Find References (Search)` 仍是文本搜索，但 file-local 符号会把 `filesToInclude` 限定到当前文件。
+- 上下文窗口：`codeatlas-context:` 虚拟文档 + 只读侧边视图，按行截取定义前后 12 行并标记定义行；不跳走、不修改文件。
+
+## Device Tree（0.1.28）
+
+- `src/core/dts.ts` 行级扫描（不使用 C++ grammar）：节点 `name@addr {`、标签 `label:`、`&label` 引用、`#include`、折叠与语义标记。
+- 符号种类 `dts_node` / `dts_label` 存在 symbols 表里，`kind` 是 TEXT，不需要 schema 升级；根节点路径是 `/`，子节点不出现 `//`。
+- 索引：`indexer.indexOne()` 与 `parseWorker` 在扩展名为 `.dts/.dtsi` 时改走 `extractDtsSymbols`；`syntax.ts` 的 `analyzeDocument` 同样分支，避免 C++ grammar 产出大量 ERROR。
+- Provider：dts 没有稳定 languageId，定义/悬停/语义高亮/折叠/大纲用路径模式 `**/*.{dts,dtsi}` 注册；补全只给 C/C++。
+- 高亮映射：节点名 → `type`，标签 → `namespace`，`&label` → `function`，属性 → `property`；`kindsForCursor` 在 dts 文档里把 `type` 映射到 `['dts_node','dts_label']`、`namespace`/`function` 映射到 `['dts_label']`。
+- 边界：不处理预处理器条件、`/delete-node/` 的作用、`&{/path}`；括号不平衡只记 `parseErrors=1`，不产出诊断。
+
+## 远程与 URI
 - Windows 盘符路径统一为小写盘符 + `%3A`（如 `file:///z%3A/...`）；UNC 为 `file://server/share/...`。
 - Remote-SSH / WSL / Dev Containers：扩展装在远端，远端宿主看到的是远端 `file:` 路径；`extensionKind` 必须是 `workspace`。
 - Samba 映射盘可用；索引库建议用 `cacheDir` 放到主机本地盘。
@@ -218,6 +236,8 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `SyntaxSnapshot.locals` 只收集函数体内的参数/局部变量；`for` 初始化变量以整条循环语句为可见范围。字段、全局变量与函数内嵌套函数不在其中。
 - 参数的类型前缀必须截到参数自己的 `declarator` 之前；用参数节点本身当声明符会得到空类型。
 - `container_of` / `offsetof` 的类型提示只解析光标所在的最内层未闭合调用；已闭合或参数不足时返回 undefined，不能报错。
+- 引用只扫“声明文件 + 直接 includer”：传递 includer、未被索引的文件、构建系统生成的头文件都不会命中；函数指针赋值与宏展开后的调用不计入。
+- dts 的 Provider 用路径模式注册；没有 Devicetree 扩展时编辑器仍按纯文本显示，语义高亮不会叠加。dts 行级扫描不处理预处理器条件、`/delete-node/` 的作用与 `&{/path}` 引用。
 - 同子树亲和只在候选真正位于各自子树内时才区分（`kernel/include/...` vs `u-boot/include/...`）。如果内核头文件放在工作区顶层 `include/`，两者前缀相同，仍会退回到行号排序。
 
 ## 文档与发布
@@ -237,3 +257,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-26：0.1.25 新增诊断模块（L1 开关 + 未索引/include/import 规则）、诊断设置与 acceptance:stage5；测试基线 17/114；尖括号系统头不参与 unresolved-include。
 - 2026-11-26：0.1.26 新增方言遮罩模块（内核/U-Boot 透明宏、源码树探测、`dialect`/`transparentMacros` 配置）与提取器通用兜底；schema 10；测试基线 18/139；stage1 增加方言链路验收。
 - 2026-11-27：0.1.27 新增 C 跳转消歧：局部变量优先跳转、成员访问与 container_of/offsetof 类型收窄（`preferredScopes`）、同子树目录亲和、include 候选根与 `arch` 配置；测试基线 19/158；stage1 增加子树与架构解析验收。
+- 2026-11-27：0.1.28 新增引用与调用关系（Shift+F12 按需引用、file-local 文本搜索限定、上下文窗口命令）与 dts/dtsi 支持（标签/节点跳转、语义高亮、折叠）；测试基线 21/170。

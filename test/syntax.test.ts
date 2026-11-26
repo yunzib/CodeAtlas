@@ -202,6 +202,19 @@ template <typename T> concept C = requires(T t) { t.foo(); };
     expect(second).toBe(first);
   });
 
+  it('analyzes device tree files without the C++ parser', () => {
+    const dtsUri = 'file:///board.dts';
+    const source =
+      '#include "soc.dtsi"\nuart0: serial@1000 {\n\tstatus = "okay";\n};\nserial0 = &uart0;\n';
+    const analysis = syntax.analyzeDocument(dtsUri, source, 1);
+    expect(analysis.directives.includes.map((item) => item.name)).toEqual(['soc.dtsi']);
+    expect(analysis.snapshot.diagnostics).toEqual([]);
+    expect(analysis.snapshot.folds.length).toBeGreaterThan(0);
+    expect(analysis.snapshot.tokens.some((token) => token.tokenType === 'namespace')).toBe(true);
+    expect(analysis.snapshot.tokens.some((token) => token.tokenType === 'function')).toBe(true);
+    expect(analysis.snapshot.locals).toEqual([]);
+  });
+
   it('exposes parameters and locals from the same parse', () => {
     const analysis = syntax.analyzeDocument(uri, SOURCE, 1);
     const task = analysis.snapshot.locals.find((local) => local.name === 'task');

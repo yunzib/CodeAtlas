@@ -700,3 +700,49 @@ describe('SqliteStore definition ranking', () => {
     expect(records.map((record) => record.uri)).toEqual([second, first]);
   });
 });
+
+describe('SqliteStore include reverse lookup', () => {
+  it('finds direct includers by the most specific include name', () => {
+    const header = 'file:///ws/include/linux/sched.h';
+    const headerSymbol = makeSymbol({
+      uri: header,
+      name: 'task_struct',
+      qualifiedName: 'task_struct',
+      kind: 'struct',
+    });
+    store.upsertFile(makeMeta(header, [headerSymbol]), [headerSymbol]);
+
+    const usesLinuxPath = 'file:///ws/kernel/core.c';
+    store.upsertFile(
+      makeMeta(usesLinuxPath, [], {
+        includes: [
+          { name: 'linux/sched.h', quoted: false, line: 0, character: 0, endLine: 0, endCharacter: 1 },
+        ],
+      }),
+      [],
+    );
+    const usesBareName = 'file:///ws/mm/page.c';
+    store.upsertFile(
+      makeMeta(usesBareName, [], {
+        includes: [
+          { name: 'sched.h', quoted: true, line: 0, character: 0, endLine: 0, endCharacter: 1 },
+        ],
+      }),
+      [],
+    );
+    const unrelated = 'file:///ws/net/socket.c';
+    store.upsertFile(
+      makeMeta(unrelated, [], {
+        includes: [
+          { name: 'net/sock.h', quoted: false, line: 0, character: 0, endLine: 0, endCharacter: 1 },
+        ],
+      }),
+      [],
+    );
+
+    // 后缀匹配：`linux/sched.h` 与 `sched.h` 都指向同一个头文件，`net/sock.h` 不是。
+    const includers = store.filesIncluding('/ws/include/linux/sched.h');
+    expect(includers.map((file) => file.uri).sort()).toEqual([usesBareName, usesLinuxPath].sort());
+    expect(store.filesIncluding('/ws/include/linux/none.h')).toEqual([]);
+  });
+});

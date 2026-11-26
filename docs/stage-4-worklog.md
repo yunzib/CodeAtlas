@@ -879,3 +879,29 @@ npm run package
 - 新增 `test/locals.test.ts`（12 个用例）；`store` +3（preferredScopes、同子树亲和、当前文件未索引）、`resolution` +2（arch 直连与后缀兜底）、`syntax` +1、`projectConfig` +1。
 - `npm run check`：19 个测试文件、158 个测试通过；`acceptance:stage1..5` 全绿。
 - `acceptance-stage1` 改为真实 SDK 布局（`kernel/` 与 `u-boot/` 各自带 `include/`），新增同子树亲和与 `<asm/io.h>` 架构解析断言。
+
+## 27. 0.1.28：引用与上下文窗口、Device Tree
+
+### 27.1 引用与调用关系
+
+- 问题：Shift+F12 没有索引版实现；文本版 Find References 对 file-local 符号会搜到其他文件的同名符号。
+- `src/core/references.ts`：只收 `call_expression` 的函数位置与 `&foo` 取地址，声明/赋值/传参不计入，单文件上限 200。
+- `Store.filesIncluding()`：`file_includes` 只存 include 名，按“头文件路径以 include 名结尾”反查，取最长的 8 个名字再查 includer。
+- `IndexerService.findReferences()`：候选 = 声明文件 + 直接 includer；file-local 只扫声明文件；每个候选复用方言遮罩后解析；总上限 200。
+- Worker 增加 `references` RPC；`CodeAtlasReferenceProvider` 负责解析光标符号并返回 Location（可按 `includeDeclaration` 附带定义）。
+- 文本版 Find References：查索引判断符号是否 file-local，命中时 `filesToInclude` 限定当前文件。
+- 上下文窗口：`src/extension/contextView.ts` 注册 `codeatlas-context:` 虚拟文档，命令 `CodeAtlas: Show Symbol Context` 在侧边显示定义前后 12 行。
+
+### 27.2 Device Tree
+
+- 新增 `src/core/dts.ts` 行级扫描：节点、标签、`&label`、`#include`、折叠与语义标记；根节点路径 `/`，子节点不出现 `//`。
+- `SOURCE_EXTENSIONS` 增加 `.dts/.dtsi`；`indexer.indexOne()` 与 `parseWorker` 分流到 `extractDtsSymbols`，`SyntaxService.analyzeDocument` 分流到 `dtsSyntax`。
+- 新增符号种类 `dts_node` / `dts_label`（schema 不变）；`toSymbolKind`、补全图标、符号树标签与图标补齐。
+- Provider 用路径模式 `**/*.{dts,dtsi}` 注册定义/悬停/大纲/折叠/语义高亮；`kindsForCursor` 在 dts 文档里按 tokens 收窄到标签或节点。
+- 高亮映射：节点名 → `type`，标签 → `namespace`，`&label` → `function`，属性名 → `property`，指令 → `keyword`。
+
+### 27.3 验证
+
+- 新增 `test/references.test.ts`（2）、`test/dts.test.ts`（6）；`store` +1（include 反查）、`indexer` +2（引用候选范围、dts 索引与标签跳转）、`syntax` +1（dts 快照）。
+- `npm run check`：21 个测试文件、170 个测试通过；`acceptance:stage1..5` 全绿。
+- `acceptance-stage1` 增加引用（只含调用与取地址、排除非 includer）与 Device Tree（标签跳转、`#include` 解析）验收。

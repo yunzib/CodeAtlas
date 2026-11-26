@@ -48,6 +48,9 @@ export const SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.ccm',
   '.cxxm',
   '.mpp',
+  // Device Tree 源文件：由 dts.ts 行级扫描，不经过 C++ grammar。
+  '.dts',
+  '.dtsi',
 ]);
 
 /**

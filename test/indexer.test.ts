@@ -264,3 +264,105 @@ describe('IndexerService', () => {
     }
   });
 });
+
+describe('IndexerService references and device tree', () => {
+  const EXTENDED_CONFIG: IndexConfig = {
+    exclude: [],
+    maxFileSizeKB: 1024,
+    includePaths: [],
+    defines: [],
+    maxCandidates: 100,
+    parseWorkersThread: 1,
+  };
+
+  it('scans references only in the declaring file and its direct includers', async () => {
+    const ws = await createTempDir('codeatlas-refs-');
+    const header = path.join(ws, 'include', 'lib.h');
+    const caller = path.join(ws, 'include', 'a.c');
+    const taker = path.join(ws, 'include', 'c.c');
+    const outsider = path.join(ws, 'other', 'b.c');
+    await fs.mkdir(path.dirname(header), { recursive: true });
+    await fs.mkdir(path.dirname(outsider), { recursive: true });
+    await fs.writeFile(header, 'void shared_api(void);\nstatic void local_helper(void) {}\n');
+    await fs.writeFile(
+      caller,
+      '#include "lib.h"\nvoid a(void) { shared_api(); }\nstatic int local(void) { local_helper(); return 0; }\n',
+    );
+    await fs.writeFile(taker, '#include <lib.h>\nvoid c(void) { void (*fn)(void) = &shared_api; (void)fn; }\n');
+    // 未 include 头文件：同名调用不应计入引用。
+    await fs.writeFile(outsider, 'void b(void) { shared_api(); }\n');
+
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: EXTENDED_CONFIG,
+    });
+    try {
+      await service.init();
+      await service.startFullIndex();
+
+      const references = await service.findReferences('shared_api', canonicalFileUri(header));
+      const files = new Set(references.map((reference) => reference.uri));
+      expect(files.has(canonicalFileUri(caller))).toBe(true);
+      expect(files.has(canonicalFileUri(taker))).toBe(true);
+      expect(files.has(canonicalFileUri(outsider))).toBe(false);
+      expect(references.length).toBe(2);
+
+      // file-local 符号只扫声明文件。
+      const localReferences = await service.findReferences(
+        'local_helper',
+        canonicalFileUri(header),
+        { fileLocal: true },
+      );
+      expect(localReferences.every((reference) => reference.uri === canonicalFileUri(header))).toBe(
+        true,
+      );
+      expect(localReferences).toEqual([]);
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('indexes device tree nodes and labels and resolves label jumps', async () => {
+    const ws = await createTempDir('codeatlas-dts-');
+    const dtsi = path.join(ws, 'soc.dtsi');
+    const board = path.join(ws, 'board.dts');
+    await fs.writeFile(dtsi, 'uart0: serial@1000 {\n\tstatus = "okay";\n};\n');
+    await fs.writeFile(board, '#include "soc.dtsi"\n/ {\n\tserial0 = &uart0;\n};\n');
+
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: EXTENDED_CONFIG,
+    });
+    try {
+      await service.init();
+      await service.startFullIndex();
+
+      const symbols = service.getSymbolsByFile(canonicalFileUri(dtsi), 20);
+      expect(symbols.map((symbol) => `${symbol.kind}:${symbol.name}`)).toContain('dts_label:uart0');
+      expect(symbols.map((symbol) => `${symbol.kind}:${symbol.name}`)).toContain(
+        'dts_node:serial@1000',
+      );
+
+      // 从 `&uart0` 跳到标签定义。
+      const definitions = service.findDefinitions({
+        query: 'uart0',
+        limit: 10,
+        currentUri: canonicalFileUri(board),
+        currentLine: 2,
+      });
+      expect(definitions[0]?.uri).toBe(canonicalFileUri(dtsi));
+
+      // dts 里的 #include 走既有的 include 解析。
+      const include = await service.resolveInclude(board, 'soc.dtsi', true);
+      expect(include?.uri).toBe(canonicalFileUri(dtsi));
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+});

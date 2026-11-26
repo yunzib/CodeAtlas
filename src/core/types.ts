@@ -41,7 +41,11 @@ export type SymbolKind =
   | 'variable'
   | 'field'
   | 'type_alias'
-  | 'concept';
+  | 'concept'
+  /** Device Tree 节点 / Device-tree node. */
+  | 'dts_node'
+  /** Device Tree 标签 / Device-tree label. */
+  | 'dts_label';
 
 /** 符号角色 / Whether the occurrence defines or declares the symbol. */
 export type SymbolRole = 'definition' | 'declaration';

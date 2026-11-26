@@ -500,6 +500,34 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
+   * 查找符号的调用与取地址位置。
+   * Find call sites and address-of uses of a symbol.
+   *
+   * 只扫声明文件与其直接 includer；file-local 符号只扫声明文件。
+   * Only the declaring file and its direct includers are scanned.
+   *
+   * @param name 符号名 / Symbol name.
+   * @param declaringUri 声明文件 URI / Declaring file URI.
+   * @param fileLocal 是否为文件内私有符号 / Whether the symbol is file-local.
+   * @returns 引用位置；Worker 未启动时为空 / Reference locations, empty without a worker.
+   */
+  async findReferences(
+    name: string,
+    declaringUri: string,
+    fileLocal: boolean,
+  ): Promise<SourceLocation[]> {
+    if (!this.client) {
+      return [];
+    }
+    return this.client.request<SourceLocation[]>('references', {
+      name,
+      uri: declaringUri,
+      fileLocal,
+      limit: 200,
+    });
+  }
+
+  /**
    * 请求语法分析快照。
    * Request a syntax-analysis snapshot.
    *

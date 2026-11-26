@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -57,6 +57,10 @@
       {
         "command": "codeatlas.findReferences",
         "title": "CodeAtlas: Find References (Search)"
+      },
+      {
+        "command": "codeatlas.showSymbolContext",
+        "title": "CodeAtlas: Show Symbol Context"
       },
       {
         "command": "codeatlas.refreshSymbols",
@@ -130,6 +134,11 @@
           "command": "codeatlas.findReferences",
           "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp",
           "group": "navigation@9"
+        },
+        {
+          "command": "codeatlas.showSymbolContext",
+          "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || editorLangId == dts",
+          "group": "navigation@10"
         }
       ]
     },

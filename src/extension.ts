@@ -11,7 +11,10 @@
 
 import * as vscode from 'vscode';
 import { SOURCE_GLOB } from './core/constants';
+import { containsLocation, isSameLocation, selectDefinitionCandidates } from './core/definitions';
+import { canonicalFileUri } from './core/uri';
 import { createProjectConfig } from './extension/config';
+import { registerSymbolContext } from './extension/contextView';
 import { IndexController } from './extension/controller';
 import { DiagnosticsController } from './extension/diagnostics';
 import { registerProviders } from './extension/providers';
@@ -20,6 +23,9 @@ import { SymbolTreeProvider } from './extension/symbolTree';
 import { SyntaxController } from './extension/syntaxProviders';
 
 let controller: IndexController | undefined;
+
+/** 标识符匹配：析构函数与前导下划线也算同一个词 / Identifier pattern. */
+const WORD_PATTERN = /[~A-Za-z_][A-Za-z0-9_]*/;
 
 /**
  * 激活扩展。
@@ -87,6 +93,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   registerProviders(context, controller);
+  registerSymbolContext.register(context, controller);
   controller.start();
   output.appendLine('[CodeAtlas] activated');
 }
@@ -140,7 +147,10 @@ async function showIndexHealth(controller: IndexController): Promise<void> {
  *
  * 稳定 API 没有 `findTextInFiles`（仍是 proposed），因此复用
  * `workbench.action.findInFiles`：ripgrep 级搜索、可取消、尊重 search.exclude。
+ * file-local（static / 匿名 namespace）符号只在声明文件内搜索，避免其他文件的
+ * 同名符号混进结果。
  * Stable API lacks findTextInFiles, so the built-in search UI is used.
+ * File-local symbols are searched inside their own file only.
  */
 async function findReferences(): Promise<void> {
   const editor = vscode.window.activeTextEditor;
@@ -153,7 +163,7 @@ async function findReferences(): Promise<void> {
   }
   const wordRange = editor.document.getWordRangeAtPosition(
     editor.selection.active,
-    /[~A-Za-z_][A-Za-z0-9_]*/,
+    WORD_PATTERN,
   );
   if (!wordRange) {
     return;
@@ -161,15 +171,60 @@ async function findReferences(): Promise<void> {
   const word = editor.document.getText(wordRange);
   // 普通标识符用整词匹配；析构函数 `~Foo` 用正则，避免整词模式漏掉 `~`。
   const special = word.startsWith('~');
+  const fileLocal = await isFileLocalSymbol(editor.document, wordRange, word);
   await vscode.commands.executeCommand('workbench.action.findInFiles', {
     query: special ? escapeRegExp(word) : word,
     triggerSearch: true,
     isRegex: special,
     isCaseSensitive: true,
     matchWholeWord: !special,
-    filesToInclude: SOURCE_GLOB,
+    // file-local 符号不可能被其他文件使用，只搜当前文件。
+    filesToInclude: fileLocal
+      ? vscode.workspace.asRelativePath(editor.document.uri, false)
+      : SOURCE_GLOB,
     useExcludeSettingsAndIgnoreFiles: true,
   });
+}
+
+/**
+ * 判断光标处的符号是否是 file-local。
+ * Whether the symbol under the cursor has internal linkage.
+ *
+ * 查询失败或符号未索引时返回 false：宁可搜全工作区，也不要漏掉引用。
+ * Unknown or unindexed symbols fall back to a workspace-wide search.
+ *
+ * @param document 当前文档 / Current document.
+ * @param wordRange 标识符范围 / Identifier range.
+ * @param word 标识符 / Identifier.
+ * @returns 声明为 static / 匿名 namespace 时为 true / True for internal-linkage symbols.
+ */
+async function isFileLocalSymbol(
+  document: vscode.TextDocument,
+  wordRange: vscode.Range,
+  word: string,
+): Promise<boolean> {
+  if (!controller) {
+    return false;
+  }
+  try {
+    const records = await controller.findDefinitions(word, document.uri, wordRange.start.line);
+    if (records.length === 0) {
+      return false;
+    }
+    const currentUri = canonicalFileUri(document.uri.fsPath);
+    const self = records.find(
+      (record) =>
+        isSameLocation(record, currentUri, wordRange.start.line, wordRange.start.character) ||
+        containsLocation(record, currentUri, wordRange.start.line, wordRange.start.character),
+    );
+    if (self) {
+      return self.fileLocal;
+    }
+    const best = selectDefinitionCandidates(records, undefined, currentUri)[0];
+    return best?.fileLocal === true;
+  } catch {
+    return false;
+  }
 }
 
 /** 字节数转可读文本 / Format bytes for display. */

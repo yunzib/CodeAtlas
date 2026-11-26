@@ -29,6 +29,8 @@ import { GRAMMAR_VERSION, SCHEMA_VERSION } from './constants';
 import { normalizeDialectMode } from './dialect/presets';
 import { DialectResolver } from './dialect/resolver';
 import type { MaskLookup } from './dialect/mask';
+import { collectReferences } from './references';
+import { extractDtsSymbols, isDtsFile } from './dts';
 import type {
   FileMeta,
   FileRecord,
@@ -945,6 +947,79 @@ export class IndexerService {
   }
 
   /**
+   * 查找符号的调用与取地址位置。
+   * Find call sites and address-of uses of a symbol.
+   *
+   * 按需扫描而不是维护全量引用表：file-local 符号只扫声明文件；
+   * 其他符号只扫声明文件与直接 include 了该头文件的文件。
+   * Candidates are the declaring file plus its direct includers; nothing else is read.
+   *
+   * @param name 符号名 / Symbol name.
+   * @param declaringUri 声明所在文件的规范 URI / Canonical URI of the declaring file.
+   * @param options file-local 标记与结果上限 / File-local flag and result cap.
+   * @returns 引用位置 / Reference locations.
+   */
+  async findReferences(
+    name: string,
+    declaringUri: string,
+    options: { fileLocal?: boolean; limit?: number } = {},
+  ): Promise<SourceLocation[]> {
+    const store = this.store;
+    const parser = this.parser;
+    const symbol = name.trim();
+    if (!store || !parser || !symbol) {
+      return [];
+    }
+    const declaring = store.getFile(declaringUri);
+    if (!declaring) {
+      return [];
+    }
+    const limit = Math.max(1, Math.min(1000, options.limit ?? 200));
+    // file-local 符号不可能被其他文件使用；否则只看声明文件与直接 includer。
+    const candidates = options.fileLocal
+      ? [declaring]
+      : [declaring, ...store.filesIncluding(declaring.path)];
+    const maxBytes = this.config.maxFileSizeKB * 1024;
+    const visited = new Set<string>();
+    const locations: SourceLocation[] = [];
+    for (const file of candidates) {
+      if (locations.length >= limit) {
+        break;
+      }
+      if (visited.has(file.uri)) {
+        continue;
+      }
+      visited.add(file.uri);
+      try {
+        const stat = await fs.stat(file.path);
+        if (!stat.isFile() || stat.size > maxBytes) {
+          continue;
+        }
+        const buffer = await fs.readFile(file.path);
+        if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) {
+          continue;
+        }
+        // 与索引使用同一套方言遮罩，内核文件才能解析出可用的语法树。
+        const source = await this.dialect.mask(decodeSource(buffer), file.path);
+        const tree = parser.parse(source);
+        try {
+          for (const location of collectReferences(tree, file.uri, symbol)) {
+            locations.push(location);
+            if (locations.length >= limit) {
+              break;
+            }
+          }
+        } finally {
+          tree.delete();
+        }
+      } catch {
+        // 单个文件读取/解析失败只跳过：引用查询不应中断。
+      }
+    }
+    return locations;
+  }
+
+  /**
    * 解析 import / module 声明中的模块名。
    * Resolve an imported or declared module name.
    *
@@ -1789,9 +1864,13 @@ export class IndexerService {
       return { indexed: false, symbols: 0 };
     }
 
-    // 透明宏遮罩只作用于交给 Tree-sitter 的副本，位置不变；未识别的源码树原样返回。
+    // 方言遮罩只作用于交给 Tree-sitter 的副本，位置不变；未识别的源码树原样返回。
     const source = await this.dialect.mask(decodeSource(buffer), filePath);
     const uri = canonicalFileUri(filePath);
+    // Device Tree 走行级扫描：C++ grammar 会把 dts 解析成大量错误节点。
+    if (isDtsFile(filePath)) {
+      return this.writeExtraction(uri, filePath, mtimeMs, size, extractDtsSymbols(source, uri));
+    }
     const tree = parser.parse(source);
     try {
       const result = extractSymbols(tree, uri, this.config.defines);

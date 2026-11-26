@@ -74,6 +74,20 @@ const rpc = serveWorkerRpc({
     return service?.findDefinitions(params as SearchOptions) ?? [];
   },
 
+  async references(params: unknown) {
+    await ready;
+    const { name, uri, fileLocal, limit } = params as {
+      name: string;
+      uri: string;
+      fileLocal?: boolean;
+      limit?: number;
+    };
+    if (typeof name !== 'string' || typeof uri !== 'string') {
+      return [];
+    }
+    return service?.findReferences(name, uri, { fileLocal, limit }) ?? [];
+  },
+
   async symbolsByFile(params: unknown) {
     await ready;
     const { uri, limit } = params as { uri: string; limit?: number };

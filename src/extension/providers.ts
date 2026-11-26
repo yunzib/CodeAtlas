@@ -40,10 +40,86 @@ export function registerProviders(context: vscode.ExtensionContext, controller: 
         { language: 'cpp' },
         { language: 'objective-c' },
         { language: 'objective-cpp' },
+        // dts/dtsi 没有稳定的 language id，按路径模式注册。
+        { scheme: 'file', pattern: '**/*.{dts,dtsi}' },
       ],
       new CodeAtlasDefinitionProvider(controller),
     ),
+    vscode.languages.registerReferenceProvider(
+      [
+        { language: 'c' },
+        { language: 'cpp' },
+        { language: 'objective-c' },
+        { language: 'objective-cpp' },
+      ],
+      new CodeAtlasReferenceProvider(controller),
+    ),
   );
+}
+
+/**
+ * 引用查找（Shift+F12）。
+ * Reference lookup for Shift+F12.
+ *
+ * 只返回调用与取地址位置：候选文件是声明文件本身与直接 include 它的文件，
+ * 不做全量引用表，也不把注释/字符串里的同名文本算进来。
+ * Only call sites and address-of uses are returned, from the declaring file and its includers.
+ */
+class CodeAtlasReferenceProvider implements vscode.ReferenceProvider {
+  constructor(private readonly controller: IndexController) {}
+
+  async provideReferences(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    context: vscode.ReferenceContext,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.Location[]> {
+    const wordRange = document.getWordRangeAtPosition(position, /[~A-Za-z_][A-Za-z0-9_]*/);
+    if (!wordRange) {
+      return [];
+    }
+    const word = document.getText(wordRange);
+    const currentUri = canonicalFileUri(document.uri.fsPath);
+    const records = await this.controller.findDefinitions(
+      word,
+      document.uri,
+      position.line,
+    );
+    if (token.isCancellationRequested || records.length === 0) {
+      return [];
+    }
+    // 光标在声明上时，声明记录本身就是目标；否则挑选排序最靠前的可见候选。
+    const self = records.find(
+      (record) =>
+        isSameLocation(record, currentUri, wordRange.start.line, wordRange.start.character) ||
+        containsLocation(record, currentUri, wordRange.start.line, wordRange.start.character),
+    );
+    const target =
+      self ?? selectDefinitionCandidates(records, undefined, currentUri)[0] ?? records[0];
+    if (!target) {
+      return [];
+    }
+    const references = await this.controller.findReferences(word, target.uri, target.fileLocal);
+    if (token.isCancellationRequested) {
+      return [];
+    }
+    const locations = references.map(
+      (reference) =>
+        new vscode.Location(
+          vscode.Uri.parse(reference.uri),
+          new vscode.Position(reference.line, reference.character),
+        ),
+    );
+    if (context.includeDeclaration) {
+      locations.unshift(
+        new vscode.Location(
+          vscode.Uri.parse(target.uri),
+          new vscode.Range(target.line, target.character, target.endLine, target.endCharacter),
+        ),
+      );
+    }
+    return locations;
+  }
 }
 
 /**
@@ -120,7 +196,7 @@ class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
       document.version,
       document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
     );
-    let preferredKinds = kindsForCursor(analysis, position);
+    let preferredKinds = kindsForCursor(analysis, position, isDtsDocument(document));
     if (preferredKinds && preferredKinds.length === 0) {
       // 注释、字符串、关键字等位置不应跳转；这与“语法分类出错”不同。
       return [];
@@ -209,11 +285,13 @@ const MEMBER_KINDS: SymbolKind[] = ['field', 'method', 'variable'];
  *
  * @param snapshot 当前文档的语法快照 / Syntax snapshot of the current document.
  * @param position 光标位置 / Cursor position.
+ * @param dts 是否 Device Tree 文档 / Whether the document is a device tree.
  * @returns 优先的符号种类；空数组表示不应返回候选 / Preferred kinds; [] means none.
  */
 function kindsForCursor(
   snapshot: SyntaxSnapshot,
   position: vscode.Position,
+  dts: boolean,
 ): SymbolKind[] | undefined {
   const token = snapshot.tokens.find(
     (candidate) =>
@@ -223,6 +301,19 @@ function kindsForCursor(
   );
   if (!token) {
     return undefined;
+  }
+  if (dts) {
+    // Device Tree：节点名与 `&label` 引用都解析到同名符号；
+    // 属性名、字符串、数字与注释不导航。
+    switch (token.tokenType) {
+      case 'type':
+        return ['dts_node', 'dts_label'];
+      case 'namespace':
+      case 'function':
+        return ['dts_label'];
+      default:
+        return [];
+    }
   }
   switch (token.tokenType) {
     case 'class':
@@ -255,6 +346,17 @@ function kindsForCursor(
     default:
       return undefined;
   }
+}
+
+/**
+ * 判断文档是否是 Device Tree 文件。
+ * Whether a document is a device-tree file.
+ *
+ * @param document 当前文档 / Current document.
+ * @returns .dts/.dtsi 时为 true / True for .dts/.dtsi.
+ */
+function isDtsDocument(document: vscode.TextDocument): boolean {
+  return /\.(dts|dtsi)$/i.test(document.uri.fsPath);
 }
 
 /**
@@ -364,6 +466,10 @@ export function toSymbolKind(kind: SymbolKind): vscode.SymbolKind {
     case 'type_alias':
     case 'concept':
       return vscode.SymbolKind.Interface;
+    case 'dts_node':
+      return vscode.SymbolKind.Struct;
+    case 'dts_label':
+      return vscode.SymbolKind.Constant;
     default:
       return vscode.SymbolKind.Object;
   }

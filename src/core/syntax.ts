@@ -18,6 +18,7 @@ import type { Node, Tree } from '@willbooster/web-tree-sitter';
 import { extractDirectives } from './extractor';
 import { maskTransparentMarkers } from './dialect/mask';
 import type { MaskLookup } from './dialect/mask';
+import { dtsSyntax, isDtsFile } from './dts';
 import { collectLocalVariables } from './locals';
 import type { LocalVariable } from './locals';
 import type { CppParser } from './parser';
@@ -261,6 +262,23 @@ export class SyntaxService {
       return cached.analysis;
     }
 
+    // Device Tree 不经过 C++ grammar：行级扫描给出节点/标签标记与折叠。
+    if (isDtsFile(uri)) {
+      const dts = dtsSyntax(text, uri);
+      const analysis: SyntaxDocumentAnalysis = {
+        snapshot: {
+          diagnostics: [],
+          folds: dts.folds,
+          tokens: dts.tokens,
+          features: [],
+          locals: [],
+        },
+        directives: { moduleName: '', imports: [], includes: dts.includes },
+      };
+      this.remember(uri, version, analysis);
+      return analysis;
+    }
+
     // 遮罩是等长替换，行列位置与原文一致；读取标识符文本仍使用原文。
     // Masking preserves every position, so token text is still read from the original.
     const tree = this.parser.parse(lookup ? maskTransparentMarkers(text, lookup) : text);
@@ -276,17 +294,29 @@ export class SyntaxService {
         },
         directives: extractDirectives(tree),
       };
-      this.cache.delete(uri);
-      this.cache.set(uri, { version, analysis });
-      if (this.cache.size > 8) {
-        const oldest = this.cache.keys().next().value;
-        if (oldest) {
-          this.cache.delete(oldest);
-        }
-      }
+      this.remember(uri, version, analysis);
       return analysis;
     } finally {
       tree.delete();
+    }
+  }
+
+  /**
+   * 写入分析缓存并淘汰最旧文档。
+   * Store an analysis and evict the oldest document.
+   *
+   * @param uri 文档 URI / Document URI.
+   * @param version 文档版本 / Document version.
+   * @param analysis 分析结果 / Analysis result.
+   */
+  private remember(uri: string, version: number, analysis: SyntaxDocumentAnalysis): void {
+    this.cache.delete(uri);
+    this.cache.set(uri, { version, analysis });
+    if (this.cache.size > 8) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest) {
+        this.cache.delete(oldest);
+      }
     }
   }
 

@@ -17,6 +17,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { CppParser } from '../core/parser';
 import { extractSymbols } from '../core/extractor';
 import type { ExtractionResult } from '../core/extractor';
+import { extractDtsSymbols, isDtsFile } from '../core/dts';
 import { DialectResolver } from '../core/dialect/resolver';
 import type { ParseTask, ParseTaskResult, ParseWorkerData } from '../core/parsePool';
 import { canonicalFileUri } from '../core/uri';
@@ -83,6 +84,11 @@ async function parseFile(task: ParseTask): Promise<ParseTaskResult> {
 
   const parser = await ready;
   const uri = canonicalFileUri(task.path);
+  // Device Tree 走行级扫描；C++ grammar 不适配 dts 语法。
+  if (isDtsFile(task.path)) {
+    const dtsResult = extractDtsSymbols(decodeSource(buffer), uri);
+    return { ok: true, result: dtsResult, size: buffer.length };
+  }
   // 透明宏遮罩只作用于交给 Tree-sitter 的副本，位置不变；未识别的源码树原样返回。
   const source = await dialect.mask(decodeSource(buffer), task.path);
   const tree = parser.parse(source);

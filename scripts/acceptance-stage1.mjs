@@ -438,6 +438,69 @@ try {
   await client.request('reindex', { force: true });
   await waitForReady(client, reindexMarker);
   await assertDialect('reindex', false);
+
+  // 引用查找：调用与取地址只在声明文件与其直接 includer 里扫描。
+  const refDtsi = path.join(workspace, 'kernel', 'include', 'linux', 'refs.h');
+  await fs.writeFile(refDtsi, 'void ref_target(void);\n');
+  const refCaller = path.join(workspace, 'kernel', 'kernel', 'sched', 'refs.c');
+  await fs.writeFile(refCaller, '#include <linux/refs.h>\nvoid use_refs(void) { void (*fn)(void) = &ref_target; ref_target(); (void)fn; }\n');
+  const refOutsider = path.join(outsideDir, 'outsider.c');
+  await fs.writeFile(refOutsider, 'void outsider(void) { ref_target(); }\n');
+  for (const file of [refDtsi, refCaller, refOutsider]) {
+    await client.request('indexFile', { path: file });
+  }
+  const refFiles = await client.request('files');
+  const refHeaderUri = refFiles.find((file) => file.path === refDtsi)?.uri;
+  const refCallerUri = refFiles.find((file) => file.path === refCaller)?.uri;
+  assert(refHeaderUri && refCallerUri, 'reference fixture files were not indexed');
+  const references = await client.request('references', {
+    name: 'ref_target',
+    uri: refHeaderUri,
+    fileLocal: false,
+    limit: 50,
+  });
+  assert(
+    references.some((location) => location.uri === refCallerUri),
+    `call site was not found: ${JSON.stringify(references)}`,
+  );
+  assert(
+    references.every((location) => location.uri === refCallerUri),
+    `non-includer files must be excluded: ${JSON.stringify(references)}`,
+  );
+  assert(references.length === 2, `expected a call and an address-of, got ${references.length}`);
+
+  // dts/dtsi：节点与标签进入索引，`&label` 能跳到标签定义。
+  const dtsiPath = path.join(workspace, 'kernel', 'arch', 'arm64', 'boot', 'dts', 'soc.dtsi');
+  const dtsPath = path.join(workspace, 'kernel', 'arch', 'arm64', 'boot', 'dts', 'board.dts');
+  await fs.mkdir(path.dirname(dtsPath), { recursive: true });
+  await fs.writeFile(dtsiPath, 'uart0: serial@1000 {\n\tstatus = "okay";\n};\n');
+  await fs.writeFile(dtsPath, '#include "soc.dtsi"\n/ {\n\tserial0 = &uart0;\n};\n');
+  await client.request('indexFile', { path: dtsiPath });
+  await client.request('indexFile', { path: dtsPath });
+  const dtsFiles = await client.request('files');
+  const dtsiUri = dtsFiles.find((file) => file.path === dtsiPath)?.uri;
+  const dtsUri = dtsFiles.find((file) => file.path === dtsPath)?.uri;
+  assert(dtsiUri && dtsUri, 'device tree files were not indexed');
+  const dtsSymbols = await client.request('symbolsByFile', { uri: dtsiUri, limit: 20 });
+  assert(
+    dtsSymbols.some((symbol) => symbol.kind === 'dts_label' && symbol.name === 'uart0'),
+    `device tree label missing: ${JSON.stringify(dtsSymbols.map((symbol) => symbol.name))}`,
+  );
+  const dtsDefinitions = await client.request('definitions', {
+    query: 'uart0',
+    limit: 10,
+    currentUri: dtsUri,
+    currentLine: 2,
+  });
+  assert(dtsDefinitions[0]?.uri === dtsiUri, '&uart0 did not resolve to the label');
+  const dtsInclude = await client.request('resolveInclude', {
+    path: dtsPath,
+    name: 'soc.dtsi',
+    quoted: true,
+  });
+  assert(dtsInclude?.uri === dtsiUri, 'dts include did not resolve');
+  console.log('[acceptance] references: call and address-of only, includers only');
+  console.log('[acceptance] device tree: label jump and include');
   console.log('[acceptance] dialect: kernel tree masked, C++ outside the tree untouched');
 
   console.log('[acceptance] ready:', ready.message);

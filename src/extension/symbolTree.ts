@@ -111,6 +111,8 @@ const KIND_LABELS: Record<SymbolKind, string> = {
   field: 'Fields',
   type_alias: 'Type Aliases',
   concept: 'Concepts',
+  dts_node: 'Device Tree Nodes',
+  dts_label: 'Device Tree Labels',
 };
 
 /** 符号种类图标 / Codicon names per symbol kind. */
@@ -128,6 +130,8 @@ const KIND_ICONS: Record<SymbolKind, string> = {
   field: 'symbol-field',
   type_alias: 'symbol-interface',
   concept: 'symbol-interface',
+  dts_node: 'symbol-struct',
+  dts_label: 'symbol-constant',
 };
 
 /**

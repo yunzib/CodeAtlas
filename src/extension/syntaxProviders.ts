@@ -26,6 +26,19 @@ import { toSymbolKind } from './providers';
 const LANGUAGES = ['c', 'cpp', 'objective-c', 'objective-cpp'];
 const SELECTOR: vscode.DocumentSelector = LANGUAGES.map((language) => ({ language }));
 
+/**
+ * 语法功能选择器：C/C++ 语言 + dts/dtsi 文件路径。
+ * Syntax selector: C-family languages plus device-tree file patterns.
+ *
+ * dts 文件没有内置语言 id，用路径模式匹配；即使装了 Devicetree 扩展
+ * （languageId 为 dts）也只会命中一种选择器，不会重复调用 Provider。
+ * Device-tree files are matched by path, since no language id is guaranteed.
+ */
+const SYNTAX_SELECTOR: vscode.DocumentSelector = [
+  ...LANGUAGES.map((language) => ({ language })),
+  { scheme: 'file', pattern: '**/*.{dts,dtsi}' },
+];
+
 /** 语义标记类型顺序必须与 Worker 输出字符串一致 / Legend order matches worker strings. */
 const TOKEN_TYPES: SemanticTokenType[] = [
   'namespace',
@@ -63,6 +76,11 @@ function syntaxUri(document: vscode.TextDocument): string {
     : document.uri.toString();
 }
 
+/** 是否 Device Tree 文件 / Whether the path is a device-tree file. */
+function isDtsPath(filePath: string): boolean {
+  return /\.(dts|dtsi)$/i.test(filePath);
+}
+
 /**
  * 语法功能控制器。
  * Syntax feature controller.
@@ -82,16 +100,19 @@ export class SyntaxController implements vscode.Disposable {
    */
   constructor(private readonly controller: IndexController) {
     this.disposables.push(
-      vscode.languages.registerHoverProvider(SELECTOR, new CodeAtlasHoverProvider(controller, this)),
+      vscode.languages.registerHoverProvider(SYNTAX_SELECTOR, new CodeAtlasHoverProvider(controller, this)),
       vscode.languages.registerCompletionItemProvider(
         SELECTOR,
         new CodeAtlasCompletionProvider(controller),
         ':',
       ),
-      vscode.languages.registerDocumentSymbolProvider(SELECTOR, new CodeAtlasDocumentSymbolProvider(controller)),
-      vscode.languages.registerFoldingRangeProvider(SELECTOR, new CodeAtlasFoldingProvider(this)),
+      vscode.languages.registerDocumentSymbolProvider(
+        SYNTAX_SELECTOR,
+        new CodeAtlasDocumentSymbolProvider(controller),
+      ),
+      vscode.languages.registerFoldingRangeProvider(SYNTAX_SELECTOR, new CodeAtlasFoldingProvider(this)),
       vscode.languages.registerDocumentSemanticTokensProvider(
-        SELECTOR,
+        SYNTAX_SELECTOR,
         new CodeAtlasSemanticTokensProvider(this),
         LEGEND,
       ),
@@ -148,7 +169,7 @@ export class SyntaxController implements vscode.Disposable {
 
   /** 文档是否属于支持的语言 / Whether the document uses a supported language. */
   private isSupported(document: vscode.TextDocument): boolean {
-    return LANGUAGES.includes(document.languageId);
+    return LANGUAGES.includes(document.languageId) || isDtsPath(document.uri.fsPath);
   }
 }
 
@@ -375,6 +396,10 @@ function toCompletionItemKind(kind: SymbolKind): vscode.CompletionItemKind {
     case 'type_alias':
     case 'concept':
       return vscode.CompletionItemKind.Interface;
+    case 'dts_node':
+      return vscode.CompletionItemKind.Struct;
+    case 'dts_label':
+      return vscode.CompletionItemKind.Constant;
     default:
       return vscode.CompletionItemKind.Text;
   }
