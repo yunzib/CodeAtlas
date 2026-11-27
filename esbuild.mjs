@@ -3,7 +3,7 @@
  * Build script that bundles the extension and worker and copies WASM assets and licenses.
  *
  * 职责 / Responsibilities:
- * - 用 esbuild 生成 dist/extension.js 与 dist/indexWorker.js。
+ * - 用 esbuild 生成 dist/extension.js、indexWorker.js、parseWorker.js 与 textSearchWorker.js。
  * - 把 Tree-sitter 与 SQLite 的 WASM 固定复制到 dist/wasm。
  * - 复制第三方许可证，保证 VSIX 可再分发。
  *
@@ -74,6 +74,11 @@ const builds = [
     ...shared,
     entryPoints: [path.join(root, 'src', 'worker', 'parseWorker.ts')],
     outfile: path.join(dist, 'parseWorker.js'),
+  },
+  {
+    ...shared,
+    entryPoints: [path.join(root, 'src', 'worker', 'textSearchWorker.ts')],
+    outfile: path.join(dist, 'textSearchWorker.js'),
   },
 ];
 

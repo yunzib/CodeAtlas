@@ -21,6 +21,7 @@ import { registerProviders } from './extension/providers';
 import { SearchPanel } from './extension/searchPanel';
 import { SymbolTreeProvider } from './extension/symbolTree';
 import { SyntaxController } from './extension/syntaxProviders';
+import { TextSearchPanel } from './extension/textSearchPanel';
 
 let controller: IndexController | undefined;
 
@@ -44,8 +45,19 @@ export function activate(context: vscode.ExtensionContext): void {
   const diagnostics = new DiagnosticsController(controller);
   const symbolTree = new SymbolTreeProvider(controller);
   const searchPanel = new SearchPanel(controller);
+  const textSearchPanel = new TextSearchPanel(
+    vscode.Uri.joinPath(context.extensionUri, 'dist', 'textSearchWorker.js').fsPath,
+  );
 
-  context.subscriptions.push(output, controller, syntax, diagnostics, symbolTree, searchPanel);
+  context.subscriptions.push(
+    output,
+    controller,
+    syntax,
+    diagnostics,
+    symbolTree,
+    searchPanel,
+    textSearchPanel,
+  );
   context.subscriptions.push(
     vscode.commands.registerCommand('codeatlas.reindex', () => controller?.reindex()),
     vscode.commands.registerCommand('codeatlas.scanOnly', () => controller?.scanOnly()),
@@ -59,6 +71,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('codeatlas.findReferences', () => findReferences()),
     vscode.commands.registerCommand('codeatlas.openSearch', () => searchPanel.show()),
+    vscode.commands.registerCommand(
+      'codeatlas.searchTextInFolder',
+      (folderUri?: vscode.Uri) => textSearchPanel.show(folderUri),
+    ),
     vscode.commands.registerCommand('codeatlas.createProjectConfig', () => createProjectConfig()),
     vscode.commands.registerCommand('codeatlas.fullIndexMenu', () => controller?.fullIndexMenu()),
     vscode.commands.registerCommand('codeatlas.refreshSymbols', () => symbolTree.refresh()),
@@ -75,12 +91,22 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand(
       'codeatlas.openSymbol',
-      async (uri: string, line: number, character: number) => {
+      async (
+        uri: string,
+        line: number,
+        character: number,
+        endLine?: number,
+        endCharacter?: number,
+      ) => {
         const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(uri));
-        const position = new vscode.Position(line, character);
+        const start = new vscode.Position(line, character);
+        const end =
+          typeof endLine === 'number'
+            ? new vscode.Position(endLine, typeof endCharacter === 'number' ? endCharacter : character)
+            : start;
         await vscode.window.showTextDocument(document, {
           preview: true,
-          selection: new vscode.Range(position, position),
+          selection: new vscode.Range(start, end),
         });
       },
     ),

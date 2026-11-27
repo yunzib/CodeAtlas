@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -73,6 +73,11 @@
         "icon": "$(search)"
       },
       {
+        "command": "codeatlas.searchTextInFolder",
+        "title": "CodeAtlas: Search Text in Folder",
+        "icon": "$(regex)"
+      },
+      {
         "command": "codeatlas.moveToRightSide",
         "title": "CodeAtlas: Move Symbols to Right Side",
         "icon": "$(arrow-right)"
@@ -119,6 +124,11 @@
           "group": "navigation"
         },
         {
+          "command": "codeatlas.searchTextInFolder",
+          "when": "view == codeatlas.symbols",
+          "group": "navigation"
+        },
+        {
           "command": "codeatlas.refreshSymbols",
           "when": "view == codeatlas.symbols",
           "group": "navigation"
@@ -139,6 +149,13 @@
           "command": "codeatlas.showSymbolContext",
           "when": "editorLangId == c || editorLangId == cpp || editorLangId == objective-c || editorLangId == objective-cpp || editorLangId == dts",
           "group": "navigation@10"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "codeatlas.searchTextInFolder",
+          "when": "explorerResourceIsFolder",
+          "group": "navigation@20"
         }
       ]
     },
@@ -327,6 +344,7 @@
     "acceptance:stage3": "npm run build && node scripts/acceptance-stage3.mjs",
     "acceptance:stage4": "npm run build && node scripts/acceptance-stage4.mjs",
     "acceptance:stage5": "npm run build && node scripts/acceptance-stage5.mjs",
+    "acceptance:stage6": "npm run build && node scripts/acceptance-stage6.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "package": "node scripts/package.mjs"

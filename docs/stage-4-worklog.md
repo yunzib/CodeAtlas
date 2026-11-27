@@ -1055,3 +1055,37 @@ npm run package
 - `acceptance-stage3`：增加 `searchPage` 分页、kind/path 过滤与 `listModules` 断言。
 - `npm run check`：23 个测试文件、189 个测试通过。
 - 限制：Webview 过滤/分组/Load More 的 UI 交互尚未在真实 VS Code 窗口做人工验收；分组计数只代表已加载页；FTS 仍是分词前缀匹配。
+
+## 33. 0.1.34：目录内文本关键字搜索
+
+### 33.1 需求与边界
+
+- 用户需要“指定目录下按关键字搜文件内容”，与现有符号搜索（FTS5 只查符号名）区分。
+- 确认首版只搜 C/C++ 源文件、头文件和 dts/dtsi；字面量匹配，支持大小写与整词，不做正则。
+- 不读 SQLite、不写索引、不改 schema；索引关闭时仍可使用。
+
+### 33.2 实现
+
+- 新增 `src/core/sourceText.ts`：统一 `decodeSource()`（UTF-8 + BOM）与 `isProbablyBinary()`（前 8 KiB NUL 探测）；`indexer.ts` 改为共用。
+- 新增 `src/core/textSearch.ts`：
+  - `scanFolders([root])` 枚举文件并应用 exclude/大小/符号链接规则；结果按路径排序。
+  - 逐文件读取，二进制跳过；按行做转义后的字面量匹配；`wholeWord` 检查两侧 `[A-Za-z0-9_]`。
+  - 返回 0-based UTF-16 位置、预览（含 `previewMatchStart`）与前后 2 行上下文。
+  - 上限：20000 文件、1000 条命中、单文件 100 条、查询 200 字符；`shouldStop` 协作取消。
+- 新增 `src/worker/textSearchWorker.ts`：
+  - 独立 Worker，`textSearch` / `cancelTextSearch` RPC；`searchId` 取消 token。
+  - `textSearchProgress` 200ms 节流；无 init、不打开 SQLite。
+- `esbuild.mjs` 增加 `dist/textSearchWorker.js` 入口。
+- 新增 `src/extension/textSearchPanel.ts`：
+  - 独立 Webview；命令 `CodeAtlas: Search Text in Folder`，Explorer 右键文件夹直接带入。
+  - 工作区根下拉、绝对路径输入、`Browse…`；显式 Search/Cancel；Aa/整词。
+  - 结果按文件分组，显示行列、命中预览、上下文；Enter/单击跳转，Ctrl/Cmd+Click 侧开。
+  - `requestId` + `searchId` 丢弃旧响应；面板懒启动独立 Worker，关闭时终止。
+- `src/extension.ts` 注册面板与命令；`package.json` 增加命令、视图标题与 Explorer 右键菜单、`acceptance:stage6`。
+
+### 33.3 验证
+
+- 新增 `test/textSearch.test.ts`（7）：字面量/大小写/整词、上下文与位置、BOM/CRLF、exclude/二进制/超大/非源码跳过、每文件/总数截断、取消、非目录根、sourceText 守卫。
+- 新增 `scripts/acceptance-stage6.mjs`：独立 Worker 的命中位置、exclude、二进制、整词、大小写、上限与 progress 事件。
+- `npm run check`：24 个测试文件、196 个测试通过；`acceptance:stage6` 通过。
+- 边界：仅 UTF-8、仅 C/C++/DTS、字面量单行；不解析 `.gitignore`/`search.exclude`；Webview UI 仍需真实 VS Code 手工验收。

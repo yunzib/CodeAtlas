@@ -22,6 +22,7 @@ import {
   type ParseTaskResult,
 } from './parsePool';
 import { compileGlob, isExcluded, isSupportedSourceFile, scanFolders, ScannedFile } from './scanner';
+import { decodeSource, isProbablyBinary } from './sourceText';
 import { readScanManifest, writeScanManifest } from './scanManifest';
 import { isProjectModuleName } from './modules';
 import { SqliteStore } from './store';
@@ -1227,7 +1228,7 @@ export class IndexerService {
         return undefined;
       }
       const buffer = await fs.readFile(file.path);
-      if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) {
+      if (isProbablyBinary(buffer)) {
         return undefined;
       }
       const source = await this.dialect.mask(decodeSource(buffer), file.path);
@@ -1636,7 +1637,7 @@ export class IndexerService {
         return undefined;
       }
       const buffer = await fs.readFile(filePath);
-      if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) {
+      if (isProbablyBinary(buffer)) {
         return undefined;
       }
       const source = await this.dialect.mask(decodeSource(buffer), filePath);
@@ -2481,8 +2482,7 @@ export class IndexerService {
     }
     // 简单二进制探测：前 8 KiB 出现 NUL 视为非文本。
     // 只检查头部，避免为了判定类型而扫描整个大文件。
-    const probe = buffer.subarray(0, Math.min(buffer.length, 8192));
-    if (probe.includes(0)) {
+    if (isProbablyBinary(buffer)) {
       return { indexed: false, symbols: 0 };
     }
 
@@ -2946,18 +2946,6 @@ function normalizeConfig(config: IndexConfig): IndexConfig {
     // 非法架构名（含路径分隔符/空白）忽略，避免拼接出越界路径。
     arch: /^[A-Za-z0-9_-]+$/.test(arch) ? arch : undefined,
   };
-}
-
-/**
- * 解码源码并移除 BOM。
- * Decode source text and strip a BOM.
- *
- * 编辑器不把 BOM 计入列号；保留它会让索引位置比实际光标偏移一列。
- * The editor does not count a BOM as a column, so it must be stripped.
- */
-function decodeSource(buffer: Buffer): string {
-  const text = buffer.toString('utf8');
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
 /**

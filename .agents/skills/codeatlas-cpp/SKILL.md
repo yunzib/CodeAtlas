@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.33）
+## 当前状态（0.1.34）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -21,12 +21,13 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
 - 标准库：`include` 条目可用 `{ path, scan:false }` 只解析不扫描；F12 索引未命中时走 include/import 闭包兜底（默认 2 层，模块 import +1）；`modules` 映射 `std`/`std.compat` 到工具链模块源。
 - 搜索：Webview 支持种类/模块/目录过滤（SQL 内完成）、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关；Ctrl/Cmd+T 传活动编辑器上下文；引用 includer 按路径稳定排序；侧边栏补上 dts 种类。
+- 目录文本搜索：`CodeAtlas: Search Text in Folder` 使用独立 `textSearchWorker`，按字面量扫描 C/C++/DTS 内容，支持大小写/整词、上下文、取消与结果跳转；不读 SQLite，索引关闭时可用。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：23 个测试文件、189 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：24 个测试文件、196 个测试；`acceptance:stage1..6` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -39,7 +40,7 @@ src/core/locals.ts     参数/局部变量收集、可见性、成员类型提�
 src/core/references.ts 引用扫描（只收调用与取地址）
 src/core/calls.ts      调用层级采集（入边调用者、出边被调用名）
 src/core/dts.ts        Device Tree 行级解析：节点、标签、&引用、高亮标记
-src/worker/    indexWorker（唯一写库者）与 parseWorker（只解析）
+src/worker/    indexWorker（唯一写库者）、parseWorker（只解析）、textSearchWorker（只读文本搜索）
 src/extension/ Provider、命令、状态栏、配置、Webview、符号树、Problems 发布
 test/          单元测试与 C/C++ 夹具
 scripts/       验收、注释检查、打包
@@ -53,6 +54,7 @@ npm run acceptance:stage2  # 语法分析与单文件模式
 npm run acceptance:stage3  # L1 配置与搜索响应
 npm run acceptance:stage4  # 模块导出/import 图与 C++26
 npm run acceptance:stage5  # 诊断规则、开关、上限与未索引文件
+npm run acceptance:stage6  # 独立目录文本搜索 Worker
 npm run build              # esbuild 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 ```
@@ -132,6 +134,16 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 分组：前端按 kind/module/directory 分组，保留扁平索引用于 ↑/↓/Enter；分组计数只代表已加载页。
 - 引用/调用：`filesIncluding()` 用 `ORDER BY f.path ASC` 保证 includer 顺序稳定；声明文件仍排第一。
 - DTS 侧边栏：`SYMBOL_KIND_ORDER` 必须包含 `dts_node`/`dts_label`；搜索面板与侧边栏共用 `src/extension/symbolKinds.ts`，不要各自维护种类表。
+
+## 目录文本搜索（0.1.34）
+
+- 架构：`src/core/textSearch.ts` 纯 Node 引擎；`src/worker/textSearchWorker.ts` 独立 Worker；`src/extension/textSearchPanel.ts` 独立 Webview。不要塞进 indexWorker，避免长扫描阻塞 SQLite/FTS 与索引落盘。
+- 引擎：`scanFolders([root], …)` 枚举 C/C++/DTS 文件（`isSupportedSourceFile`），按路径排序；逐文件 `fs.readFile`，`isProbablyBinary` 跳过二进制，`decodeSource` 处理 UTF-8 BOM；按行做转义后的字面量正则匹配，`caseSensitive` 用 `i` 开关，`wholeWord` 手工检查两侧 `[A-Za-z0-9_]`。
+- 位置：`line/character/endCharacter` 都是 0-based UTF-16；预览围绕命中截断并给出 `previewMatchStart`；上下文行只用于展示。
+- 上限：20000 文件、1000 条命中、单文件 100 条、上下文 0–5、查询 ≤200；`truncated` 明确标识截断。`shouldStop` 在文件间和行间检查。
+- Worker：`textSearch` 维护 `searchId` 取消 token，`cancelTextSearch` 置位；`textSearchProgress` 200ms 节流。RPC 无 init，索引关闭也能启动。
+- Webview：目录选择（工作区根/绝对路径/Browse/Explorer 右键）、显式 Search（不按击键扫描）、Aa/整词、Cancel、按文件分组的结果与进度。`requestId` + `searchId` 双保险，旧响应丢弃。
+- 边界：仅 UTF-8、仅 C/C++/DTS、字面量单行、不区分注释/字符串（都会命中）、不支持正则/跨行/`.gitignore`/`search.exclude`；不写索引、不改 schema。
 
 ## 语法功能边界
 
@@ -307,3 +319,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.32 增加标准库导航：`include` 条目 `{path,scan:false}` 只解析不扫描、`modules` 映射 `std`/`std.compat`、F12 include/import 闭包兜底（深度/文件数/字节/缓存上限、宏包裹声明的文本兜底）；测试基线 23/185；stage1 增加 `<stdio.h>`、`printf`、`std::vector`、`import std` 验收。实测 MinGW-w64 GCC 16.2：`printf` → `stdio.h`，`std::vector` → `bits/stl_vector.h`，`import std` → `bits/std.cc`。
 - 2026-11-27：新增 Git 操作规范：没有用户当次明确许可，禁止 push、远端 tag、PR 与 release；一次授权只对当次有效。
 - 2026-11-27：0.1.33 搜索/查找体验：`SearchOptions` 过滤/offset、`searchPage` 稳定分页、`listModules` 模块筛选、Webview 种类/模块/目录过滤与分组、每页 200 条 Load More、当前文件/scope 开关、Ctrl/Cmd+T 当前文件优先、引用 includer 路径排序、dts 侧边栏种类修复；测试基线 23/189；不升 schema。
+- 2026-11-27：0.1.34 目录文本搜索：独立 textSearchWorker + Webview，C/C++/DTS 字面量单行扫描、大小写/整词、上下文、取消、20000 文件/1000 命中上限；抽取 sourceText 守卫；不读 SQLite、不改 schema，索引关闭可用；新增 acceptance:stage6。
