@@ -1,7 +1,7 @@
 {
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
-  "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
+  "description": "A build-free C/C++ code atlas for any tree: global search, jump, hover hints, completion, and diagnostics.",
   "version": "0.1.37",
   "publisher": "codeatlas",
   "icon": "media/icon.png",

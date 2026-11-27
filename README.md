@@ -1,7 +1,7 @@
 <div align="center">
 <img src="media/icon.png" alt="CodeAtlas icon" width="96" height="96">
 <h1>CodeAtlas C++</h1>
-<p>零配置 · Source Insight 风格 · C/C++ 全局符号索引与阅读辅助</p>
+<p>无需构建的 C/C++ 代码地图 · 全局检索 / 跳转 / 悬停提示 / 补全 / 诊断</p>
 </div>
 
 <p align="center">
@@ -13,7 +13,7 @@
 
 # 1. 项目描述
 
-CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号索引与阅读辅助扩展：不读取构建系统，用 Tree-sitter 做语法级解析、SQLite + FTS5 做持久化全局索引，为大型代码库（尤其是 Linux 内核级工程）提供全局符号搜索、跨文件跳转与语法提示，并识别 C++20 Modules 与 C++26 新语法。
+CodeAtlas C++ 把 C/C++ 代码库变成一张无需构建的全局地图：不需要 `compile_commands.json`、CMake 或 Makefile，打开工作区即可用 Tree-sitter 建立语法级全局索引，并用 SQLite + FTS5 持久化，提供全局检索、跳转、悬停提示、补全与语法/索引诊断；适用于 Linux 内核、芯片 SDK、遗留代码等难以构建的工程，并支持 C++20 Modules 与 C++26 语法。
 
 对外定位：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
