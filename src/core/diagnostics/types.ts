@@ -64,6 +64,23 @@ export const DEFAULT_DIAGNOSTIC_RULES: Readonly<Record<string, boolean>> = {
 };
 
 /**
+ * 默认规则严重级别。
+ * Default severity per rule.
+ *
+ * 规则本身仍声明 `defaultSeverity`；这里用于配置归一化，保证扩展层与 Worker
+ * 在缺省设置下得到一致结果。
+ * Used during config normalization so host and worker agree on defaults.
+ */
+export const DEFAULT_DIAGNOSTIC_SEVERITIES: Readonly<
+  Record<string, DiagnosticSeverity>
+> = {
+  'syntax-error': 'error',
+  'unindexed-file': 'info',
+  'unresolved-include': 'warning',
+  'unresolved-import': 'info',
+};
+
+/**
  * 诊断配置。
  * Diagnostics configuration.
  */
@@ -74,6 +91,8 @@ export interface DiagnosticsConfig {
   maxPerFile: number;
   /** 规则开关 / Per-rule switches. */
   rules: Record<string, boolean>;
+  /** 规则严重级别覆盖 / Per-rule severity overrides. */
+  severity: Record<string, DiagnosticSeverity>;
 }
 
 /** 一次文件诊断请求 / One file-diagnostics request. */
@@ -176,9 +195,23 @@ export function normalizeDiagnosticsConfig(value: unknown): DiagnosticsConfig {
       }
     }
   }
+  const severity: Record<string, DiagnosticSeverity> = {
+    ...DEFAULT_DIAGNOSTIC_SEVERITIES,
+  };
+  if (typeof candidate.severity === 'object' && candidate.severity !== null) {
+    for (const [id, value] of Object.entries(candidate.severity)) {
+      if (
+        id in DEFAULT_DIAGNOSTIC_SEVERITIES &&
+        (value === 'error' || value === 'warning' || value === 'info')
+      ) {
+        severity[id] = value;
+      }
+    }
+  }
   return {
     enabled: candidate.enabled !== false,
     maxPerFile,
     rules,
+    severity,
   };
 }

@@ -407,6 +407,46 @@ export interface ModuleSummary {
   files: number;
 }
 
+/** 未解析 import 汇总 / Unresolved import summary. */
+export interface UnresolvedImportSummary {
+  /** import 名 / Import name. */
+  name: string;
+  /** 引用该模块的文件数 / Number of importing files. */
+  importers: number;
+}
+
+/** 重复模块接口分组 / Duplicate module-interface group. */
+export interface DuplicateModuleInterface {
+  /** 模块名 / Module name. */
+  name: string;
+  /** 同名接口文件，按路径排序 / Interface files with the same name, sorted by path. */
+  files: FileRecord[];
+}
+
+/**
+ * 工作区诊断报告。
+ * Workspace diagnostics report.
+ *
+ * 列表有上限，计数始终完整；`truncated` 表示任一列表被截断。
+ * Lists are capped while totals stay complete; `truncated` flags any capped list.
+ */
+export interface WorkspaceDiagnosticsReport {
+  /** 解析错误文件列表 / Parse-error file list. */
+  parseErrorFiles: FileRecord[];
+  /** 解析错误文件总数 / Total parse-error files. */
+  parseErrorFileCount: number;
+  /** 未解析 import 列表 / Unresolved import list. */
+  unresolvedImports: UnresolvedImportSummary[];
+  /** 未解析 import 总数 / Total unresolved imports. */
+  unresolvedImportCount: number;
+  /** 重复模块接口列表 / Duplicate module-interface groups. */
+  duplicateModuleInterfaces: DuplicateModuleInterface[];
+  /** 重复模块接口总数 / Total duplicate module-interface groups. */
+  duplicateModuleInterfaceCount: number;
+  /** 是否有列表被截断 / Whether any list is capped. */
+  truncated: boolean;
+}
+
 /**
  * 索引器初始化参数。
  * Parameters used to initialize the worker-side indexer.

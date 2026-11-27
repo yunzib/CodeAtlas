@@ -22,6 +22,7 @@ import { SearchPanel } from './extension/searchPanel';
 import { SymbolTreeProvider } from './extension/symbolTree';
 import { SyntaxController } from './extension/syntaxProviders';
 import { TextSearchPanel } from './extension/textSearchPanel';
+import { showWorkspaceDiagnostics } from './extension/workspaceDiagnostics';
 
 let controller: IndexController | undefined;
 
@@ -67,7 +68,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('codeatlas.showStatus', () => controller?.showStatus()),
     vscode.commands.registerCommand('codeatlas.showIndexHealth', () =>
-      controller ? showIndexHealth(controller) : undefined,
+      controller ? showIndexHealth(controller, output) : undefined,
+    ),
+    vscode.commands.registerCommand('codeatlas.showWorkspaceDiagnostics', () =>
+      controller ? showWorkspaceDiagnostics(controller, output) : undefined,
     ),
     vscode.commands.registerCommand('codeatlas.findReferences', () => findReferences()),
     vscode.commands.registerCommand('codeatlas.openSearch', () => searchPanel.show()),
@@ -128,21 +132,32 @@ export function activate(context: vscode.ExtensionContext): void {
  * 展示索引健康度。
  * Show the index health report.
  *
- * 解析错误文件可以一键打开第一个，帮助区分“未索引/解析失败/无此符号”。
- * Parse-error files can be opened directly to distinguish the failure cause.
+ * 汇总工作区级诊断，并可打开第一个解析错误文件或完整诊断报告。
+ * Summarizes workspace diagnostics and offers file navigation.
  *
  * @param controller 索引控制器 / Index controller.
+ * @param output 扩展输出通道 / Extension output channel.
  */
-async function showIndexHealth(controller: IndexController): Promise<void> {
-  const health = await controller.health();
+async function showIndexHealth(
+  controller: IndexController,
+  output: vscode.OutputChannel,
+): Promise<void> {
+  const [health, report] = await Promise.all([
+    controller.health(),
+    controller.workspaceDiagnostics().catch(() => undefined),
+  ]);
   if (!health) {
     void vscode.window.showInformationMessage('CodeAtlas: index worker is not running.');
     return;
   }
+  const unresolvedImports = report?.unresolvedImportCount;
+  const duplicateModules = report?.duplicateModuleInterfaceCount;
   const summary = [
     `Files: ${health.files}`,
     `Symbols: ${health.symbols}`,
     `Parse errors: ${health.parseErrorFiles}`,
+    `Unresolved imports: ${unresolvedImports ?? 'n/a'}`,
+    `Duplicate modules: ${duplicateModules ?? 'n/a'}`,
     `DB: ${formatBytes(health.databaseBytes)}`,
     `Cache: ${health.cacheDir}${health.cacheWritable ? '' : ' (read-only)'}`,
     `Backend: ${health.backend}`,
@@ -151,20 +166,31 @@ async function showIndexHealth(controller: IndexController): Promise<void> {
     `Schema: v${health.schemaVersion}`,
     `Grammar: ${health.grammarVersion}`,
   ].join(' · ');
+  const message = `CodeAtlas index health\n${summary}`;
 
-  if (health.parseErrorFiles > 0 && health.parseErrorSamples[0]) {
-    const first = health.parseErrorSamples[0];
-    const action = await vscode.window.showWarningMessage(
-      `CodeAtlas index health\n${summary}`,
-      'Open first parse-error file',
-    );
-    if (action) {
-      const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(first.uri));
-      await vscode.window.showTextDocument(document, { preview: true });
-    }
+  if (
+    health.parseErrorFiles === 0 &&
+    (unresolvedImports ?? 0) === 0 &&
+    (duplicateModules ?? 0) === 0
+  ) {
+    void vscode.window.showInformationMessage(message);
     return;
   }
-  void vscode.window.showInformationMessage(`CodeAtlas index health\n${summary}`);
+  const actions: string[] = [];
+  if (health.parseErrorSamples[0]) {
+    actions.push('Open first parse-error file');
+  }
+  if (report) {
+    actions.push('Show diagnostics report');
+  }
+  const action = await vscode.window.showWarningMessage(message, ...actions);
+  if (action === 'Open first parse-error file' && health.parseErrorSamples[0]) {
+    const first = health.parseErrorSamples[0];
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(first.uri));
+    await vscode.window.showTextDocument(document, { preview: true });
+  } else if (action === 'Show diagnostics report') {
+    await showWorkspaceDiagnostics(controller, output);
+  }
 }
 
 /**

@@ -13,6 +13,8 @@ import { describe, expect, it } from 'vitest';
 import { runFileDiagnostics } from '../src/core/diagnostics/registry';
 import {
   DEFAULT_DIAGNOSTIC_RULES,
+  DEFAULT_DIAGNOSTIC_SEVERITIES,
+  normalizeDiagnosticsConfig,
   type DiagnosticIndexView,
   type DiagnosticRuleContext,
   type DiagnosticsConfig,
@@ -38,6 +40,7 @@ function makeConfig(overrides: Partial<DiagnosticsConfig> = {}): DiagnosticsConf
     enabled: true,
     maxPerFile: 50,
     rules: { ...DEFAULT_DIAGNOSTIC_RULES },
+    severity: { ...DEFAULT_DIAGNOSTIC_SEVERITIES },
     ...overrides,
   };
 }
@@ -107,6 +110,34 @@ describe('diagnostics rules', () => {
 
     context.config.rules['syntax-error'] = false;
     expect(await runFileDiagnostics(context, false)).toEqual([]);
+  });
+
+  it('applies per-rule severity overrides', async () => {
+    const context = makeContext({
+      snapshotDiagnostics: [
+        { line: 0, character: 0, endLine: 0, endCharacter: 1, message: 'Syntax error' },
+      ],
+      config: {
+        severity: { ...DEFAULT_DIAGNOSTIC_SEVERITIES, 'syntax-error': 'info' },
+      },
+    });
+
+    const issues = await runFileDiagnostics(context, false);
+    expect(issues[0]).toMatchObject({ code: 'syntax-error', severity: 'info' });
+  });
+
+  it('normalizes severity overrides and ignores invalid values', () => {
+    const config = normalizeDiagnosticsConfig({
+      severity: {
+        'syntax-error': 'warning',
+        'unresolved-import': 'bogus',
+        'unknown-rule': 'error',
+      },
+    });
+
+    expect(config.severity['syntax-error']).toBe('warning');
+    expect(config.severity['unresolved-import']).toBe('info');
+    expect(config.severity['unknown-rule']).toBeUndefined();
   });
 
   it('reports unindexed files unless the file is excluded', async () => {

@@ -24,7 +24,7 @@ import {
 import { compileGlob, isExcluded, isSupportedSourceFile, scanFolders, ScannedFile } from './scanner';
 import { decodeSource, isProbablyBinary } from './sourceText';
 import { readScanManifest, writeScanManifest } from './scanManifest';
-import { isProjectModuleName } from './modules';
+import { MODULE_INTERFACE_PATTERN, isProjectModuleName } from './modules';
 import { SqliteStore } from './store';
 import { GRAMMAR_VERSION, SCHEMA_VERSION } from './constants';
 import { normalizeDialectMode } from './dialect/presets';
@@ -53,6 +53,7 @@ import type {
   SearchPage,
   SourceLocation,
   SymbolRecord,
+  WorkspaceDiagnosticsReport,
 } from './types';
 
 /**
@@ -136,9 +137,6 @@ const INCREMENTAL_SAVE_DELAY_MS = 2000;
  */
 const FULL_INDEX_SAVE_INTERVAL_MS = 60_000;
 
-/** 模块接口扩展名 / Module interface extensions. */
-const MODULE_INTERFACE_PATTERN = /\.(cppm|ixx|mpp|ccm|cxxm)$/i;
-
 /** 模块实现扩展名；C 文件不支持模块，不参与 / Module implementation extensions. */
 const MODULE_IMPLEMENTATION_PATTERN = /\.(cpp|cc|cxx|c\+\+)$/i;
 
@@ -177,6 +175,10 @@ const MODULE_INTERFACE_SCAN_LIMIT = 2_000;
 
 /** 构建模块映射时最多读取的实现文件数 / Maximum implementation headers read per scan. */
 const MODULE_IMPLEMENTATION_SCAN_LIMIT = 2_000;
+
+/** 工作区诊断报告的列表上限 / List caps for the workspace diagnostics report. */
+const WORKSPACE_DIAGNOSTIC_FILE_LIMIT = 200;
+const WORKSPACE_DIAGNOSTIC_MODULE_LIMIT = 50;
 
 /**
  * 读取模块声明的头部字节数。
@@ -614,6 +616,51 @@ export class IndexerService {
       processRssBytes: process.memoryUsage().rss,
       schemaVersion: SCHEMA_VERSION,
       grammarVersion: GRAMMAR_VERSION,
+    };
+  }
+
+  /**
+   * 工作区诊断汇总。
+   * Summarize workspace-level index diagnostics.
+   *
+   * 只在显式命令中调用；列表有上限，计数完整，避免大工程把全部未解析
+   * import 或错误文件送进扩展宿主。
+   * Lists are capped while totals stay complete.
+   *
+   * @returns 解析错误、未解析 import 与重复模块接口 / Parse errors, unresolved imports, and duplicate interfaces.
+   */
+  workspaceDiagnostics(): WorkspaceDiagnosticsReport {
+    const store = this.store;
+    if (!store) {
+      return {
+        parseErrorFiles: [],
+        parseErrorFileCount: 0,
+        unresolvedImports: [],
+        unresolvedImportCount: 0,
+        duplicateModuleInterfaces: [],
+        duplicateModuleInterfaceCount: 0,
+        truncated: false,
+      };
+    }
+    const parseErrorFileCount = store.parseErrorCount();
+    const parseErrorFiles = store.parseErrorFiles(WORKSPACE_DIAGNOSTIC_FILE_LIMIT);
+    const unresolvedImportCount = store.unresolvedImportCount();
+    const unresolvedImports = store.listUnresolvedImports(WORKSPACE_DIAGNOSTIC_MODULE_LIMIT);
+    const duplicateModuleInterfaceCount = store.duplicateModuleInterfaceCount();
+    const duplicateModuleInterfaces = store.listDuplicateModuleInterfaces(
+      WORKSPACE_DIAGNOSTIC_MODULE_LIMIT,
+    );
+    return {
+      parseErrorFiles,
+      parseErrorFileCount,
+      unresolvedImports,
+      unresolvedImportCount,
+      duplicateModuleInterfaces,
+      duplicateModuleInterfaceCount,
+      truncated:
+        parseErrorFiles.length < parseErrorFileCount ||
+        unresolvedImports.length < unresolvedImportCount ||
+        duplicateModuleInterfaces.length < duplicateModuleInterfaceCount,
     };
   }
 

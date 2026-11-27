@@ -33,6 +33,7 @@ import type {
   SourceLocation,
   SymbolKind,
   SymbolRecord,
+  WorkspaceDiagnosticsReport,
 } from '../core/types';
 import { resolveProjectCacheDir } from '../core/projectConfig';
 import { isIndexEnabled, maxCandidates, readIndexCacheDir, readIndexConfig } from './config';
@@ -854,6 +855,19 @@ export class IndexController implements vscode.Disposable {
       return undefined;
     }
     return this.client.request<IndexHealth>('health');
+  }
+
+  /**
+   * 读取工作区诊断汇总。
+   * Read the workspace diagnostics report.
+   *
+   * @returns 报告；Worker 未启动时为 undefined / Report, or undefined without a worker.
+   */
+  async workspaceDiagnostics(): Promise<WorkspaceDiagnosticsReport | undefined> {
+    if (!this.client) {
+      return undefined;
+    }
+    return this.client.request<WorkspaceDiagnosticsReport>('workspaceDiagnostics');
   }
 
   /**

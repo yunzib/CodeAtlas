@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.34",
+  "version": "0.1.35",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -53,6 +53,10 @@
       {
         "command": "codeatlas.showIndexHealth",
         "title": "CodeAtlas: Show Index Health"
+      },
+      {
+        "command": "codeatlas.showWorkspaceDiagnostics",
+        "title": "CodeAtlas: Show Workspace Diagnostics"
       },
       {
         "command": "codeatlas.findReferences",
@@ -328,6 +332,43 @@
           },
           "additionalProperties": false,
           "description": "Per-rule diagnostic switches. / 按规则开关诊断。"
+        },
+        "codeatlas.diagnostics.severity": {
+          "type": "object",
+          "default": {
+            "syntax-error": "error",
+            "unindexed-file": "info",
+            "unresolved-include": "warning",
+            "unresolved-import": "info"
+          },
+          "properties": {
+            "syntax-error": {
+              "type": "string",
+              "enum": ["error", "warning", "info"],
+              "default": "error",
+              "description": "Severity for Tree-sitter syntax errors. / Tree-sitter 语法错误的严重级别。"
+            },
+            "unindexed-file": {
+              "type": "string",
+              "enum": ["error", "warning", "info"],
+              "default": "info",
+              "description": "Severity for unindexed files. / 未索引文件提示的严重级别。"
+            },
+            "unresolved-include": {
+              "type": "string",
+              "enum": ["error", "warning", "info"],
+              "default": "warning",
+              "description": "Severity for unresolved includes. / 未解析 include 的严重级别。"
+            },
+            "unresolved-import": {
+              "type": "string",
+              "enum": ["error", "warning", "info"],
+              "default": "info",
+              "description": "Severity for unresolved imports. / 未解析 import 的严重级别。"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Per-rule diagnostic severities. / 按规则设置诊断严重级别。"
         }
       }
     }

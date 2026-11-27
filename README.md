@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.34-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.35-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -30,8 +30,9 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转；Ctrl/Cmd+T 会优先当前文件与光标附近。
 - `static` / 匿名 namespace 的 file-local 标记：源文件私有符号不会跨文件误跳；头文件 `static inline` 保持可跳转。
 - `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
-- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
-- 诊断：L1 语法错误实时提示；L2 在打开/保存后检查未索引文件、未解析 include/import，可按规则关闭。
+- `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、未解析 import、重复模块接口、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
+- `CodeAtlas: Show Workspace Diagnostics`：把解析错误文件、重复模块接口与未解析 import 汇总到 Output，并可从 QuickPick 打开解析错误文件或重复接口文件；不逐条写入 Problems。
+- 诊断：L1 语法错误实时提示；L2 在打开/保存后检查未索引文件、未解析 include/import；规则可按开关关闭，也可按规则设置 Error/Warning/Information。
 - 内核 / U-Boot 方言：自动识别源码树，解析前把 `__init`、`__iomem`、`__initdata` 这类透明宏按等长遮掉，内核函数和变量不再丢失或记错名字；其他 C/C++ 不受影响。可用 `dialect` 与 `transparentMacros` 调整。
 - C 跳转消歧：局部变量与参数优先跳本函数内的声明；`p->m`、`container_of(p, struct T, m)`、`offsetof(T, m)` 用推断出的类型收窄成员候选；同名符号按与当前文件的公共目录前缀排序（`kernel/` 与 `u-boot/`、各 arch 之间）。
 - `#include` 解析增加 `<root>/include/...`、`<root>/include/uapi/...`、`<root>/arch/<arch>/include/...` 候选；`<asm/...>` 按当前文件所在架构解析，可用 `arch` 覆盖。
@@ -61,7 +62,7 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 6. 点击 Activity Bar 的 CodeAtlas 图标，展开 `Symbols` 浏览模块、文件、imports、exports 与符号分组。
 7. 点击侧边栏标题栏的搜索图标，或执行命令 `CodeAtlas: Search Symbols`，在编辑区打开 Webview 搜索；执行 `CodeAtlas: Search Text in Folder`（或 Explorer 右键文件夹）打开目录文本搜索。
 8. 在 `.cppm` 文件 `import foo;` 后，输入 `foo::` 或标识符前缀可获得模块导出补全。
-9. 命令面板提供 `CodeAtlas: Reindex Workspace`、`CodeAtlas: Show Index Status`、`CodeAtlas: Show Index Health`、`CodeAtlas: Find References (Search)`、`CodeAtlas: Show Symbol Context` 与 `CodeAtlas: Refresh Symbol Tree`。
+9. 命令面板提供 `CodeAtlas: Reindex Workspace`、`CodeAtlas: Show Index Status`、`CodeAtlas: Show Index Health`、`CodeAtlas: Show Workspace Diagnostics`、`CodeAtlas: Find References (Search)`、`CodeAtlas: Show Symbol Context` 与 `CodeAtlas: Refresh Symbol Tree`。
 10. 编辑器右键 `CodeAtlas: Find References (Search)` 会在 VS Code 搜索面板中查找当前标识符的引用；file-local 符号只搜当前文件，其他符号是全工作区文本搜索，可能包含注释/宏/重名。
 11. `Shift+F12` 使用索引版引用查找：只返回调用与取地址位置，候选文件是声明文件及其直接 includer。
 12. 编辑器右键 `CodeAtlas: Show Symbol Context` 在侧边打开只读定义片段。
@@ -141,7 +142,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 调用层级 Call Hierarchy | 入边按调用者分组、出边解析被调用者；侧边栏树与 Peek | 按需扫描，不建全量调用图；`obj->m()` 只取方法名，函数指针与宏展开不解析 |
 | 上下文窗口 | 命令在侧边显示光标处符号的定义片段（只读） | 按行截取，不做语法美化 |
 | 大纲 Document Symbols | 来自索引的函数/类/字段等 | 只有索引符号，函数内局部变量不显示；依赖保存后的索引 |
-| 诊断 Diagnostics | L1 语法错误实时提示；L2 打开/保存后检查未索引文件、未解析 include/import | 语法级 + 索引一致性，不是编译诊断；L2 不检查未保存内容；规则可关闭 |
+| 诊断 Diagnostics | L1 语法错误实时提示；L2 打开/保存后检查未索引文件、未解析 include/import；健康度汇总解析错误、未解析 import 与重复模块接口 | 语法级 + 索引一致性，不是编译诊断；L2 不检查未保存内容；规则可关闭、可调严重级别；工作区级问题不写入 Problems |
 | 签名提示 Signature Help | 未实现 | — |
 | 代码操作 / 快速修复 / 重命名 / Inlay Hints / 格式化 / 调用层级 | 未实现 | — |
 
@@ -174,6 +175,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
 | `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
 | `codeatlas.diagnostics.rules` | 全部 `true` | 按规则开关：`syntax-error` / `unindexed-file` / `unresolved-include` / `unresolved-import` |
+| `codeatlas.diagnostics.severity` | 规则默认值 | 按规则设置 `error` / `warning` / `info`；未知规则或非法值被忽略 |
 | `codeatlas.search.maxCandidates` | `500` | 搜索总候选上限；Webview 每页固定 200 条，Load More 不超过该上限 |
 
 L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后、文档没有未保存修改时运行，避免打字过程中出现暂时的未解析警告。
@@ -333,13 +335,13 @@ npm run acceptance:stage1  # 打包后 Worker 的索引/搜索/跳转验收
 npm run acceptance:stage2  # 语法分析与单文件模式验收
 npm run acceptance:stage3  # L1 配置与搜索响应验收
 npm run acceptance:stage4  # 模块导出/import 图与 C++26 特性验收
-npm run acceptance:stage5  # 诊断规则、开关、上限与未索引文件验收
+npm run acceptance:stage5  # 诊断规则、开关、严重级别、工作区汇总与未索引文件验收
 npm run acceptance:stage6  # 独立目录文本搜索 Worker 验收
 npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：24 个测试文件、196 个测试通过。
+- 当前测试基线：24 个测试文件、201 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -392,7 +394,8 @@ media/        扩展图标
 - Device Tree 支持是行级扫描：不处理 C 预处理器条件、`/delete-node/` 的作用、`&{/path}` 形式；`dts`/`dtsi` 通过文件路径匹配 Provider，需要 Devicetree 扩展提供 languageId 时高亮才会叠加显示。
 - 调用层级是按需扫描：入边范围与引用相同（声明文件 + 直接 includer），出边只扫定义所在文件；不建全量调用图。`obj->method()` 只取方法名，函数指针调用、宏展开后的调用、回调注册（`register(foo)`）都不计入。入边/出边各上限 100 组、单文件 200 个调用点。
 - L2 只在打开/保存后运行：`unresolved-include` 只检查双引号 include，尖括号由编译器系统路径解析，默认不报；检查候选路径与已索引路径后缀，不做工作区文件名扫描；`unresolved-import` 只查索引库，`std` / header unit / 模块分区不报；`unindexed-file` 为 Information。
-- 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
+- 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭，也可用 `codeatlas.diagnostics.severity` 调整级别；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
+- 工作区诊断汇总只读索引：解析错误文件列表上限 200 条，未解析 import 与重复模块接口各 50 条，总数始终完整；不聚合未解析 include、不计算解析错误行分布、不提供 Quick Fix。重复模块只统计 `.cppm/.ixx/.mpp/.ccm/.cxxm` 接口文件，同模块名的 `.cpp` 实现单元不算重复；工作区级问题只写入 Output/QuickPick，不写入 Problems。
 - 单文件模式（无工作区）会索引打开的源码、模块对端与直接 import；推断项目根依赖 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 布局，找不到时只补齐同目录同名文件。
 - 模块对端发现只读取 `.cppm/.ixx/.mpp` 与 `.cpp/.cc/.cxx` 的头部 16 KiB；单次最多读取 2000 个实现文件，超出后可能漏掉文件名与接口完全不同的实现单元。
 - include 解析不读取构建系统：尖括号 include 只查当前文件目录、工作区、`includePaths`（含 `scan:false` 的只解析根）、祖先目录与已索引路径后缀；引号 include 额外按文件名扫描工作区（受 `exclude` 限制），首次可能触发一次元数据扫描。宏形式 include（`#include HEADER`）不支持。

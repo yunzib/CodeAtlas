@@ -13,8 +13,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { Database } from 'fts5-sql-bundle';
+import { MODULE_INTERFACE_EXTENSIONS } from './modules';
 import { createNodeSqliteBackend, SqlBackend, SqlJsBackend } from './sqlBackend';
 import type {
+  DuplicateModuleInterface,
   ExtractedSymbol,
   FileMeta,
   FileRecord,
@@ -24,6 +26,7 @@ import type {
   SearchOptions,
   SearchPage,
   SymbolRecord,
+  UnresolvedImportSummary,
 } from './types';
 
 /**
@@ -46,6 +49,43 @@ export interface StoreOpenOptions {
 
 /** 数据库行 / Untyped row returned by the backend. */
 type Row = Record<string, unknown>;
+
+/**
+ * 未解析 import 的 SQL 条件。
+ * SQL predicate for imports whose module is absent.
+ *
+ * 与 `unresolved-import` 规则口径一致：跳过空名、标准库和模块分区；
+ * `substr`/`instr` 避免 LIKE 把 `_` 当通配符。
+ * Matches the rule: skip empty names, std, and partitions.
+ */
+const UNRESOLVED_IMPORT_PREDICATE = `i.module_name <> ''
+  AND i.module_name <> 'std'
+  AND substr(i.module_name, 1, 4) <> 'std.'
+  AND instr(i.module_name, ':') = 0
+  AND NOT EXISTS (SELECT 1 FROM files f WHERE f.module_name = i.module_name)`;
+
+/**
+ * 模块接口文件的 SQL 条件。
+ * SQL predicate for module-interface files.
+ *
+ * @param alias files 表别名 / Alias of the files table.
+ * @returns 带占位符的 OR 条件 / OR predicate with placeholders.
+ */
+function moduleInterfacePredicate(alias: string): string {
+  return MODULE_INTERFACE_EXTENSIONS.map(
+    () => `LOWER(${alias}.path) LIKE ?`,
+  ).join(' OR ');
+}
+
+/**
+ * 模块接口 SQL 条件的参数。
+ * Parameters for the module-interface predicate.
+ *
+ * @returns LIKE 模式数组 / LIKE patterns.
+ */
+function moduleInterfaceParams(): string[] {
+  return MODULE_INTERFACE_EXTENSIONS.map((extension) => `%${extension}`);
+}
 
 /**
  * 删除数据库主文件与 WAL/SHM 附属文件。
@@ -1083,6 +1123,110 @@ export class SqliteStore {
        LIMIT ?`,
       [clampLimit(limit)],
     ).map(mapFileRow);
+  }
+
+  /**
+   * 未解析 import 的模块数。
+   * Number of unresolved imported modules.
+   *
+   * @returns 不同模块名数量 / Number of distinct module names.
+   */
+  unresolvedImportCount(): number {
+    const row = this.queryOne(
+      `SELECT COUNT(DISTINCT i.module_name) AS count
+       FROM file_imports i
+       WHERE ${UNRESOLVED_IMPORT_PREDICATE}`,
+    );
+    return Number(row?.count ?? 0);
+  }
+
+  /**
+   * 未解析 import 汇总。
+   * Summarize imports whose modules are absent.
+   *
+   * @param limit 最大模块数 / Maximum number of modules.
+   * @returns 按引用文件数与模块名排序 / Sorted by importer count, then name.
+   */
+  listUnresolvedImports(limit = 50): UnresolvedImportSummary[] {
+    return this.queryAll(
+      `SELECT i.module_name AS name, COUNT(DISTINCT i.file_id) AS importers
+       FROM file_imports i
+       WHERE ${UNRESOLVED_IMPORT_PREDICATE}
+       GROUP BY i.module_name
+       ORDER BY importers DESC, i.module_name ASC
+       LIMIT ?`,
+      [clampLimit(limit)],
+    ).map((row) => ({
+      name: String(row.name ?? ''),
+      importers: Number(row.importers ?? 0),
+    }));
+  }
+
+  /**
+   * 重复模块接口的模块数。
+   * Number of module names with multiple interface files.
+   *
+   * @returns 重复模块名数量 / Number of duplicate module names.
+   */
+  duplicateModuleInterfaceCount(): number {
+    const row = this.queryOne(
+      `SELECT COUNT(*) AS count
+       FROM (
+         SELECT f.module_name
+         FROM files f
+         WHERE f.module_name <> '' AND (${moduleInterfacePredicate('f')})
+         GROUP BY f.module_name
+         HAVING COUNT(*) > 1
+       )`,
+      moduleInterfaceParams(),
+    );
+    return Number(row?.count ?? 0);
+  }
+
+  /**
+   * 重复模块接口分组。
+   * Duplicate module-interface groups.
+   *
+   * 只统计 `.cppm/.ixx/.mpp/.ccm/.cxxm`；同模块名的 `.cpp` 实现单元不算重复。
+   * Only interface extensions count; implementation units are ignored.
+   *
+   * @param limit 最大模块数 / Maximum number of module names.
+   * @returns 按模块名排序、文件按路径排序 / Grouped by name, files sorted by path.
+   */
+  listDuplicateModuleInterfaces(limit = 50): DuplicateModuleInterface[] {
+    const names = this.queryAll(
+      `SELECT f.module_name AS name
+       FROM files f
+       WHERE f.module_name <> '' AND (${moduleInterfacePredicate('f')})
+       GROUP BY f.module_name
+       HAVING COUNT(*) > 1
+       ORDER BY f.module_name ASC
+       LIMIT ?`,
+      [...moduleInterfaceParams(), clampLimit(limit)],
+    ).map((row) => String(row.name ?? ''));
+    if (names.length === 0) {
+      return [];
+    }
+    const placeholders = names.map(() => '?').join(',');
+    const rows = this.queryAll(
+      `SELECT id, uri, path, mtime_ms AS mtimeMs, size, module_name AS moduleName,
+              symbol_count AS symbolCount, parse_errors AS parseErrors, indexed_at AS indexedAt
+       FROM files f
+       WHERE f.module_name IN (${placeholders}) AND (${moduleInterfacePredicate('f')})
+       ORDER BY f.module_name ASC, f.path ASC`,
+      [...names, ...moduleInterfaceParams()],
+    ).map(mapFileRow);
+
+    const grouped = new Map<string, FileRecord[]>();
+    for (const row of rows) {
+      const files = grouped.get(row.moduleName);
+      if (files) {
+        files.push(row);
+      } else {
+        grouped.set(row.moduleName, [row]);
+      }
+    }
+    return names.map((name) => ({ name, files: grouped.get(name) ?? [] }));
   }
 
   /**

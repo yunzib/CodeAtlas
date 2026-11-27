@@ -681,6 +681,65 @@ describe('SqliteStore search', () => {
     expect(store.databaseFilePath()).toBeUndefined();
   });
 
+  it('summarizes unresolved imports with deduplicated importer counts', () => {
+    const appUri = 'file:///app.cppm';
+    store.upsertFile(makeMeta(appUri, [], { moduleName: 'app' }), []);
+    store.upsertFile(
+      makeMeta('file:///a.cpp', [], {
+        imports: ['missing.one', 'missing.one', 'std', 'std.core', 'pkg:part', 'app'],
+      }),
+      [],
+    );
+    store.upsertFile(
+      makeMeta('file:///b.cpp', [], { imports: ['missing.one', 'missing.two'] }),
+      [],
+    );
+    store.upsertFile(
+      makeMeta('file:///c.cpp', [], { imports: ['missing.three', 'missing.four'] }),
+      [],
+    );
+
+    expect(store.unresolvedImportCount()).toBe(4);
+    expect(store.listUnresolvedImports(10)).toEqual([
+      { name: 'missing.one', importers: 2 },
+      { name: 'missing.four', importers: 1 },
+      { name: 'missing.three', importers: 1 },
+      { name: 'missing.two', importers: 1 },
+    ]);
+    expect(store.listUnresolvedImports(2).map((item) => item.name)).toEqual([
+      'missing.one',
+      'missing.four',
+    ]);
+  });
+
+  it('finds duplicate module interfaces but ignores implementation units', () => {
+    store.upsertFile(
+      makeMeta('file:///project/src/dup_a.cppm', [], { moduleName: 'dup.demo' }),
+      [],
+    );
+    store.upsertFile(
+      makeMeta('file:///project/src/dup_b.ixx', [], { moduleName: 'dup.demo' }),
+      [],
+    );
+    store.upsertFile(
+      makeMeta('file:///project/src/dup.cpp', [], { moduleName: 'dup.demo' }),
+      [],
+    );
+    store.upsertFile(
+      makeMeta('file:///project/src/single.cppm', [], { moduleName: 'single.demo' }),
+      [],
+    );
+
+    expect(store.duplicateModuleInterfaceCount()).toBe(1);
+    const groups = store.listDuplicateModuleInterfaces(10);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.name).toBe('dup.demo');
+    expect(groups[0]?.files.map((file) => file.path)).toEqual([
+      'project/src/dup_a.cppm',
+      'project/src/dup_b.ixx',
+    ]);
+  });
+
   it('falls back to sql.js when forced', async () => {
     const previous = process.env.CODEATLAS_SQL_BACKEND;
     process.env.CODEATLAS_SQL_BACKEND = 'sqljs';

@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.34）
+## 当前状态（0.1.35）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -23,11 +23,11 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 搜索：Webview 支持种类/模块/目录过滤（SQL 内完成）、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关；Ctrl/Cmd+T 传活动编辑器上下文；引用 includer 按路径稳定排序；侧边栏补上 dts 种类。
 - 目录文本搜索：`CodeAtlas: Search Text in Folder` 使用独立 `textSearchWorker`，按字面量扫描 C/C++/DTS 内容，支持大小写/整词、上下文、取消与结果跳转；不读 SQLite，索引关闭时可用。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
-- 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
+- 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关、可调严重级别；健康度汇总解析错误文件、未解析 import 与重复模块接口（只写 Output/QuickPick，不刷 Problems）。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：24 个测试文件、196 个测试；`acceptance:stage1..6` 全绿。
+- 测试基线：24 个测试文件、201 个测试；`acceptance:stage1..6` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -53,7 +53,7 @@ npm run acceptance:stage1  # 打包后 Worker：索引/搜索/跳转/方言遮�
 npm run acceptance:stage2  # 语法分析与单文件模式
 npm run acceptance:stage3  # L1 配置与搜索响应
 npm run acceptance:stage4  # 模块导出/import 图与 C++26
-npm run acceptance:stage5  # 诊断规则、开关、上限与未索引文件
+npm run acceptance:stage5  # 诊断规则、开关/严重级别、工作区汇总与未索引文件
 npm run acceptance:stage6  # 独立目录文本搜索 Worker
 npm run build              # esbuild 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack，只保留最新
@@ -154,7 +154,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 | 语义高亮 | 语法分类，含 C++26 | 与 clangd 可能重叠，暂无开关 |
 | 折叠 | 函数/类/命名空间/预处理/注释/requires | 语法级 |
 | 大纲 | 索引中的函数/类/字段 | 无局部变量；依赖保存后的索引 |
-| 诊断 | L1 实时语法 + L2 保存后索引一致性 | 不是编译诊断；L2 不检查未保存内容；规则可关闭 |
+| 诊断 | L1 实时语法 + L2 保存后索引一致性 | 不是编译诊断；L2 不检查未保存内容；规则可关闭/调级 |
 
 高亮/折叠/L1 诊断解析当前文档（含未保存内容）；补全/悬停/定义/大纲依赖索引；L2 诊断只使用已保存文件与索引。
 
@@ -168,8 +168,9 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
   - `unindexed-file`（Information）：`getFile(uri)` 为空；排除目录跳过；
   - `unresolved-include`（Warning）：只查双引号 include 的候选路径 + 索引路径后缀；尖括号系统头默认不报；不做工作区扫描、不后台补索引；
   - `unresolved-import`（Information）：只查 `hasModule()`；跳过 `std`、header unit、`:part`。
-- 设置：`codeatlas.diagnostics.enabled` / `maxPerFile` / `rules`；`enabled=false` 同时关闭 L1+L2 并清空 collection；`exclude` 命中的文件不产生任何诊断。
-- 新增规则：在 `rules/` 加纯函数、在 registry 注册、在 package.json 加默认开关、在 `test/diagnostics.test.ts` 补 fixture；首期只支持 file scope，工作区级规则进健康度/命令而不是逐条 Problems。
+- 设置：`codeatlas.diagnostics.enabled` / `maxPerFile` / `rules` / `severity`；`enabled=false` 同时关闭 L1+L2 并清空 collection；`exclude` 命中的文件不产生任何诊断。`severity` 在 `normalizeDiagnosticsConfig` 中合并默认值并校验，registry 在规则返回后覆盖 issue 级别；未知规则/非法值忽略。
+- 工作区汇总（0.1.35）：`WorkspaceDiagnosticsReport` + `IndexerService.workspaceDiagnostics()`；Store 查询 `parseErrorFiles`、`listUnresolvedImports`（跳过 `std`、分区、已存在模块，按引用文件数排序）、`listDuplicateModuleInterfaces`（只统计 `.cppm/.ixx/.mpp/.ccm/.cxxm`，同模块名 `.cpp` 不算）。列表上限 200/50/50，计数完整。Worker RPC `workspaceDiagnostics`；`CodeAtlas: Show Workspace Diagnostics` 写 Output + QuickPick 跳转，健康度只显示计数。
+- 新增规则：在 `rules/` 加纯函数、在 registry 注册、在 package.json 加默认开关与默认级别、在 `test/diagnostics.test.ts` 补 fixture；首期只支持 file scope，工作区级规则进健康度/命令而不是逐条 Problems。
 - 禁止：`listFiles()`、全量符号、为诊断触发后台索引、调用 clangd/clang-tidy。
 
 ## 方言遮罩（0.1.26）
@@ -202,7 +203,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `defines`：只做条件分支排序，不做活跃分支判断。
 - `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。
 - `parseWorkersThread`：默认 1；按 `floor(CPU/2)` 与内存一半夹紧；每 Worker 约 80–150 MB，4 GB 机器建议保持 1。
-- `diagnostics.enabled` / `maxPerFile` / `rules`：L1+L2 总开关、每文件上限（1–500）与逐规则开关；修改只重跑可见文档，不触发 reindex/Worker 重启。
+- `diagnostics.enabled` / `maxPerFile` / `rules` / `severity`：L1+L2 总开关、每文件上限（1–500）、逐规则开关与严重级别；修改只重跑可见文档，不触发 reindex/Worker 重启。
 - `dialect`：`auto`（默认）按文件识别内核/U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭预设。非法值回落到 `auto`。
 - `arch`：目标架构名，只影响 include 解析与路径排序；留空并从路径推断不出时不做架构偏好。修改只需 `updateConfig`，不触发 reindex。
 - `transparentMacros`：用户追加的透明宏，`name` 只遮宏名、`name(...)` 连同括号参数；与预设合并，对所有文件生效。改动后需要重建索引（解析池按配置键重建）。
@@ -320,3 +321,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：新增 Git 操作规范：没有用户当次明确许可，禁止 push、远端 tag、PR 与 release；一次授权只对当次有效。
 - 2026-11-27：0.1.33 搜索/查找体验：`SearchOptions` 过滤/offset、`searchPage` 稳定分页、`listModules` 模块筛选、Webview 种类/模块/目录过滤与分组、每页 200 条 Load More、当前文件/scope 开关、Ctrl/Cmd+T 当前文件优先、引用 includer 路径排序、dts 侧边栏种类修复；测试基线 23/189；不升 schema。
 - 2026-11-27：0.1.34 目录文本搜索：独立 textSearchWorker + Webview，C/C++/DTS 字面量单行扫描、大小写/整词、上下文、取消、20000 文件/1000 命中上限；抽取 sourceText 守卫；不读 SQLite、不改 schema，索引关闭可用；新增 acceptance:stage6。
+- 2026-11-27：0.1.35 工作区诊断：Store 汇总未解析 import/重复模块接口，`workspaceDiagnostics` RPC + `CodeAtlas: Show Workspace Diagnostics` Output/QuickPick 跳转，健康度显示计数；规则严重级别可配置；不做未解析 include 聚合、错误行分布、Quick Fix 与 L3 lint；测试基线 24/201；不升 schema。

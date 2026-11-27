@@ -325,6 +325,11 @@ const rpc = serveWorkerRpc({
     return service?.health();
   },
 
+  async workspaceDiagnostics() {
+    await ready;
+    return service?.workspaceDiagnostics();
+  },
+
   async flush() {
     await ready;
     await service?.flush();

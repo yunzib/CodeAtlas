@@ -65,7 +65,12 @@ export async function runFileDiagnostics(
       continue;
     }
     try {
-      issues.push(...(await rule.run(context)));
+      const produced = await rule.run(context);
+      // 配置覆盖必须作用在规则结果上；规则内部仍保留自己的默认级别。
+      const severity = context.config.severity[rule.id];
+      issues.push(
+        ...produced.map((issue) => (severity ? { ...issue, severity } : issue)),
+      );
     } catch {
       // 单条规则失败不能让整个诊断请求失败；忽略该规则即可。
     }

@@ -1089,3 +1089,39 @@ npm run package
 - 新增 `scripts/acceptance-stage6.mjs`：独立 Worker 的命中位置、exclude、二进制、整词、大小写、上限与 progress 事件。
 - `npm run check`：24 个测试文件、196 个测试通过；`acceptance:stage6` 通过。
 - 边界：仅 UTF-8、仅 C/C++/DTS、字面量单行；不解析 `.gitignore`/`search.exclude`；Webview UI 仍需真实 VS Code 手工验收。
+
+## 34. 0.1.35：工作区诊断汇总与严重级别
+
+### 34.1 需求与边界
+
+- 现有诊断只覆盖打开/保存的文件，缺少工作区级视图：解析失败文件、未解析 import、重复模块接口只能逐文件查看。
+- 规则只能开关，不能按规则调整 Error/Warning/Information。
+- 本批只做“汇总 + 列表跳转 + 严重级别”，不实现 Quick Fix、未使用 include、include 环、错误行分布与 L3 lint。
+- 不聚合未解析 include：仍由 L2 规则逐文件检查，避免命令触发全工作区 include 磁盘解析。
+- 不改 schema，复用 `files.parse_errors`、`files.module_name` 与 `file_imports`。
+
+### 34.2 实现
+
+- `src/core/modules.ts` 统一导出 `MODULE_INTERFACE_EXTENSIONS` 与 `MODULE_INTERFACE_PATTERN`，`indexer.ts`、`definitions.ts`、`store.ts` 共用，避免 SQL 与正则漂移。
+- `src/core/types.ts` 新增 `UnresolvedImportSummary`、`DuplicateModuleInterface`、`WorkspaceDiagnosticsReport`。
+- `SqliteStore` 新增：
+  - `unresolvedImportCount()` / `listUnresolvedImports(limit)`：跳过空名、`std`、`std.*` 与模块分区，只统计索引中不存在的模块；按引用文件数降序、模块名升序。
+  - `duplicateModuleInterfaceCount()` / `listDuplicateModuleInterfaces(limit)`：只统计 `.cppm/.ixx/.mpp/.ccm/.cxxm`，按模块名分组后取文件；`.cpp` 实现单元不计入。
+- `IndexerService.workspaceDiagnostics()`：解析错误文件上限 200、未解析 import 与重复接口各 50；总数完整，任一列表截断时置 `truncated`。
+- Worker 新增 `workspaceDiagnostics` RPC；`IndexController` 暴露同名方法。
+- 新增 `src/extension/workspaceDiagnostics.ts`：
+  - 报告写入 `CodeAtlas C++` Output；
+  - QuickPick 列出解析错误文件（错误数）和重复接口文件（模块名），选中打开；
+  - 未解析 import 只写 Output，不写入 Problems。
+- `CodeAtlas: Show Index Health` 增加未解析 import 与重复模块计数，动作可打开完整报告；新增 `CodeAtlas: Show Workspace Diagnostics` 命令。
+- 严重级别：`DEFAULT_DIAGNOSTIC_SEVERITIES` + `DiagnosticsConfig.severity`；`normalizeDiagnosticsConfig` 校验并补默认值，registry 在规则返回后覆盖 issue 级别；`readDiagnosticsConfig` 改为复用同一归一化。
+- `package.json` 新增 `codeatlas.diagnostics.severity` 设置（每规则 enum）。
+
+### 34.3 验证
+
+- `test/store.test.ts` 增加未解析 import 与重复接口查询用例（去重计数、std/分区/已存在模块排除、实现文件排除、路径排序）。
+- `test/diagnostics.test.ts` 增加严重级别覆盖与非法值归一化用例。
+- `test/indexer.test.ts` 增加独立工作区的 `workspaceDiagnostics()` 集成用例。
+- `scripts/acceptance-stage5.mjs` 增加解析错误文件、未解析 import、重复接口、截断与严重级别断言。
+- `npm run check`：24 个测试文件、201 个测试通过；`acceptance:stage5` 通过。
+- 限制：列表有上限；不计算错误行分布；工作区级问题不进 Problems；重复模块只按接口扩展名判断，不分析 C++ 模块语义。

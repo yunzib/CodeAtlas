@@ -12,6 +12,15 @@
  * - 不处理宏生成的 import。
  */
 
+/** 模块接口文件扩展名列表；SQL 与正则共用同一来源 / Module interface extensions shared by SQL and regex. */
+export const MODULE_INTERFACE_EXTENSIONS = ['.cppm', '.ixx', '.mpp', '.ccm', '.cxxm'] as const;
+
+/** 模块接口文件匹配 / Module interface file pattern. */
+export const MODULE_INTERFACE_PATTERN = new RegExp(
+  `\\.(?:${MODULE_INTERFACE_EXTENSIONS.map((extension) => extension.slice(1)).join('|')})$`,
+  'i',
+);
+
 /** import 声明匹配；忽略 header import（`import <string>;`）/ Ignore header imports. */
 const IMPORT_PATTERN =
   /^\s*(?:export\s+)?import\s+(?:<[^>]+>|([A-Za-z_][\w.]*(?:::[A-Za-z_]\w*)*(?::[A-Za-z_]\w*)?))\s*;/gm;

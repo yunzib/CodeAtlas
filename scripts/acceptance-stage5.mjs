@@ -135,6 +135,10 @@ try {
   const moduleImplPath = path.join(workspace, 'demo.cppm');
   const headerPath = path.join(workspace, 'ok.h');
   const newPath = path.join(workspace, 'new.cpp');
+  const brokenPath = path.join(workspace, 'broken.cpp');
+  const duplicateAPath = path.join(workspace, 'duplicate_a.cppm');
+  const duplicateBPath = path.join(workspace, 'duplicate_b.ixx');
+  const duplicateImplPath = path.join(workspace, 'duplicate_impl.cpp');
 
   await fs.writeFile(headerPath, 'int ok_header;\n');
   await fs.writeFile(mainPath, '#include "ok.h"\n#include "missing.h"\n\nint main() { return 0; }\n');
@@ -143,6 +147,10 @@ try {
     modulePath,
     'export module app;\nimport demo;\nimport missing.module;\nimport another.missing;\n',
   );
+  await fs.writeFile(brokenPath, 'int broken( {\n');
+  await fs.writeFile(duplicateAPath, 'export module duplicate.demo;\nexport int one();\n');
+  await fs.writeFile(duplicateBPath, 'export module duplicate.demo;\nexport int two();\n');
+  await fs.writeFile(duplicateImplPath, 'module duplicate.demo;\nint three() { return 3; }\n');
 
   await client.request('init', {
     folders: [workspace],
@@ -158,6 +166,54 @@ try {
   });
   await client.request('startFullIndex');
   await client.ready;
+
+  const report = await client.request('workspaceDiagnostics');
+  assert(report.parseErrorFileCount >= 1, 'broken.cpp should be counted as a parse-error file');
+  assert(
+    report.parseErrorFiles.some((file) => file.path.endsWith('broken.cpp')),
+    'broken.cpp should appear in the parse-error list',
+  );
+  assert(report.unresolvedImportCount === 2, 'two missing project modules should be unresolved');
+  assert(
+    report.unresolvedImports.some(
+      (item) => item.name === 'missing.module' && item.importers === 1,
+    ),
+    'missing.module should be summarized with its importer count',
+  );
+  assert(
+    !report.unresolvedImports.some(
+      (item) => item.name === 'std' || item.name === 'demo' || item.name.includes(':'),
+    ),
+    'std, indexed modules, and partitions must not be reported',
+  );
+  assert(
+    report.duplicateModuleInterfaceCount === 1,
+    'two duplicate interface files should produce one duplicate-module group',
+  );
+  assert(
+    report.duplicateModuleInterfaces[0]?.files.length === 2,
+    'the duplicate group should contain only the interface files',
+  );
+  assert(
+    report.duplicateModuleInterfaces[0]?.files.every(
+      (file) => !file.path.endsWith('duplicate_impl.cpp'),
+    ),
+    'implementation units must not count as duplicate interfaces',
+  );
+  assert(report.truncated === false, 'small acceptance workspace must not be truncated');
+
+  const brokenText = await fs.readFile(brokenPath, 'utf8');
+  const overridden = await client.request('diagnostics', {
+    path: brokenPath,
+    text: brokenText,
+    version: 1,
+    config: diagnosticsConfig({ severity: { 'syntax-error': 'info' } }),
+    includeIndexRules: false,
+  });
+  assert(
+    overridden.some((issue) => issue.code === 'syntax-error' && issue.severity === 'info'),
+    'severity override should turn syntax errors into information',
+  );
 
   const mainText = await fs.readFile(mainPath, 'utf8');
   const mainIssues = await client.request('diagnostics', {
@@ -249,7 +305,13 @@ try {
 
   console.log('[acceptance5] include:', mainIssues.map((issue) => issue.code).join(', '));
   console.log('[acceptance5] import:', moduleIssues.map((issue) => issue.code).join(', '));
-  console.log('[acceptance5] PASS: diagnostics RPC, rules, switches, and caps');
+  console.log(
+    '[acceptance5] workspace:',
+    `${report.parseErrorFileCount} parse errors,`,
+    `${report.unresolvedImportCount} unresolved imports,`,
+    `${report.duplicateModuleInterfaceCount} duplicate modules`,
+  );
+  console.log('[acceptance5] PASS: diagnostics RPC, rules, switches, caps, and workspace report');
 } finally {
   await client.terminate();
   await fs.rm(workspace, { recursive: true, force: true });

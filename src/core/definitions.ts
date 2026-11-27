@@ -12,10 +12,8 @@
  * - 不做类型推导或重载解析。
  */
 
+import { MODULE_INTERFACE_PATTERN } from './modules';
 import type { SymbolRecord, SymbolRole } from './types';
-
-/** 模块接口文件扩展名 / Module interface extensions. */
-const MODULE_INTERFACE_PATTERN = /\.(cppm|ixx|mpp|ccm|cxxm)$/i;
 
 /** 类型类符号；点击其定义时不应跳到前向声明 / Type-like kinds. */
 const TYPE_KINDS = new Set<SymbolRecord['kind']>([

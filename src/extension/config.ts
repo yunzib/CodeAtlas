@@ -5,7 +5,7 @@
  * 职责 / Responsibilities:
  * - 读取 codeatlas.* 设置并提供默认值。
  * - 判断索引是否启用。
- * - 读取诊断开关、每文件上限与规则表。
+ * - 读取诊断开关、每文件上限、规则表与严重级别。
  * 边界 / Boundaries:
  * - 不启动 Worker，不包含索引逻辑。
  */
@@ -13,11 +13,10 @@
 import { readFileSync } from 'node:fs';
 import * as vscode from 'vscode';
 import {
-  DEFAULT_DIAGNOSTIC_RULES,
   DEFAULT_MAX_DIAGNOSTICS_PER_FILE,
-  MAX_DIAGNOSTICS_PER_FILE,
+  normalizeDiagnosticsConfig,
 } from '../core/diagnostics/types';
-import type { DiagnosticsConfig } from '../core/diagnostics/types';
+import type { DiagnosticSeverity, DiagnosticsConfig } from '../core/diagnostics/types';
 import { normalizeDialectMode } from '../core/dialect/presets';
 import type { ProjectConfig } from '../core/projectConfig';
 import {
@@ -168,27 +167,19 @@ export function isIndexEnabled(): boolean {
  */
 export function readDiagnosticsConfig(): DiagnosticsConfig {
   const configuration = vscode.workspace.getConfiguration('codeatlas');
-  const rawMax = configuration.get<number>(
-    'diagnostics.maxPerFile',
-    DEFAULT_MAX_DIAGNOSTICS_PER_FILE,
-  );
-  const maxPerFile = Number.isFinite(rawMax)
-    ? Math.max(1, Math.min(MAX_DIAGNOSTICS_PER_FILE, Math.floor(rawMax)))
-    : DEFAULT_MAX_DIAGNOSTICS_PER_FILE;
-  const rules: Record<string, boolean> = { ...DEFAULT_DIAGNOSTIC_RULES };
-  const configured = configuration.get<Record<string, boolean>>('diagnostics.rules', {});
-  if (configured && typeof configured === 'object') {
-    for (const [id, enabled] of Object.entries(configured)) {
-      if (typeof enabled === 'boolean' && id in rules) {
-        rules[id] = enabled;
-      }
-    }
-  }
-  return {
+  // 复用 core 的归一化，避免扩展层与 Worker 对脏配置产生不同结果。
+  return normalizeDiagnosticsConfig({
     enabled: configuration.get<boolean>('diagnostics.enabled', true),
-    maxPerFile,
-    rules,
-  };
+    maxPerFile: configuration.get<number>(
+      'diagnostics.maxPerFile',
+      DEFAULT_MAX_DIAGNOSTICS_PER_FILE,
+    ),
+    rules: configuration.get<Record<string, boolean>>('diagnostics.rules', {}),
+    severity: configuration.get<Record<string, DiagnosticSeverity>>(
+      'diagnostics.severity',
+      {},
+    ),
+  });
 }
 
 /**

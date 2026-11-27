@@ -466,3 +466,54 @@ describe('IndexerService paged search', () => {
     }
   });
 });
+
+describe('IndexerService workspace diagnostics', () => {
+  it('summarizes parse errors, unresolved imports, and duplicate interfaces', async () => {
+    const ws = await createTempDir('codeatlas-workspace-diag-');
+    await fs.writeFile(path.join(ws, 'broken.cpp'), 'int broken( {\n');
+    await fs.writeFile(path.join(ws, 'app.cppm'), 'export module app;\nimport missing.module;\n');
+    await fs.writeFile(path.join(ws, 'dup1.cppm'), 'export module dup.demo;\nexport int one();\n');
+    await fs.writeFile(path.join(ws, 'dup2.ixx'), 'export module dup.demo;\nexport int two();\n');
+    await fs.writeFile(
+      path.join(ws, 'impl.cpp'),
+      'module dup.demo;\nint three() { return 3; }\n',
+    );
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: {
+        exclude: [],
+        maxFileSizeKB: 1024,
+        includePaths: [],
+        defines: [],
+        maxCandidates: 100,
+        parseWorkersThread: 1,
+      },
+    });
+    try {
+      await service.init();
+      await service.startFullIndex();
+
+      const report = service.workspaceDiagnostics();
+      expect(report.parseErrorFileCount).toBe(1);
+      expect(report.parseErrorFiles.map((file) => path.basename(file.path))).toEqual([
+        'broken.cpp',
+      ]);
+      expect(report.unresolvedImportCount).toBe(1);
+      expect(report.unresolvedImports).toEqual([
+        { name: 'missing.module', importers: 1 },
+      ]);
+      expect(report.duplicateModuleInterfaceCount).toBe(1);
+      expect(report.duplicateModuleInterfaces).toHaveLength(1);
+      expect(report.duplicateModuleInterfaces[0]?.name).toBe('dup.demo');
+      expect(
+        report.duplicateModuleInterfaces[0]?.files.map((file) => path.basename(file.path)),
+      ).toEqual(['dup1.cppm', 'dup2.ixx']);
+      expect(report.truncated).toBe(false);
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+});
