@@ -13,18 +13,26 @@
 import { describe, expect, it } from 'vitest';
 import { headerUnitImportAt, includeDirectiveAt, moduleDirectiveAt } from '../src/core/directives';
 
+/** 目标名在行内的起止列 / Start and end columns of a target on its line. */
+function span(line: string, name: string): { start: number; end: number } {
+  const start = line.indexOf(name);
+  return { start, end: start + name.length };
+}
+
 describe('includeDirectiveAt', () => {
   it('finds quoted and angle includes under the cursor', () => {
     const quoted = '#include "quickjs.h"';
     expect(includeDirectiveAt(quoted, quoted.indexOf('quickjs'))).toEqual({
       name: 'quickjs.h',
       quoted: true,
+      ...span(quoted, 'quickjs.h'),
     });
 
     const angle = '# include <kernel/sched.h>';
     expect(includeDirectiveAt(angle, angle.indexOf('kernel'))).toEqual({
       name: 'kernel/sched.h',
       quoted: false,
+      ...span(angle, 'kernel/sched.h'),
     });
   });
 
@@ -42,10 +50,12 @@ describe('moduleDirectiveAt', () => {
     expect(moduleDirectiveAt(line, line.indexOf('kwik'))).toEqual({
       name: 'kwik.core.types',
       kind: 'import',
+      ...span(line, 'kwik.core.types'),
     });
     expect(moduleDirectiveAt(line, line.indexOf('types'))).toEqual({
       name: 'kwik.core.types',
       kind: 'import',
+      ...span(line, 'kwik.core.types'),
     });
   });
 
@@ -54,6 +64,7 @@ describe('moduleDirectiveAt', () => {
     expect(moduleDirectiveAt(declaration, declaration.indexOf('engine'))).toEqual({
       name: 'kwik.engine.js_value',
       kind: 'module',
+      ...span(declaration, 'kwik.engine.js_value'),
     });
     expect(moduleDirectiveAt('module;', 0)).toBeUndefined();
   });
@@ -73,11 +84,13 @@ describe('headerUnitImportAt', () => {
     expect(headerUnitImportAt(angle, angle.indexOf('string'))).toEqual({
       name: 'string',
       quoted: false,
+      ...span(angle, 'string'),
     });
     const quoted = 'import "quickjs.h";';
     expect(headerUnitImportAt(quoted, quoted.indexOf('quickjs'))).toEqual({
       name: 'quickjs.h',
       quoted: true,
+      ...span(quoted, 'quickjs.h'),
     });
     expect(headerUnitImportAt(quoted, 0)).toBeUndefined();
   });

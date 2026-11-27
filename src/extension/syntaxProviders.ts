@@ -1,6 +1,6 @@
 /**
- * @file 语法功能 Provider：悬停、补全、折叠、语义高亮与当前文件大纲。
- * Syntax providers: hover, completion, folding, semantic tokens, and document symbols.
+ * @file 语法功能 Provider：悬停、签名帮助、补全、折叠、语义高亮与当前文件大纲。
+ * Syntax providers: hover, signature help, completion, folding, semantic tokens, and document symbols.
  *
  * 职责 / Responsibilities:
  * - 把语法分析快照映射为 VS Code 的 FoldingRange/SemanticTokens。
@@ -14,13 +14,24 @@
  */
 
 import * as vscode from 'vscode';
+import { findCallContextAt } from '../core/callContext';
+import { parseParameterList } from '../core/declaration';
+import { headerUnitImportAt, includeDirectiveAt, moduleDirectiveAt } from '../core/directives';
 import { moduleScopeAt, parseImportedModules } from '../core/modules';
+import { qualifierBeforeCursor } from '../core/scopes';
 import { emptySyntaxSnapshot } from '../core/syntax';
-import type { SemanticTokenType, SyntaxFeatureInfo, SyntaxSnapshot } from '../core/syntax';
+import type {
+  CallSite,
+  SemanticTokenType,
+  SyntaxFeatureInfo,
+  SyntaxSnapshot,
+} from '../core/syntax';
 import type { SymbolKind, SymbolRecord } from '../core/types';
 import { canonicalFileUri } from '../core/uri';
+import { isSemanticHighlightingEnabled } from './config';
 import { IndexController } from './controller';
-import { toSymbolKind } from './providers';
+import { DeclarationReader } from './declarationReader';
+import { kindsForCursor, toSymbolKind } from './providers';
 
 /** 支持的语言选择器 / Supported language selectors. */
 const LANGUAGES = ['c', 'cpp', 'objective-c', 'objective-cpp'];
@@ -69,6 +80,10 @@ const MAX_SYNTAX_LENGTH = 2 * 1024 * 1024;
 const HOVER_LIMIT = 5;
 const COMPLETION_LIMIT = 100;
 
+/** Signature Help 最多展示的候选与签名长度 / Signature candidates and label cap. */
+const SIGNATURE_LIMIT = 3;
+const SIGNATURE_MAX_LENGTH = 1000;
+
 /** 文档 URI 缓存键；file 文档使用与索引一致的规范 URI / Canonical cache key. */
 function syntaxUri(document: vscode.TextDocument): string {
   return document.uri.scheme === 'file'
@@ -91,6 +106,8 @@ function isDtsPath(filePath: string): boolean {
 export class SyntaxController implements vscode.Disposable {
   private readonly cache = new Map<string, { version: number; promise: Promise<SyntaxSnapshot> }>();
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly declarationReader = new DeclarationReader();
+  private readonly semanticTokensProvider: CodeAtlasSemanticTokensProvider;
 
   /**
    * 创建语法控制器并注册 Provider。
@@ -99,8 +116,18 @@ export class SyntaxController implements vscode.Disposable {
    * @param controller 索引控制器，用于符号查询 / Index controller for symbol lookups.
    */
   constructor(private readonly controller: IndexController) {
+    this.semanticTokensProvider = new CodeAtlasSemanticTokensProvider(this);
     this.disposables.push(
-      vscode.languages.registerHoverProvider(SYNTAX_SELECTOR, new CodeAtlasHoverProvider(controller, this)),
+      vscode.languages.registerHoverProvider(
+        SYNTAX_SELECTOR,
+        new CodeAtlasHoverProvider(controller, this, this.declarationReader),
+      ),
+      vscode.languages.registerSignatureHelpProvider(
+        SELECTOR,
+        new CodeAtlasSignatureHelpProvider(controller, this, this.declarationReader),
+        '(',
+        ',',
+      ),
       vscode.languages.registerCompletionItemProvider(
         SELECTOR,
         new CodeAtlasCompletionProvider(controller),
@@ -113,9 +140,15 @@ export class SyntaxController implements vscode.Disposable {
       vscode.languages.registerFoldingRangeProvider(SYNTAX_SELECTOR, new CodeAtlasFoldingProvider(this)),
       vscode.languages.registerDocumentSemanticTokensProvider(
         SYNTAX_SELECTOR,
-        new CodeAtlasSemanticTokensProvider(this),
+        this.semanticTokensProvider,
         LEGEND,
       ),
+      this.semanticTokensProvider,
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration('codeatlas.syntax.semanticHighlighting')) {
+          this.semanticTokensProvider.refresh();
+        }
+      }),
       // 诊断已迁移到 DiagnosticsController；这里只负责释放每版本文档的语法快照缓存。
       vscode.workspace.onDidCloseTextDocument((document) => {
         this.cache.delete(syntaxUri(document));
@@ -173,26 +206,56 @@ export class SyntaxController implements vscode.Disposable {
   }
 }
 
-/** 悬停：展示符号签名、限定名与位置 / Hover with signature, qualified name, and location. */
+/** 悬停：展示完整声明、文档注释、限定名与位置 / Hover with declarations, docs, and locations. */
 class CodeAtlasHoverProvider implements vscode.HoverProvider {
   constructor(
     private readonly controller: IndexController,
     private readonly syntax: SyntaxController,
+    private readonly reader: DeclarationReader,
   ) {}
 
   async provideHover(
     document: vscode.TextDocument,
     position: vscode.Position,
   ): Promise<vscode.Hover | undefined> {
+    const lineText = document.lineAt(position.line).text;
+    const include = includeDirectiveAt(lineText, position.character);
+    if (include) {
+      return this.hoverInclude(document, include, position.line, false);
+    }
+    const headerUnit = headerUnitImportAt(lineText, position.character);
+    if (headerUnit) {
+      return this.hoverInclude(document, headerUnit, position.line, true);
+    }
+    const directive = moduleDirectiveAt(lineText, position.character);
+    if (directive) {
+      return this.hoverModule(document, directive, position.line);
+    }
+
     const wordRange = document.getWordRangeAtPosition(position, /[~A-Za-z_][A-Za-z0-9_]*/);
     if (!wordRange) {
       return undefined;
     }
     const word = document.getText(wordRange);
-    const records = await this.controller.findDefinitions(word, document.uri, position.line);
+    const snapshot = await this.syntax.analyze(document);
+    const kinds = kindsForCursor(snapshot, position, isDtsPath(document.uri.fsPath));
+    if (kinds && kinds.length === 0) {
+      return undefined;
+    }
+    const linePrefix = lineText.slice(0, wordRange.start.character);
+    const scope = qualifierBeforeCursor(linePrefix) ?? undefined;
+    const records = dedupeSymbols(
+      await this.controller.findDefinitions(
+        word,
+        document.uri,
+        position.line,
+        scope,
+        kinds,
+      ),
+      HOVER_LIMIT,
+    );
     if (records.length === 0) {
       // 无符号命中时回退到 C++20/26 语法特性说明（contract/reflection/module 等）。
-      const snapshot = await this.syntax.analyze(document);
       const feature = snapshot.features.find((item) => containsPosition(item, position));
       if (!feature) {
         return undefined;
@@ -210,19 +273,241 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
     }
 
     const markdown = new vscode.MarkdownString();
-    for (const record of records.slice(0, HOVER_LIMIT)) {
+    for (const record of records) {
+      // DTS 是行级符号，不适用 C/C++ 声明解析。
+      const info =
+        record.kind === 'dts_node' || record.kind === 'dts_label'
+          ? undefined
+          : await this.reader.read(record);
       markdown.appendMarkdown(`**${record.kind}** \`${record.qualifiedName}\`\n\n`);
-      if (record.signature) {
-        markdown.appendCodeblock(record.signature, 'cpp');
+      const declaration = info?.text ?? record.signature;
+      if (declaration) {
+        markdown.appendCodeblock(clampText(declaration, 1200), 'cpp');
+      }
+      if (info?.docComment) {
+        markdown.appendMarkdown(`${info.docComment}\n\n`);
+      }
+      const documented = info
+        ? info.parameters.filter(
+            (parameter) => parameter.name && info.parameterDocs[parameter.name],
+          )
+        : [];
+      if (documented.length > 0) {
+        markdown.appendMarkdown('**Parameters**\n\n');
+        for (const parameter of documented) {
+          markdown.appendMarkdown(
+            `- \`${parameter.name}\` — ${info!.parameterDocs[parameter.name]}\n`,
+          );
+        }
+        markdown.appendMarkdown('\n');
+      }
+      if (record.kind === 'macro') {
+        markdown.appendMarkdown('_Macro declaration; not expanded._\n\n');
       }
       const relative = vscode.workspace.asRelativePath(vscode.Uri.parse(record.uri));
-      const condition = record.conditional ? ` _(conditional: \`${record.conditionalExpr}\`)_` : '';
+      const condition = record.conditional
+        ? ` _(conditional: \`${record.conditionalExpr}\`)_`
+        : '';
       markdown.appendMarkdown(`${relative}:${record.line + 1}${condition}\n\n`);
     }
-    if (records.length > HOVER_LIMIT) {
-      markdown.appendMarkdown(`_+${records.length - HOVER_LIMIT} more candidates_\n\n`);
-    }
     return new vscode.Hover(markdown, wordRange);
+  }
+
+  /**
+   * include / header-unit 目标悬停。
+   * Hover for include and header-unit targets.
+   *
+   * @param document 当前文档 / Current document.
+   * @param directive include 指令 / Include directive.
+   * @param line 光标行 / Cursor line.
+   * @param headerUnit 是否 header-unit import / Whether this is a header-unit import.
+   * @returns 悬停内容 / Hover content.
+   */
+  private async hoverInclude(
+    document: vscode.TextDocument,
+    directive: { name: string; quoted: boolean; start: number; end: number },
+    line: number,
+    headerUnit: boolean,
+  ): Promise<vscode.Hover> {
+    const markdown = new vscode.MarkdownString();
+    markdown.appendMarkdown(
+      `**${headerUnit ? 'import header unit' : '#include'}** \`${directive.name}\`\n\n`,
+    );
+    const resolution = await this.controller.resolveIncludeInfo(
+      document,
+      directive.name,
+      directive.quoted,
+    );
+    if (!resolution) {
+      markdown.appendMarkdown('_Index worker is not running._');
+    } else if (!resolution.found || !resolution.location) {
+      markdown.appendMarkdown(
+        '_Not found in configured include paths or index. F12 may still scan quoted includes._',
+      );
+    } else {
+      const relative = vscode.workspace.asRelativePath(
+        vscode.Uri.parse(resolution.location.uri),
+        false,
+      );
+      markdown.appendCodeblock(relative, 'text');
+      markdown.appendMarkdown(`Indexed: ${resolution.indexed ? 'yes' : 'no'}\n\n`);
+    }
+    return new vscode.Hover(
+      markdown,
+      new vscode.Range(line, directive.start, line, directive.end),
+    );
+  }
+
+  /**
+   * import / module 模块名悬停。
+   * Hover for imported or declared module names.
+   *
+   * @param document 当前文档 / Current document.
+   * @param directive 模块指令 / Module directive.
+   * @param line 光标行 / Cursor line.
+   * @returns 悬停内容 / Hover content.
+   */
+  private async hoverModule(
+    document: vscode.TextDocument,
+    directive: { name: string; kind: 'import' | 'module'; start: number; end: number },
+    line: number,
+  ): Promise<vscode.Hover> {
+    const markdown = new vscode.MarkdownString();
+    markdown.appendMarkdown(
+      `**${directive.kind === 'module' ? 'module' : 'import module'}** \`${directive.name}\`\n\n`,
+    );
+    const info = await this.controller.getModuleInfo(directive.name);
+    if (info.files.length > 0) {
+      markdown.appendMarkdown(`Indexed files: ${info.files.length}\n\n`);
+      markdown.appendCodeblock(
+        vscode.workspace.asRelativePath(vscode.Uri.parse(info.files[0]!.uri), false),
+        'text',
+      );
+      if (info.imports.length > 0 || info.exports.length > 0) {
+        markdown.appendMarkdown(
+          `Imports: ${info.imports.length} · Exports: ${info.exports.length}\n\n`,
+        );
+      }
+    } else {
+      const resolution = await this.controller.resolveModuleInfo(document, directive.name);
+      if (!resolution || !resolution.found || !resolution.location) {
+        markdown.appendMarkdown('_Module is not indexed or mapped._');
+      } else {
+        markdown.appendCodeblock(
+          vscode.workspace.asRelativePath(
+            vscode.Uri.parse(resolution.location.uri),
+            false,
+          ),
+          'text',
+        );
+        markdown.appendMarkdown(`Indexed: ${resolution.indexed ? 'yes' : 'no'}\n\n`);
+      }
+    }
+    return new vscode.Hover(
+      markdown,
+      new vscode.Range(line, directive.start, line, directive.end),
+    );
+  }
+}
+
+/**
+ * Signature Help：基于调用点与索引签名展示参数提示。
+ * Signature help built from call sites and indexed declarations.
+ *
+ * 不做重载决议；按索引排序展示最多 3 个候选。
+ * No overload resolution; shows up to three ranked candidates.
+ */
+class CodeAtlasSignatureHelpProvider implements vscode.SignatureHelpProvider {
+  constructor(
+    private readonly controller: IndexController,
+    private readonly syntax: SyntaxController,
+    private readonly reader: DeclarationReader,
+  ) {}
+
+  async provideSignatureHelp(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    token: vscode.CancellationToken,
+    _context: vscode.SignatureHelpContext,
+  ): Promise<vscode.SignatureHelp | undefined> {
+    const snapshot = await this.syntax.analyze(document);
+    const call = findCallAt(snapshot.calls, position);
+    let name: string;
+    let scope: string;
+    let line: number;
+    let activeParameter: number;
+    if (call) {
+      name = call.name;
+      scope = call.scope;
+      line = call.line;
+      activeParameter = argumentIndexAt(call, position);
+    } else {
+      // 输入 `foo(` 的瞬间语法树通常还没有 call_expression；用文本扫描兜底。
+      const textCall = findCallContextAt(document.getText(), document.offsetAt(position));
+      if (!textCall) {
+        return undefined;
+      }
+      name = textCall.name;
+      scope = textCall.scope;
+      line = position.line;
+      activeParameter = textCall.activeParameter;
+    }
+    const records = (
+      await this.controller.findDefinitions(
+        name,
+        document.uri,
+        line,
+        scope || undefined,
+        ['function', 'method'],
+      )
+    ).filter((record) => record.kind === 'function' || record.kind === 'method');
+    if (token.isCancellationRequested) {
+      return undefined;
+    }
+
+    const signatures: vscode.SignatureInformation[] = [];
+    const seen = new Set<string>();
+    for (const record of records.slice(0, SIGNATURE_LIMIT)) {
+      const info = await this.reader.read(record);
+      if (token.isCancellationRequested) {
+        return undefined;
+      }
+      const declaration = info?.text ?? record.signature;
+      if (!declaration) {
+        continue;
+      }
+      const label = signatureLabel(declaration);
+      if (!label || seen.has(label)) {
+        continue;
+      }
+      seen.add(label);
+      const parameters = info?.hasParameterList
+        ? info.parameters
+        : parseParameterList(declaration, record.name).parameters;
+      const signature = new vscode.SignatureInformation(
+        label,
+        info?.docComment ? new vscode.MarkdownString(info.docComment) : undefined,
+      );
+      signature.parameters = parameters.map((parameter) => {
+        const documentation =
+          parameter.name && info?.parameterDocs[parameter.name]
+            ? info.parameterDocs[parameter.name]
+            : undefined;
+        return new vscode.ParameterInformation(parameter.label, documentation);
+      });
+      signatures.push(signature);
+    }
+    if (signatures.length === 0) {
+      return undefined;
+    }
+
+    const help = new vscode.SignatureHelp();
+    help.signatures = signatures;
+    help.activeSignature = 0;
+    const parameterCount = signatures[0]?.parameters.length ?? 0;
+    help.activeParameter =
+      parameterCount > 0 ? Math.min(activeParameter, parameterCount - 1) : 0;
+    return help;
   }
 }
 
@@ -324,10 +609,18 @@ class CodeAtlasFoldingProvider implements vscode.FoldingRangeProvider {
 }
 
 /** 语义高亮：把 Worker 返回的绝对位置编码为 VS Code token / Encode tokens for VS Code. */
-class CodeAtlasSemanticTokensProvider implements vscode.DocumentSemanticTokensProvider {
+class CodeAtlasSemanticTokensProvider
+  implements vscode.DocumentSemanticTokensProvider, vscode.Disposable
+{
+  private readonly changed = new vscode.EventEmitter<void>();
+  readonly onDidChangeSemanticTokens = this.changed.event;
+
   constructor(private readonly syntax: SyntaxController) {}
 
   async provideDocumentSemanticTokens(document: vscode.TextDocument): Promise<vscode.SemanticTokens> {
+    if (!isSemanticHighlightingEnabled()) {
+      return new vscode.SemanticTokens(new Uint32Array());
+    }
     const snapshot = await this.syntax.analyze(document);
     const builder = new vscode.SemanticTokensBuilder(LEGEND);
     for (const token of snapshot.tokens) {
@@ -338,6 +631,16 @@ class CodeAtlasSemanticTokensProvider implements vscode.DocumentSemanticTokensPr
       builder.push(token.line, token.character, token.length, tokenType, 0);
     }
     return builder.build();
+  }
+
+  /** 配置变化后请求 VS Code 重新拉取 token / Request a refresh after a settings change. */
+  refresh(): void {
+    this.changed.fire();
+  }
+
+  /** 释放事件发射器 / Dispose the event emitter. */
+  dispose(): void {
+    this.changed.dispose();
   }
 }
 
@@ -350,6 +653,168 @@ function containsPosition(feature: SyntaxFeatureInfo, position: vscode.Position)
     position.line < feature.endLine ||
     (position.line === feature.endLine && position.character <= feature.endCharacter);
   return afterStart && beforeEnd;
+}
+
+/** 比较两个 0-based 位置 / Compare two 0-based positions. */
+function comparePosition(
+  leftLine: number,
+  leftCharacter: number,
+  rightLine: number,
+  rightCharacter: number,
+): number {
+  return leftLine - rightLine || leftCharacter - rightCharacter;
+}
+
+/**
+ * 找到包含光标的调用点，嵌套时取最小参数范围。
+ * Find the call site containing the cursor, preferring the innermost one.
+ *
+ * @param calls 调用点 / Call sites.
+ * @param position 光标位置 / Cursor position.
+ * @returns 调用点；光标不在参数列表内时 undefined / Call site, or undefined.
+ */
+function findCallAt(calls: readonly CallSite[], position: vscode.Position): CallSite | undefined {
+  let best: CallSite | undefined;
+  for (const call of calls) {
+    if (
+      comparePosition(
+        position.line,
+        position.character,
+        call.argumentsStartLine,
+        call.argumentsStartCharacter,
+      ) < 0 ||
+      comparePosition(
+        position.line,
+        position.character,
+        call.argumentsEndLine,
+        call.argumentsEndCharacter,
+      ) >= 0
+    ) {
+      continue;
+    }
+    if (!best) {
+      best = call;
+      continue;
+    }
+    const start = comparePosition(
+      call.argumentsStartLine,
+      call.argumentsStartCharacter,
+      best.argumentsStartLine,
+      best.argumentsStartCharacter,
+    );
+    const end = comparePosition(
+      call.argumentsEndLine,
+      call.argumentsEndCharacter,
+      best.argumentsEndLine,
+      best.argumentsEndCharacter,
+    );
+    if (start > 0 || (start === 0 && end < 0)) {
+      best = call;
+    }
+  }
+  return best;
+}
+
+/**
+ * 计算光标对应的实参序号。
+ * Compute the active argument index at the cursor.
+ *
+ * @param call 调用点 / Call site.
+ * @param position 光标位置 / Cursor position.
+ * @returns 0-based 实参序号 / 0-based argument index.
+ */
+function argumentIndexAt(call: CallSite, position: vscode.Position): number {
+  for (let index = 0; index < call.arguments.length; index++) {
+    const argument = call.arguments[index]!;
+    const afterStart =
+      comparePosition(
+        position.line,
+        position.character,
+        argument.startLine,
+        argument.startCharacter,
+      ) >= 0;
+    const beforeEnd =
+      comparePosition(
+        position.line,
+        position.character,
+        argument.endLine,
+        argument.endCharacter,
+      ) <= 0;
+    if (afterStart && beforeEnd) {
+      return index;
+    }
+  }
+  let completed = 0;
+  for (const argument of call.arguments) {
+    if (
+      comparePosition(
+        argument.startLine,
+        argument.startCharacter,
+        position.line,
+        position.character,
+      ) < 0
+    ) {
+      completed++;
+    }
+  }
+  return call.arguments.length === 0
+    ? 0
+    : Math.min(completed, call.arguments.length - 1);
+}
+
+/**
+ * 把声明文本压缩成单行签名标签。
+ * Collapse declaration text into a single-line signature label.
+ *
+ * @param text 声明文本 / Declaration text.
+ * @returns 签名标签 / Signature label.
+ */
+function signatureLabel(text: string): string {
+  return text
+    .replace(/\s+/g, ' ')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*\)\s*/g, ')')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/\s*;\s*$/g, '')
+    .trim()
+    .slice(0, SIGNATURE_MAX_LENGTH);
+}
+
+/**
+ * 按位置去重并截取符号候选。
+ * De-duplicate symbols by location and apply a cap.
+ *
+ * @param records 候选 / Candidates.
+ * @param limit 上限 / Maximum count.
+ * @returns 去重后的候选 / De-duplicated candidates.
+ */
+function dedupeSymbols(records: readonly SymbolRecord[], limit: number): SymbolRecord[] {
+  const seen = new Set<string>();
+  const result: SymbolRecord[] = [];
+  for (const record of records) {
+    const key = `${record.uri}#${record.line}:${record.character}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(record);
+    if (result.length >= limit) {
+      break;
+    }
+  }
+  return result;
+}
+
+/**
+ * 截断过长文本。
+ * Clamp overlong text.
+ *
+ * @param text 文本 / Text.
+ * @param max 最大长度 / Maximum length.
+ * @returns 截断后的文本 / Clamped text.
+ */
+function clampText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
 /** 构造补全项 / Build a completion item from a symbol record. */

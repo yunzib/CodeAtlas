@@ -69,6 +69,29 @@ describe('SyntaxService', () => {
     expect(snapshot.diagnostics).toEqual([]);
   });
 
+  it('collects call sites with scopes and top-level arguments', () => {
+    const calls = syntax.analyze(
+      'file:///calls.cpp',
+      [
+        'namespace ns { void target(int a, const char *b); }',
+        'void caller() {',
+        '  ns::target(1, f(2));',
+        '  target(3, /* note */ 4);',
+        '}',
+      ].join('\n'),
+      1,
+    ).calls;
+
+    const targets = calls.filter((call) => call.name === 'target');
+    expect(targets).toHaveLength(2);
+    expect(targets[0]?.scope).toBe('ns');
+    expect(targets[0]?.arguments).toHaveLength(2);
+    // 嵌套调用独立采集，外层实参范围包含内层调用。
+    expect(calls.some((call) => call.name === 'f')).toBe(true);
+    // 注释参数不计数。
+    expect(targets[1]?.arguments).toHaveLength(2);
+  });
+
   it('reports syntax errors for broken source', () => {
     const snapshot = syntax.analyze('file:///broken.cpp', 'struct Broken { int value;', 1);
     expect(snapshot.diagnostics.length).toBeGreaterThan(0);

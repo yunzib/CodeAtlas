@@ -22,11 +22,13 @@ import { canonicalFileUri } from '../core/uri';
 import type {
   FallbackLocation,
   FileRecord,
+  IncludeResolution,
   IndexExistingResult,
   IndexHealth,
   IndexSaveError,
   IndexStatus,
   ModuleInfo,
+  ModuleResolution,
   ModuleSummary,
   SearchOptions,
   SearchPage,
@@ -824,6 +826,30 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
+   * 只读解析 include 目标并报告索引状态。
+   * Resolve an include target without indexing and report its status.
+   *
+   * @param document 当前文档 / Current document.
+   * @param name include 目标原文 / Raw include target.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @returns 解析结果；Worker 未启动时 undefined / Resolution, or undefined.
+   */
+  async resolveIncludeInfo(
+    document: vscode.TextDocument,
+    name: string,
+    quoted: boolean,
+  ): Promise<IncludeResolution | undefined> {
+    if (!this.client || !name.trim()) {
+      return undefined;
+    }
+    return this.client.request<IncludeResolution>('resolveIncludeInfo', {
+      path: document.uri.fsPath,
+      name,
+      quoted,
+    });
+  }
+
+  /**
    * 解析 `import` / `module` 声明中的模块名。
    * Resolve an imported or declared module name.
    *
@@ -839,6 +865,27 @@ export class IndexController implements vscode.Disposable {
       return undefined;
     }
     return this.client.request<SourceLocation | undefined>('resolveModule', {
+      path: document.uri.fsPath,
+      name,
+    });
+  }
+
+  /**
+   * 只读解析模块目标并报告索引状态。
+   * Resolve a module target without indexing and report its status.
+   *
+   * @param document 当前文档 / Current document.
+   * @param name 完整模块名 / Full module name.
+   * @returns 解析结果；Worker 未启动时 undefined / Resolution, or undefined.
+   */
+  async resolveModuleInfo(
+    document: vscode.TextDocument,
+    name: string,
+  ): Promise<ModuleResolution | undefined> {
+    if (!this.client || !name.trim()) {
+      return undefined;
+    }
+    return this.client.request<ModuleResolution>('resolveModuleInfo', {
       path: document.uri.fsPath,
       name,
     });

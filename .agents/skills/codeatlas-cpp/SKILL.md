@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.35）
+## 当前状态（0.1.36）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -22,12 +22,13 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 标准库：`include` 条目可用 `{ path, scan:false }` 只解析不扫描；F12 索引未命中时走 include/import 闭包兜底（默认 2 层，模块 import +1）；`modules` 映射 `std`/`std.compat` 到工具链模块源。
 - 搜索：Webview 支持种类/模块/目录过滤（SQL 内完成）、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关；Ctrl/Cmd+T 传活动编辑器上下文；引用 includer 按路径稳定排序；侧边栏补上 dts 种类。
 - 目录文本搜索：`CodeAtlas: Search Text in Folder` 使用独立 `textSearchWorker`，按字面量扫描 C/C++/DTS 内容，支持大小写/整词、上下文、取消与结果跳转；不读 SQLite，索引关闭时可用。
-- 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
+- 语法：诊断、悬停（完整声明/文档注释/宏声明）、Signature Help、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
+- 提示：`syntax.calls` 提供调用点/实参范围；Signature Help 最多 3 个索引候选，未闭合调用由文本扫描兜底；include/import Hover 只读解析路径与索引状态；`codeatlas.syntax.semanticHighlighting` 可关闭语义高亮。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关、可调严重级别；健康度汇总解析错误文件、未解析 import 与重复模块接口（只写 Output/QuickPick，不刷 Problems）。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
-- 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
+- 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`、`syntax.semanticHighlighting`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：24 个测试文件、201 个测试；`acceptance:stage1..6` 全绿。
+- 测试基线：26 个测试文件、214 个测试；`acceptance:stage1..7` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -55,6 +56,7 @@ npm run acceptance:stage3  # L1 配置与搜索响应
 npm run acceptance:stage4  # 模块导出/import 图与 C++26
 npm run acceptance:stage5  # 诊断规则、开关/严重级别、工作区汇总与未索引文件
 npm run acceptance:stage6  # 独立目录文本搜索 Worker
+npm run acceptance:stage7  # 调用点、include/module 只读解析
 npm run build              # esbuild 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 ```
@@ -173,6 +175,18 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 新增规则：在 `rules/` 加纯函数、在 registry 注册、在 package.json 加默认开关与默认级别、在 `test/diagnostics.test.ts` 补 fixture；首期只支持 file scope，工作区级规则进健康度/命令而不是逐条 Problems。
 - 禁止：`listFiles()`、全量符号、为诊断触发后台索引、调用 clangd/clang-tidy。
 
+## 提示与签名（0.1.36）
+
+- 调用点：`SyntaxSnapshot.calls` 由 `collectCallSites(tree)` 采集（最多 500 个），复用 `calls.ts` 的 `calleeName`/`calleeScope`；记录参数列表范围与顶层实参范围，注释参数不计。嵌套调用取包含光标的最小参数范围。
+- 未闭合调用：`src/core/callContext.ts` 的 `findCallContextAt(text, offset)` 用文本扫描兜底 `foo(` / `foo(a, `，跳过控制语句、字符串与注释；只有 AST 没有调用点时使用。
+- 声明文本：`src/core/declaration.ts` 从有界行窗口提取声明起点/终点、参数（含默认值、函数指针名）、`//`/`/** */` 文档注释与 Doxygen `@param`；宏按反斜杠续行，不做展开。函数体/类型体在 `{` 处截断，变量大括号初始化保留到 `;`。
+- 文件读取：`src/extension/declarationReader.ts` 用 `openTextDocument` + `lineAt` 只读符号行前后 20/80 行，按 URI+version 缓存 128 条；dirty 文档直接返回 undefined（索引行号可能过期）。
+- Hover：先用 `kindsForCursor` 与 `qualifierBeforeCursor` 收敛候选，按位置去重后最多 5 个；优先展示完整声明、文档注释和 `@param` 列表，失败回退 `record.signature`；宏只显示声明。`#include`/header unit/`import`/`module` 在普通标识符查询前处理，指令类型带行内 `start/end`。
+- include/import Hover：`resolveIncludeInfo` 调 `resolveIncludeTarget(..., {indexMissing:false,scanFallback:false})`；`resolveModuleInfo` 调 `resolveModule(..., {indexMissing:false})` 并检查 store 索引状态；都不触发后台补索引。
+- Signature Help：`SyntaxController` 注册 `(`/`,` 触发；有 AST 调用点用 `calls`，否则用 `findCallContextAt`；`findDefinitions(..., ['function','method'])` 最多 3 个候选；展示参数、文档注释与 `@param`，`activeParameter` 由实参位置夹紧。不做重载决议/类型推导；宏、构造、函数指针不显示。
+- 语义高亮开关：`codeatlas.syntax.semanticHighlighting`（默认 true）；关闭时 Provider 返回空 token，配置变化通过 `onDidChangeSemanticTokens` 刷新，不影响诊断/Hover/补全。
+- 边界：不升 schema、不建参数索引；不实现 Inlay Hints（本轮用户选择先不做）；完整声明依赖按需读取源码，dirty/读取失败时回退。
+
 ## 方言遮罩（0.1.26）
 
 - 结构：`src/core/dialect/` 下 `types.ts`（模式与规则）、`presets.ts`（内核/U-Boot 词表）、`mask.ts`（等长遮罩器）、`detect.ts`（源码树探测）、`resolver.ts`（按文件给出查找表）。
@@ -204,6 +218,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。
 - `parseWorkersThread`：默认 1；按 `floor(CPU/2)` 与内存一半夹紧；每 Worker 约 80–150 MB，4 GB 机器建议保持 1。
 - `diagnostics.enabled` / `maxPerFile` / `rules` / `severity`：L1+L2 总开关、每文件上限（1–500）、逐规则开关与严重级别；修改只重跑可见文档，不触发 reindex/Worker 重启。
+- `syntax.semanticHighlighting`：语义 token 开关，默认 true；关闭只影响 Semantic Tokens，不影响诊断/Hover/Signature Help/补全，无需重启 Worker。
 - `dialect`：`auto`（默认）按文件识别内核/U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭预设。非法值回落到 `auto`。
 - `arch`：目标架构名，只影响 include 解析与路径排序；留空并从路径推断不出时不做架构偏好。修改只需 `updateConfig`，不触发 reindex。
 - `transparentMacros`：用户追加的透明宏，`name` 只遮宏名、`name(...)` 连同括号参数；与预设合并，对所有文件生效。改动后需要重建索引（解析池按配置键重建）。
@@ -322,3 +337,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.33 搜索/查找体验：`SearchOptions` 过滤/offset、`searchPage` 稳定分页、`listModules` 模块筛选、Webview 种类/模块/目录过滤与分组、每页 200 条 Load More、当前文件/scope 开关、Ctrl/Cmd+T 当前文件优先、引用 includer 路径排序、dts 侧边栏种类修复；测试基线 23/189；不升 schema。
 - 2026-11-27：0.1.34 目录文本搜索：独立 textSearchWorker + Webview，C/C++/DTS 字面量单行扫描、大小写/整词、上下文、取消、20000 文件/1000 命中上限；抽取 sourceText 守卫；不读 SQLite、不改 schema，索引关闭可用；新增 acceptance:stage6。
 - 2026-11-27：0.1.35 工作区诊断：Store 汇总未解析 import/重复模块接口，`workspaceDiagnostics` RPC + `CodeAtlas: Show Workspace Diagnostics` Output/QuickPick 跳转，健康度显示计数；规则严重级别可配置；不做未解析 include 聚合、错误行分布、Quick Fix 与 L3 lint；测试基线 24/201；不升 schema。
+- 2026-11-27：0.1.36 提示与签名：`SyntaxSnapshot.calls` 调用点/实参范围，未闭合调用文本兜底；`declaration.ts` 完整声明/参数/文档注释解析 + `DeclarationReader` 按需读取；Hover 展示完整声明/文档/宏声明与 include/import 路径/索引状态；Signature Help 最多 3 个候选；`codeatlas.syntax.semanticHighlighting` 开关；新增 acceptance:stage7；不升 schema、不做 Inlay Hints。

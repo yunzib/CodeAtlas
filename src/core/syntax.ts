@@ -15,6 +15,7 @@
  */
 
 import type { Node, Tree } from '@willbooster/web-tree-sitter';
+import { calleeName, calleeScope } from './calls';
 import { extractDirectives } from './extractor';
 import { maskTransparentMarkers } from './dialect/mask';
 import type { MaskLookup } from './dialect/mask';
@@ -69,12 +70,55 @@ export interface SemanticTokenInfo {
   tokenType: SemanticTokenType;
 }
 
+/** 调用实参范围，位置为 0-based / One call argument range, 0-based. */
+export interface CallArgumentSite {
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+}
+
+/**
+ * 文档内的一个函数调用点。
+ * One call site in the document.
+ *
+ * 只记录语法可见的被调用名、参数范围与实参范围，用于 Signature Help；
+ * 不解析函数指针、重载或宏展开。
+ * Captures syntax-level callee and argument ranges for signature help.
+ */
+export interface CallSite {
+  /** 被调用名 / Callee name. */
+  name: string;
+  /** `::` 作用域；没有时为空串 / `::` scope, empty when absent. */
+  scope: string;
+  /** 调用表达式起始行 / Call expression start line. */
+  line: number;
+  /** 调用表达式起始列 / Call expression start character. */
+  character: number;
+  /** 调用表达式结束行 / Call expression end line. */
+  endLine: number;
+  /** 调用表达式结束列 / Call expression end character. */
+  endCharacter: number;
+  /** 参数列表起始行（左括号）/ Argument-list start line (opening parenthesis). */
+  argumentsStartLine: number;
+  /** 参数列表起始列 / Argument-list start character. */
+  argumentsStartCharacter: number;
+  /** 参数列表结束行（右括号）/ Argument-list end line (closing parenthesis). */
+  argumentsEndLine: number;
+  /** 参数列表结束列 / Argument-list end character. */
+  argumentsEndCharacter: number;
+  /** 顶层实参范围 / Top-level argument ranges. */
+  arguments: CallArgumentSite[];
+}
+
 /** 单次语法分析结果 / Result of one syntax analysis. */
 export interface SyntaxSnapshot {
   diagnostics: SyntaxDiagnosticInfo[];
   folds: FoldingRangeInfo[];
   tokens: SemanticTokenInfo[];
   features: SyntaxFeatureInfo[];
+  /** 文档内调用点，供 Signature Help 使用 / Call sites for signature help. */
+  calls: CallSite[];
   /**
    * 函数参数与局部变量；用于定义跳转的局部优先与成员类型提示。
    * Function parameters and locals used by definition disambiguation.
@@ -119,7 +163,7 @@ export interface SyntaxFeatureInfo {
  * @returns 空数组 / Empty arrays.
  */
 export function emptySyntaxSnapshot(): SyntaxSnapshot {
-  return { diagnostics: [], folds: [], tokens: [], features: [], locals: [] };
+  return { diagnostics: [], folds: [], tokens: [], features: [], calls: [], locals: [] };
 }
 
 /** 可折叠的语法节点 / Node types that produce folding ranges. */
@@ -271,6 +315,7 @@ export class SyntaxService {
           folds: dts.folds,
           tokens: dts.tokens,
           features: [],
+          calls: [],
           locals: [],
         },
         directives: { moduleName: '', imports: [], includes: dts.includes },
@@ -289,6 +334,7 @@ export class SyntaxService {
           folds: collectFoldingRanges(tree),
           tokens: collectSemanticTokens(tree, text),
           features: collectSyntaxFeatures(tree),
+          calls: collectCallSites(tree),
           // 局部符号与语义标记共用同一棵树；遮罩是等长替换，位置与原文一致。
           locals: collectLocalVariables(tree, text),
         },
@@ -607,6 +653,66 @@ export function collectSemanticTokens(tree: Tree, source: string): SemanticToken
     lastEnd = token.character + token.length;
   }
   return result;
+}
+
+/** 单文件最多采集的调用点与实参数 / Per-file call-site and argument caps. */
+const MAX_CALL_SITES = 500;
+const MAX_CALL_ARGUMENTS = 64;
+
+/**
+ * 收集文档内的函数调用点。
+ * Collect function call sites in a document.
+ *
+ * 调用层次只依赖语法可见的被调用名、参数列表范围与顶层实参范围；用于
+ * Signature Help，不做重载决议或类型推导。注释参数不计数。
+ * Used by signature help; comments are not counted as arguments.
+ *
+ * @param tree 语法树 / Parsed tree.
+ * @returns 最多 500 个调用点 / Up to 500 call sites.
+ */
+export function collectCallSites(tree: Tree): CallSite[] {
+  const sites: CallSite[] = [];
+  const visit = (node: Node): void => {
+    if (sites.length >= MAX_CALL_SITES) {
+      return;
+    }
+    if (node.type === 'call_expression') {
+      const callee = node.childForFieldName('function');
+      const argumentsNode = node.childForFieldName('arguments');
+      if (callee && argumentsNode) {
+        const name = calleeName(callee);
+        if (name) {
+          const args = argumentsNode.namedChildren
+            .filter((child) => child.type !== 'comment')
+            .slice(0, MAX_CALL_ARGUMENTS)
+            .map((child) => ({
+              startLine: child.startPosition.row,
+              startCharacter: child.startPosition.column,
+              endLine: child.endPosition.row,
+              endCharacter: child.endPosition.column,
+            }));
+          sites.push({
+            name,
+            scope: calleeScope(callee) ?? '',
+            line: node.startPosition.row,
+            character: node.startPosition.column,
+            endLine: node.endPosition.row,
+            endCharacter: node.endPosition.column,
+            argumentsStartLine: argumentsNode.startPosition.row,
+            argumentsStartCharacter: argumentsNode.startPosition.column,
+            argumentsEndLine: argumentsNode.endPosition.row,
+            argumentsEndCharacter: argumentsNode.endPosition.column,
+            arguments: args,
+          });
+        }
+      }
+    }
+    for (const child of node.namedChildren) {
+      visit(child);
+    }
+  };
+  visit(tree.rootNode);
+  return sites;
 }
 
 /**

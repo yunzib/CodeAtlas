@@ -157,6 +157,22 @@ export function isIndexEnabled(): boolean {
 }
 
 /**
+ * 是否启用 CodeAtlas 语义高亮。
+ * Whether CodeAtlas semantic highlighting is enabled.
+ *
+ * 与 clangd 等扩展重叠时可由用户关闭；关闭只影响语义 token，不影响诊断、
+ * 悬停与补全。
+ * Only affects semantic tokens, not diagnostics, hover, or completion.
+ *
+ * @returns 启用时为 true / True when enabled.
+ */
+export function isSemanticHighlightingEnabled(): boolean {
+  return vscode.workspace
+    .getConfiguration('codeatlas')
+    .get<boolean>('syntax.semanticHighlighting', true);
+}
+
+/**
  * 读取诊断配置。
  * Read diagnostics configuration.
  *

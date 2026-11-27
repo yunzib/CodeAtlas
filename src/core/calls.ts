@@ -184,7 +184,7 @@ function isCallee(node: Node): boolean {
  * @param callee 调用表达式的函数节点 / The callee node.
  * @returns 名字；无法识别时 undefined / Name, or undefined.
  */
-function calleeName(callee: Node): string | undefined {
+export function calleeName(callee: Node): string | undefined {
   switch (callee.type) {
     case 'identifier':
       return callee.text;
@@ -201,6 +201,22 @@ function calleeName(callee: Node): string | undefined {
     default:
       return undefined;
   }
+}
+
+/**
+ * 取调用目标的 `::` 作用域。
+ * Extract the `::` qualifier of a callee.
+ *
+ * 只识别 `ns::foo` 这类显式命名空间/类限定；`obj.method()` / `ptr->method()`
+ * 的接收者类型无法在语法层确定，不返回作用域。
+ * Only explicit `::` qualifiers are returned; receiver types are not inferred.
+ *
+ * @param callee 调用表达式的函数节点 / The callee node.
+ * @returns 作用域前缀；没有时 undefined / Scope prefix, or undefined.
+ */
+export function calleeScope(callee: Node): string | undefined {
+  const match = callee.text.match(/^([A-Za-z_]\w*(?:::\w+)*)::/);
+  return match?.[1];
 }
 
 /**

@@ -193,6 +193,22 @@ export interface IncludeResolution {
   via: 'candidate' | 'index-suffix' | 'scan-suffix' | 'none';
 }
 
+/**
+ * 模块目标的只读解析结果。
+ * Read-only module target resolution result.
+ *
+ * 供 Hover 显示模块源文件与索引状态；不触发后台补索引。
+ * Used by hover to show the module source and index status without indexing.
+ */
+export interface ModuleResolution {
+  /** 是否找到目标 / Whether a target was found. */
+  found: boolean;
+  /** 目标是否已索引 / Whether the target is already indexed. */
+  indexed: boolean;
+  /** 模块源文件位置；未找到时省略 / Module source location, omitted when absent. */
+  location?: SourceLocation;
+}
+
 /** 数据库中的符号记录 / A symbol record loaded from the database. */
 export interface SymbolRecord extends ExtractedSymbol {
   id: number;

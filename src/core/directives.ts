@@ -17,6 +17,10 @@ export interface IncludeDirective {
   name: string;
   /** 双引号 include（先相对当前文件解析）/ Quoted include resolves relative to the file. */
   quoted: boolean;
+  /** 目标起始列（0-based，行内）/ Target start column, 0-based within the line. */
+  start: number;
+  /** 目标结束列 / Target end column. */
+  end: number;
 }
 
 /** 文档中的一条模块指令 / One module or import directive. */
@@ -25,6 +29,10 @@ export interface ModuleDirective {
   name: string;
   /** 指令类型：声明或导入 / Declaration or import. */
   kind: 'import' | 'module';
+  /** 模块名起始列（0-based，行内）/ Module-name start column, 0-based within the line. */
+  start: number;
+  /** 模块名结束列 / Module-name end column. */
+  end: number;
 }
 
 /** include 指令正则；`# include` 也接受 / Include regex, also accepts `# include`. */
@@ -40,6 +48,19 @@ const MODULE_PATTERN = /\b(?:export\s+)?module\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w
 const HEADER_UNIT_PATTERN = /\b(?:export\s+)?import\s*(["<])([^">]+)([">])\s*;/g;
 
 /**
+ * 计算捕获组在整行中的起始位置。
+ * Compute the start offset of a capture group in the full line.
+ *
+ * @param match 正则匹配 / Regex match.
+ * @param group 组号 / Capture group index.
+ * @returns 起始列；组不存在时为 -1 / Start column, or -1 when absent.
+ */
+function groupStart(match: RegExpExecArray, group: number): number {
+  const text = match[group];
+  return text ? match.index + match[0].indexOf(text) : -1;
+}
+
+/**
  * 判断位置是否落在匹配组的字符范围内。
  * Whether a cursor position falls inside a regex capture group.
  *
@@ -50,11 +71,8 @@ const HEADER_UNIT_PATTERN = /\b(?:export\s+)?import\s*(["<])([^">]+)([">])\s*;/g
  */
 function insideGroup(match: RegExpExecArray, group: number, character: number): boolean {
   const text = match[group];
-  if (!text) {
-    return false;
-  }
-  const start = match.index + match[0].indexOf(text);
-  return character >= start && character < start + text.length;
+  const start = groupStart(match, group);
+  return !!text && start >= 0 && character >= start && character < start + text.length;
 }
 
 /** 行内注释开始位置；没有时返回 -1 / Start of a `//` comment, or -1. */
@@ -82,7 +100,8 @@ export function includeDirectiveAt(lineText: string, character: number): Include
     if (!insideGroup(match, 2, character)) {
       continue;
     }
-    return { name: match[2]!.trim(), quoted: match[1] === '"' };
+    const start = groupStart(match, 2);
+    return { name: match[2]!.trim(), quoted: match[1] === '"', start, end: start + match[2]!.length };
   }
   return undefined;
 }
@@ -113,7 +132,8 @@ export function headerUnitImportAt(
     if (!insideGroup(match, 2, character)) {
       continue;
     }
-    return { name: match[2]!.trim(), quoted: match[1] === '"' };
+    const start = groupStart(match, 2);
+    return { name: match[2]!.trim(), quoted: match[1] === '"', start, end: start + match[2]!.length };
   }
   return undefined;
 }
@@ -144,7 +164,13 @@ export function moduleDirectiveAt(lineText: string, character: number): ModuleDi
       if (!insideGroup(match, 1, character)) {
         continue;
       }
-      return { name: match[1]!, kind };
+      const start = groupStart(match, 1);
+      return {
+        name: match[1]!,
+        kind,
+        start,
+        end: start + match[1]!.length,
+      };
     }
   }
   return undefined;

@@ -459,7 +459,7 @@ const MEMBER_KINDS: SymbolKind[] = ['field', 'method', 'variable'];
  * @param dts 是否 Device Tree 文档 / Whether the document is a device tree.
  * @returns 优先的符号种类；空数组表示不应返回候选 / Preferred kinds; [] means none.
  */
-function kindsForCursor(
+export function kindsForCursor(
   snapshot: SyntaxSnapshot,
   position: vscode.Position,
   dts: boolean,

@@ -184,10 +184,25 @@ const rpc = serveWorkerRpc({
     return service?.resolveInclude(path, name, quoted === true);
   },
 
+  async resolveIncludeInfo(params: unknown) {
+    await ready;
+    const { path, name, quoted } = params as { path: string; name: string; quoted?: boolean };
+    return service?.resolveIncludeTarget(path, name, quoted === true, {
+      indexMissing: false,
+      scanFallback: false,
+    });
+  },
+
   async resolveModule(params: unknown) {
     await ready;
     const { path, name } = params as { path: string; name: string };
     return service?.resolveModule(name, path);
+  },
+
+  async resolveModuleInfo(params: unknown) {
+    await ready;
+    const { path, name } = params as { path: string; name: string };
+    return service?.resolveModuleInfo(name, path);
   },
 
   async syntax(params: unknown) {

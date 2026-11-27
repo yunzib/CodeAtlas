@@ -48,6 +48,7 @@ import type {
   IndexStatus,
   IndexerInitOptions,
   ModuleInfo,
+  ModuleResolution,
   ModuleSummary,
   SearchOptions,
   SearchPage,
@@ -1314,14 +1315,19 @@ export class IndexerService {
    *
    * @param name 完整模块名 / Full module name.
    * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param options.indexMissing 未索引时是否后台补索引 / Whether to index missing targets.
    * @returns 模块接口/实现对端位置；无法解析时为 undefined / Module target, or undefined.
    */
-  async resolveModule(name: string, filePath: string): Promise<SourceLocation | undefined> {
+  async resolveModule(
+    name: string,
+    filePath: string,
+    options: { indexMissing?: boolean } = {},
+  ): Promise<SourceLocation | undefined> {
     const moduleName = name.trim();
     // 显式模块映射优先：`std` / `std.compat` 以及工作区外模块。
     const mapped = await this.mappedModuleFile(moduleName);
     if (mapped) {
-      return this.locationForFile(mapped);
+      return this.locationForFile(mapped, options);
     }
     // 没有映射的 std 仍不猜：避免落到同名符号或错误的模块文件。
     if (moduleName === 'std' || moduleName === 'std.compat') {
@@ -1349,7 +1355,30 @@ export class IndexerService {
     const candidate = [entry.interfacePath, ...entry.peers].find(
       (candidatePath) => canonicalFileUri(candidatePath) !== currentUri,
     );
-    return candidate ? this.locationForFile(candidate) : undefined;
+    return candidate ? this.locationForFile(candidate, options) : undefined;
+  }
+
+  /**
+   * 只读解析模块目标并报告索引状态。
+   * Resolve a module target without indexing and report its index status.
+   *
+   * Hover 使用该入口：不触发后台补索引，避免鼠标移动导致索引写库。
+   * Hover uses this entry so mouse movement cannot trigger indexing.
+   *
+   * @param name 完整模块名 / Full module name.
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @returns 是否找到、是否已索引与位置 / Found/indexed state and location.
+   */
+  async resolveModuleInfo(name: string, filePath: string): Promise<ModuleResolution> {
+    const location = await this.resolveModule(name, filePath, { indexMissing: false });
+    if (!location) {
+      return { found: false, indexed: false };
+    }
+    return {
+      found: true,
+      indexed: this.store?.getFile(location.uri) !== undefined,
+      location,
+    };
   }
 
   /**

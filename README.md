@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.35-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.36-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -41,6 +41,9 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - 上下文窗口：`CodeAtlas: Show Symbol Context` 在侧边只读视图里显示光标处符号的定义片段，不离开当前文件。
 - Device Tree：`dts`/`dtsi` 进入索引，`label:` 与 `&label` 支持定义跳转，节点名、标签、属性、引用、注释与字符串有语义高亮，节点块可折叠。
 - 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
+- Signature Help：在函数调用参数列表中显示参数名、类型与 `@param` 说明；输入 `(` 或 `,` 触发，最多展示 3 个索引候选，不做重载决议。
+- Hover 增强：优先读取声明文件展示完整签名、文档注释与参数说明；宏只显示声明不展开；`#include` / header unit / `import` / `module` 目标显示解析路径与索引状态。
+- 语义高亮开关：`codeatlas.syntax.semanticHighlighting=false` 可关闭 CodeAtlas Semantic Tokens，避免与 clangd 重叠。
 - Webview 全局搜索：输入即查询、按种类/模块/目录过滤、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关、错误提示；键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - 目录内文本搜索：`CodeAtlas: Search Text in Folder` 或 Explorer 右键文件夹，按关键字扫描 C/C++/DTS 文件内容；支持大小写、整词、上下文、取消与结果跳转，不依赖符号索引。
 - L1 配置：`includePaths` 扩展 include 根，`scan: false` 的条目只解析不扫描；`defines` 仅用于条件分支排序。
@@ -136,14 +139,14 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | --- | --- | --- |
 | 悬停 Hover | 符号种类、限定名、签名、文件位置、条件编译标记；无符号时回退显示 C++20/26 特性（module/import/concept/contract/reflection/splice） | 依赖索引；局部变量/参数不在索引中；不做类型推导 |
 | 补全 Completion | 按索引前缀搜索工作区符号；`import foo;` 后支持 `foo::` 的模块导出补全；`:` 为触发字符 | 只有全局/模块导出符号；没有局部变量、参数、成员、关键字、代码片段；不按类型过滤；未保存的新符号要等索引后出现 |
-| 语义高亮 | 自定义 Semantic Tokens：类型、类/结构体/枚举、函数/方法、宏、变量、字段、枚举项、命名空间、模块名、关键字、注释、字符串、数字、运算符、C++26 `^^` / `[: :]` | 语法级分类，不做类型解析；与 clangd/C++ 扩展的语义高亮可能重叠或冲突，暂无开关 |
+| 语义高亮 | 自定义 Semantic Tokens：类型、类/结构体/枚举、函数/方法、宏、变量、字段、枚举项、命名空间、模块名、关键字、注释、字符串、数字、运算符、C++26 `^^` / `[: :]` | 语法级分类，不做类型解析；可用 `codeatlas.syntax.semanticHighlighting` 关闭，避免与 clangd/C++ 扩展重叠 |
 | 折叠 Folding | 函数、类、命名空间、预处理分支、注释、requires 等 | 语法级 |
 | 引用 References | `Shift+F12` 返回调用与取地址位置；`CodeAtlas: Find References (Search)` 仍走文本搜索 | 只扫声明文件与直接 includer；不覆盖函数指针赋值、宏展开后的调用 |
 | 调用层级 Call Hierarchy | 入边按调用者分组、出边解析被调用者；侧边栏树与 Peek | 按需扫描，不建全量调用图；`obj->m()` 只取方法名，函数指针与宏展开不解析 |
 | 上下文窗口 | 命令在侧边显示光标处符号的定义片段（只读） | 按行截取，不做语法美化 |
 | 大纲 Document Symbols | 来自索引的函数/类/字段等 | 只有索引符号，函数内局部变量不显示；依赖保存后的索引 |
 | 诊断 Diagnostics | L1 语法错误实时提示；L2 打开/保存后检查未索引文件、未解析 include/import；健康度汇总解析错误、未解析 import 与重复模块接口 | 语法级 + 索引一致性，不是编译诊断；L2 不检查未保存内容；规则可关闭、可调严重级别；工作区级问题不写入 Problems |
-| 签名提示 Signature Help | 未实现 | — |
+| 签名提示 Signature Help | 调用点来自当前文档语法树，参数来自索引声明；最多 3 个候选 | 只支持已索引的函数/方法；不做重载决议、类型推导、宏展开；输入中的未闭合调用用文本扫描兜底 |
 | 代码操作 / 快速修复 / 重命名 / Inlay Hints / 格式化 / 调用层级 | 未实现 | — |
 
 关键区别：
@@ -172,6 +175,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.dialect` | `auto` | 源码树方言：`auto` 按文件识别 Linux 内核 / U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭 |
 | `codeatlas.index.arch` | `（空）` | 目标架构名（如 `arm64`），用于 `<asm/...>` 等 include 解析；留空时按文件路径的 `/arch/<name>/` 段推断 |
 | `codeatlas.index.transparentMacros` | `[]` | 追加的透明宏：`name` 只遮宏名，`name(...)` 连同括号参数；对所有文件生效 |
+| `codeatlas.syntax.semanticHighlighting` | `true` | 是否启用 CodeAtlas 语义高亮；关闭后不影响诊断、悬停和补全 |
 | `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
 | `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
 | `codeatlas.diagnostics.rules` | 全部 `true` | 按规则开关：`syntax-error` / `unindexed-file` / `unresolved-include` / `unresolved-import` |
@@ -337,11 +341,12 @@ npm run acceptance:stage3  # L1 配置与搜索响应验收
 npm run acceptance:stage4  # 模块导出/import 图与 C++26 特性验收
 npm run acceptance:stage5  # 诊断规则、开关、严重级别、工作区汇总与未索引文件验收
 npm run acceptance:stage6  # 独立目录文本搜索 Worker 验收
+npm run acceptance:stage7  # 调用点、include/module 只读解析验收
 npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：24 个测试文件、201 个测试通过。
+- 当前测试基线：26 个测试文件、214 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -387,6 +392,10 @@ media/        扩展图标
 - C++26 支持限于语法级高亮、折叠与悬停，不求值 contract、不执行 reflection/splice。
 - 工作区外 `includePaths` 的增量文件变化不会触发现成 watcher，需要重新索引。
 - 补全只按工作区符号前缀匹配，不提供类型感知的成员补全。
+- Signature Help 只处理已索引的函数/方法，按索引排序展示最多 3 个候选；不做重载决议、类型推导、宏展开。`obj.method()` 无法确定接收者类型时只按方法名查找；输入中的未闭合调用由文本扫描兜底，控制语句与字符串/注释内的括号会被排除。
+- Hover 的完整声明和文档注释按需读取声明文件；文档未保存（dirty）或读取失败时回退到索引中的首行签名。宏只显示 `#define` 与续行，不展开；文档注释按文本关联，不解析 C++ 语义。
+- include/import Hover 使用只读解析，不触发后台补索引或工作区文件名扫描；因此引号 include 如果只能靠 F12 的工作区扫描找到，Hover 会显示“未找到”。模块 Hover 只显示索引文件或 `modules` 映射路径，不读取 BMI/`.pcm`。
+- `codeatlas.syntax.semanticHighlighting=false` 只关闭 CodeAtlas 的 Semantic Tokens；编辑器自带语法高亮、诊断、Hover 和补全不受影响。
 - 诊断只做语法与索引一致性，不是编译诊断；L1 来自 Tree-sitter ERROR/MISSING，消息通用，可能对新语法误报。
 - 方言遮罩只覆盖预设词表和 `transparentMacros` 里列出的宏，其他宏写法仍可能产生假符号或解析错误标记；被遮掉的词不再有 CodeAtlas 语义高亮（编辑器自带的语法高亮不受影响）。方言识别只判断识别文件是否存在，不读取构建系统内容。
 - 局部变量与成员类型提示都是语法级推断：`typedef` 别名只能按名字匹配同名结构体，跨文件的 `static` 局部类型、函数指针返回值、宏包装的类型都无法解析；推断不出来时退回普通同名候选。局部符号只在当前文档内生效，不对未保存内容做跨文件分析。

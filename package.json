@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.35",
+  "version": "0.1.36",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -288,6 +288,11 @@
           "default": [],
           "description": "Extra transparent macros masked (same length) before parsing; write name(...) to also mask the argument list. / 追加的透明宏，解析前按等长遮掉；写成 name(...) 可连同括号参数。"
         },
+        "codeatlas.syntax.semanticHighlighting": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable CodeAtlas semantic tokens. Disable to avoid overlapping with clangd or other C/C++ extensions. / 启用 CodeAtlas 语义高亮；与 clangd 等扩展重叠时可关闭。"
+        },
         "codeatlas.diagnostics.enabled": {
           "type": "boolean",
           "default": true,
@@ -386,6 +391,7 @@
     "acceptance:stage4": "npm run build && node scripts/acceptance-stage4.mjs",
     "acceptance:stage5": "npm run build && node scripts/acceptance-stage5.mjs",
     "acceptance:stage6": "npm run build && node scripts/acceptance-stage6.mjs",
+    "acceptance:stage7": "npm run build && node scripts/acceptance-stage7.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "package": "node scripts/package.mjs"

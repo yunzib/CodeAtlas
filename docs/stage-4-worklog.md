@@ -1125,3 +1125,40 @@ npm run package
 - `scripts/acceptance-stage5.mjs` 增加解析错误文件、未解析 import、重复接口、截断与严重级别断言。
 - `npm run check`：24 个测试文件、201 个测试通过；`acceptance:stage5` 通过。
 - 限制：列表有上限；不计算错误行分布；工作区级问题不进 Problems；重复模块只按接口扩展名判断，不分析 C++ 模块语义。
+
+## 35. 0.1.36：提示与签名
+
+### 35.1 需求与边界
+
+- §3.2 的 Signature Help、Hover 增强、`#include`/`import` 目标 Hover、语义高亮开关。
+- 用户选择本轮不做 Inlay Hints，先评估噪声；不引入参数/类型 Inlay 设置。
+- 保持语法级：不做类型推导、重载决议、宏展开、clangd 集成；不升 schema。
+- 索引不保存完整声明/参数/文档注释，Hover/Signature Help 按需读取声明文件。
+
+### 35.2 实现
+
+- `src/core/syntax.ts`：`SyntaxSnapshot.calls` + `collectCallSites()`，记录被调用名、`::` 作用域、参数列表与顶层实参范围；最多 500 个调用点、64 个实参；注释参数不计数。`calls.ts` 导出 `calleeName`、新增 `calleeScope`。
+- 新增 `src/core/callContext.ts`：AST 无法表示未闭合 `foo(` 时，文本扫描未闭合括号、被调用名/作用域与顶层逗号数；跳过控制语句、字符串和注释。
+- 新增 `src/core/declaration.ts`：
+  - 从符号名行附近的有界窗口找声明起点/终点，函数体/类型体在 `{` 截断，变量大括号初始化保留到 `;`；
+  - 宏按反斜杠续行收集，不展开；
+  - 解析多行参数、默认值、函数指针参数名；
+  - 提取 `//` / `/** */` 文档注释与 Doxygen `@param`。
+- 新增 `src/extension/declarationReader.ts`：`openTextDocument` + `lineAt` 读取符号行前后 20/80 行，按 URI+version 缓存 128 条；dirty 文档回退索引签名。
+- Hover：
+  - 指令优先：include/header unit 显示只读解析路径与 indexed 状态；import/module 显示索引文件数/首个路径/import/export 计数或映射源；
+  - 普通符号用 `kindsForCursor` + `qualifierBeforeCursor` 收敛、按位置去重、最多 5 个；
+  - 展示完整声明、文档注释、`@param` 参数说明；宏只显示 `#define` 声明与续行；失败回退 `record.signature`。
+- Signature Help：`SyntaxController` 注册 `(`/`,` 触发；AST 调用点缺失时用 `findCallContextAt`；`findDefinitions(..., ['function','method'])` 最多 3 个候选；参数来自声明解析，`activeParameter` 按实参位置夹紧。不做重载决议；宏、构造、函数指针不显示。
+- include/module 只读解析：新增 `resolveIncludeInfo`（`indexMissing:false,scanFallback:false`）与 `resolveModuleInfo`（`resolveModule` 可选 `indexMissing:false`，检查 store 索引状态）；Controller/Worker 暴露 RPC。
+- 语义高亮：新增 `codeatlas.syntax.semanticHighlighting`（默认 true）；Provider 关闭时返回空 token，配置变化触发 `onDidChangeSemanticTokens`。
+- 指令范围：`IncludeDirective`/`ModuleDirective` 增加行内 `start/end`，用于 Hover 下划线。
+
+### 35.3 验证
+
+- 新增 `test/declaration.test.ts`（8）：多行签名、模板/属性、宏续行、大括号初始化、文档注释边界、未命名参数、函数指针参数名、`@param` 续行。
+- 新增 `test/callContext.test.ts`（4）：未闭合调用、命名空间/成员调用、嵌套/模板调用、控制语句/字符串/注释/已闭合调用。
+- `test/syntax.test.ts` 增加调用点/作用域/实参/注释参数断言；`test/directives.test.ts` 增加指令范围断言；`test/diagnostics.test.ts` fixture 补 `calls`。
+- 新增 `scripts/acceptance-stage7.mjs`：`syntax.calls`、`resolveIncludeInfo`、`resolveModuleInfo` 的 Worker 契约。
+- `npm run check`：26 个测试文件、214 个测试通过；`acceptance:stage7` 通过。
+- 限制：Hover/Signature Help 的真实 VS Code Markdown/参数切换 UI 仍需手工验收；include Hover 不触发 F12 的引号 include 工作区扫描；dirty 文档回退首行签名；不实现 Inlay Hints。
