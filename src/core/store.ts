@@ -1009,6 +1009,35 @@ export class SqliteStore {
   }
 
   /**
+   * 按类型/命名空间列成员。
+   * List members of a type or namespace.
+   *
+   * 只返回字段、方法与枚举值；`scope` 精确匹配，或按 `::` 后缀匹配，
+   * 让 `Type` 也能命中 `ns::Type` 的成员。类型名中的 GLOB 元字符不会出现在
+   * C++ 标识符里，因此不需要额外转义。
+   * Matches the scope exactly or as a `::` suffix; GLOB metacharacters cannot occur in C++ names.
+   *
+   * @param scope 类型或命名空间 / Type or namespace name.
+   * @param limit 最大返回数 / Maximum rows.
+   * @returns 按名字与位置排序的成员 / Members ordered by name and position.
+   */
+  listMembers(scope: string, limit = 500): SymbolRecord[] {
+    const name = scope.trim();
+    if (!name) {
+      return [];
+    }
+    return this.queryAll(
+      `SELECT ${SYMBOL_COLUMNS}
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE s.kind IN ('field', 'method', 'enumerator')
+         AND (s.scope = ? OR s.scope GLOB '*::' || ?)
+       ORDER BY s.name ASC, s.line ASC, s.character ASC
+       LIMIT ?`,
+      [name, name, clampLimit(limit)],
+    ).map(mapSymbolRow);
+  }
+
+  /**
    * 当前文件的符号。
    * Symbols of one file.
    *

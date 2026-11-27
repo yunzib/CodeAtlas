@@ -259,6 +259,9 @@ const KEYWORDS = new Set([
   'while',
 ]);
 
+/** 供补全复用的 C/C++ 关键字集合 / C/C++ keyword set shared with completion. */
+export const CPP_KEYWORDS: ReadonlySet<string> = KEYWORDS;
+
 /**
  * 语法分析服务。
  * Syntax analysis service.

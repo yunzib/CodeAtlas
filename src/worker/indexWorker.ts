@@ -161,6 +161,36 @@ const rpc = serveWorkerRpc({
     return service?.getSymbolsByFile(uri, limit) ?? [];
   },
 
+  async members(params: unknown) {
+    await ready;
+    const { scope, limit } = (params ?? {}) as { scope?: string; limit?: number };
+    if (typeof scope !== 'string') {
+      return [];
+    }
+    return service?.listMembers(scope, typeof limit === 'number' ? limit : 500) ?? [];
+  },
+
+  async includeCompletion(params: unknown) {
+    await ready;
+    const { path, prefix, quoted, limit } = (params ?? {}) as {
+      path?: string;
+      prefix?: string;
+      quoted?: boolean;
+      limit?: number;
+    };
+    if (typeof path !== 'string' || typeof prefix !== 'string') {
+      return [];
+    }
+    return (
+      service?.includeCompletion(
+        path,
+        prefix,
+        quoted === true,
+        typeof limit === 'number' ? limit : 100,
+      ) ?? []
+    );
+  },
+
   async files() {
     await ready;
     return service?.listFiles() ?? [];

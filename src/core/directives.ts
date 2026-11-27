@@ -47,6 +47,9 @@ const MODULE_PATTERN = /\b(?:export\s+)?module\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w
 /** 头文件单元 import：`import <string>;` / `import "foo.h";` / Header-unit import regex. */
 const HEADER_UNIT_PATTERN = /\b(?:export\s+)?import\s*(["<])([^">]+)([">])\s*;/g;
 
+/** 未闭合的 include 指令；只用于光标前的整行前缀 / Unclosed include prefix regex. */
+const INCLUDE_COMPLETION_PATTERN = /#\s*include\s*(["<])([^">]*)$/;
+
 /**
  * 计算捕获组在整行中的起始位置。
  * Compute the start offset of a capture group in the full line.
@@ -136,6 +139,37 @@ export function headerUnitImportAt(
     return { name: match[2]!.trim(), quoted: match[1] === '"', start, end: start + match[2]!.length };
   }
   return undefined;
+}
+
+/**
+ * 解析光标前的未闭合 include 路径。
+ * Parse an unclosed include path before the cursor.
+ *
+ * 只处理 `#include "路径` / `#include <路径` 这种尚未输入结束引号的情况；
+ * 指令前的 `//` 注释不会被识别。返回的 `start` 是路径首字符在行内的位置，
+ * 补全时用它替换已输入的目录与片段。
+ * Only unclosed quoted/angle includes are recognized, with comments excluded.
+ *
+ * @param linePrefix 光标前的整行文本 / Full line text before the cursor.
+ * @returns 是否双引号、已输入路径与替换起点 / Quoted flag, typed path, and replacement start.
+ */
+export function includeCompletionAt(
+  linePrefix: string,
+): { quoted: boolean; prefix: string; start: number } | undefined {
+  const match = INCLUDE_COMPLETION_PATTERN.exec(linePrefix);
+  if (!match || match.index === undefined) {
+    return undefined;
+  }
+  const comment = lineCommentIndex(linePrefix);
+  if (comment >= 0 && match.index > comment) {
+    return undefined;
+  }
+  const prefix = match[2] ?? '';
+  return {
+    quoted: match[1] === '"',
+    prefix,
+    start: linePrefix.length - prefix.length,
+  };
 }
 
 /**

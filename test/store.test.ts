@@ -1026,3 +1026,62 @@ describe('SqliteStore include reverse lookup', () => {
     expect(store.filesIncluding('/ws/include/linux/none.h')).toEqual([]);
   });
 });
+
+describe('SqliteStore member listing', () => {
+  it('matches exact or :: suffix scopes and only returns member kinds', () => {
+    const uri = 'file:///member.cpp';
+    const symbols = [
+      makeSymbol({
+        uri,
+        name: 'value',
+        qualifiedName: 'ns::Widget::value',
+        kind: 'field',
+        scope: 'ns::Widget',
+      }),
+      makeSymbol({
+        uri,
+        name: 'run',
+        qualifiedName: 'ns::Widget::run',
+        kind: 'method',
+        scope: 'ns::Widget',
+      }),
+      makeSymbol({
+        uri,
+        name: 'Mode',
+        qualifiedName: 'ns::Widget::Mode',
+        kind: 'enumerator',
+        scope: 'ns::Widget',
+      }),
+      makeSymbol({
+        uri,
+        name: 'Helper',
+        qualifiedName: 'ns::Widget::Helper',
+        kind: 'struct',
+        scope: 'ns::Widget',
+      }),
+      makeSymbol({
+        uri,
+        name: 'global_value',
+        qualifiedName: 'global_value',
+        kind: 'field',
+        scope: '',
+      }),
+    ];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    expect(store.listMembers('ns::Widget').map((record) => record.name)).toEqual([
+      'Mode',
+      'run',
+      'value',
+    ]);
+    // 只给短类型名时按 `::` 后缀命中。
+    expect(store.listMembers('Widget').map((record) => record.name)).toEqual([
+      'Mode',
+      'run',
+      'value',
+    ]);
+    expect(store.listMembers('Widget', 2).map((record) => record.name)).toEqual(['Mode', 'run']);
+    expect(store.listMembers('')).toEqual([]);
+    expect(store.listMembers('Missing')).toEqual([]);
+  });
+});

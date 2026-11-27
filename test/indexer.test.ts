@@ -517,3 +517,53 @@ describe('IndexerService workspace diagnostics', () => {
     }
   });
 });
+
+describe('IndexerService include completion', () => {
+  it('lists bounded directories and source/header files without escaping roots', async () => {
+    const ws = await createTempDir('codeatlas-include-completion-');
+    const includeDir = path.join(ws, 'include', 'ui');
+    await fs.mkdir(path.join(includeDir, 'sub'), { recursive: true });
+    await fs.writeFile(path.join(includeDir, 'widget.h'), 'struct Widget {};\n');
+    await fs.writeFile(path.join(includeDir, 'panel.hpp'), 'struct Panel {};\n');
+    await fs.writeFile(path.join(includeDir, 'notes.txt'), 'not a header\n');
+    const main = path.join(ws, 'main.cpp');
+    await fs.writeFile(main, '#include <ui/\n');
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: {
+        exclude: [],
+        maxFileSizeKB: 1024,
+        includePaths: [],
+        defines: [],
+        maxCandidates: 100,
+        parseWorkersThread: 1,
+      },
+    });
+    try {
+      await service.init();
+
+      const entries = await service.includeCompletion(main, 'ui/', false, 100);
+      expect(entries.map((entry) => entry.name)).toEqual([
+        'ui/sub/',
+        'ui/panel.hpp',
+        'ui/widget.h',
+      ]);
+      expect(entries[0]?.directory).toBe(true);
+
+      // 空前缀列出根下的目录，便于逐级进入 include/。
+      const rootEntries = await service.includeCompletion(main, '', false, 100);
+      expect(
+        rootEntries.some((entry) => entry.name === 'include/' && entry.directory),
+      ).toBe(true);
+
+      expect(await service.includeCompletion(main, '../', false, 100)).toEqual([]);
+      expect(await service.includeCompletion(main, '/etc', false, 100)).toEqual([]);
+      expect(await service.includeCompletion(main, 'ui/', false, 1)).toHaveLength(1);
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+});

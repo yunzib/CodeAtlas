@@ -262,6 +262,57 @@ export function findVisibleLocal(
 }
 
 /**
+ * 列出光标处可见的局部变量与参数。
+ * List locals and parameters visible at the cursor.
+ *
+ * 同名遮蔽只保留最内层/最新的声明；声明位置在光标之后的不返回。
+ * Later declarations shadow earlier ones; declarations after the cursor are excluded.
+ *
+ * @param locals 已收集的局部符号 / Collected local symbols.
+ * @param line 光标行（0-based）/ 0-based line.
+ * @param character 光标列（0-based）/ 0-based column.
+ * @returns 可见符号，按声明位置排序 / Visible symbols sorted by declaration position.
+ */
+export function visibleLocalsAt(
+  locals: readonly LocalVariable[],
+  line: number,
+  character: number,
+): LocalVariable[] {
+  const byName = new Map<string, LocalVariable>();
+  for (const local of locals) {
+    if (
+      !positionWithin(
+        local.scopeStartLine,
+        local.scopeStartCharacter,
+        local.scopeEndLine,
+        local.scopeEndCharacter,
+        line,
+        character,
+      )
+    ) {
+      continue;
+    }
+    if (line < local.line || (line === local.line && character < local.character)) {
+      continue;
+    }
+    const current = byName.get(local.name);
+    if (
+      !current ||
+      local.line > current.line ||
+      (local.line === current.line && local.character > current.character)
+    ) {
+      byName.set(local.name, local);
+    }
+  }
+  return [...byName.values()].sort(
+    (left, right) =>
+      left.line - right.line ||
+      left.character - right.character ||
+      left.name.localeCompare(right.name),
+  );
+}
+
+/**
  * 从声明文本中提取可用的类型名。
  * Extract a usable type name from a declared type text.
  *
@@ -303,6 +354,41 @@ export function memberAccessBefore(
     return undefined;
   }
   return { receiver: match[1], access: match[2] === '->' ? 'arrow' : 'dot' };
+}
+
+/**
+ * 解析光标前的成员补全上下文。
+ * Parse member-completion context before the cursor.
+ *
+ * 与 `memberAccessBefore` 不同，允许操作符后已经输入部分成员名。
+ * Unlike `memberAccessBefore`, a partial member name after the operator is allowed.
+ *
+ * @param linePrefix 光标所在行的前缀文本 / Text on the current line before the cursor.
+ * @returns 接收者、访问形式、已输入成员前缀与替换起点 / Receiver, access, prefix, and replacement start.
+ */
+export function memberCompletionAt(
+  linePrefix: string,
+):
+  | {
+      receiver: string;
+      access: 'arrow' | 'dot';
+      prefix: string;
+      start: number;
+    }
+  | undefined {
+  const match = /([A-Za-z_][A-Za-z0-9_]*)\s*(->|\.)\s*([A-Za-z_][A-Za-z0-9_]*)?$/.exec(
+    linePrefix,
+  );
+  if (!match?.[1] || !match[2] || match.index === undefined) {
+    return undefined;
+  }
+  const prefix = match[3] ?? '';
+  return {
+    receiver: match[1],
+    access: match[2] === '->' ? 'arrow' : 'dot',
+    prefix,
+    start: match.index + match[0].length - prefix.length,
+  };
 }
 
 /**

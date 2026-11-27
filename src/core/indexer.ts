@@ -47,6 +47,7 @@ import type {
   IndexStats,
   IndexStatus,
   IndexerInitOptions,
+  IncludeCompletionEntry,
   ModuleInfo,
   ModuleResolution,
   ModuleSummary,
@@ -157,6 +158,47 @@ const FALLBACK_CACHE_LIMIT = 200;
 
 /** 单个根目录扫描结果最多缓存的条目数 / Maximum files cached per scan root. */
 const SCAN_CACHE_MAX_FILES = 20_000;
+
+/** include 补全最多读取的根目录数 / Root cap for include completion. */
+const MAX_INCLUDE_COMPLETION_ROOTS = 32;
+/** include 补全单个目录最多检查的条目数 / Entry cap inspected per directory. */
+const MAX_INCLUDE_COMPLETION_ENTRIES = 1000;
+
+/** 可作为 include 目标的文件扩展名 / File extensions offered by include completion. */
+const INCLUDE_COMPLETION_EXTENSIONS = new Set([
+  '.h',
+  '.hh',
+  '.hpp',
+  '.hxx',
+  '.h++',
+  '.inl',
+  '.ipp',
+  '.tpp',
+  '.tcc',
+  '.inc',
+  '.def',
+  '.c',
+  '.cc',
+  '.cpp',
+  '.cxx',
+  '.c++',
+  '.m',
+  '.mm',
+  '.s',
+  '.asm',
+]);
+
+/**
+ * 判断文件是否可作为 include 补全候选。
+ * Whether a file is a plausible include target.
+ *
+ * @param name 文件名 / File name.
+ * @returns 扩展名属于源码/头文件时为 true / True for source or header extensions.
+ */
+function isIncludeCompletionFile(name: string): boolean {
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 && INCLUDE_COMPLETION_EXTENSIONS.has(name.slice(dot).toLowerCase());
+}
 
 /**
  * 对端发现时单次扫描的文件上限。
@@ -544,6 +586,110 @@ export class IndexerService {
    */
   findDefinitions(options: SearchOptions): SymbolRecord[] {
     return this.store?.findDefinitions(options) ?? [];
+  }
+
+  /**
+   * 按类型/命名空间列成员，供成员补全使用。
+   * List members of a type or namespace for member completion.
+   *
+   * @param scope 类型或命名空间 / Type or namespace name.
+   * @param limit 最大返回数 / Maximum rows.
+   * @returns 成员符号 / Member symbols.
+   */
+  listMembers(scope: string, limit = 500): SymbolRecord[] {
+    return this.store?.listMembers(scope, limit) ?? [];
+  }
+
+  /**
+   * 列出 include 路径补全候选。
+   * List include-path completion candidates.
+   *
+   * 只读取候选根下的一层目录，不递归、不写索引。已输入路径按 `/` 拆分：
+   * 最后一段作为名字前缀，前面的目录在根目录下做有界 `readdir`。
+   * 目录以 `/` 结尾；`..`、绝对路径和逃逸出根的目录一律拒绝。
+   * Reads one directory level per root; rejects `..`, absolute paths, and root escapes.
+   *
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param prefix 已输入的 include 路径 / Typed include path.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @param limit 最大候选数 / Maximum candidates.
+   * @returns 去重后的目录与文件候选 / De-duplicated directory and file candidates.
+   */
+  async includeCompletion(
+    filePath: string,
+    prefix: string,
+    quoted: boolean,
+    limit = 100,
+  ): Promise<IncludeCompletionEntry[]> {
+    const target = prefix.replace(/\\/g, '/');
+    const rawSegments = target.split('/');
+    if (rawSegments.some((segment) => segment === '..')) {
+      return [];
+    }
+    if (path.isAbsolute(target) || /^[A-Za-z]:/.test(target)) {
+      return [];
+    }
+
+    const directoryOnly = target.endsWith('/');
+    const segments = rawSegments.filter((segment) => segment.length > 0 && segment !== '.');
+    const base = directoryOnly ? '' : (segments.pop() ?? '');
+    const directoryPrefix = segments.join('/');
+    const cap = Math.max(1, Math.min(200, Math.floor(limit)));
+    const lowerBase = base.toLowerCase();
+    const roots = await this.includeCompletionRoots(filePath, quoted);
+    const results: IncludeCompletionEntry[] = [];
+    const seen = new Set<string>();
+
+    for (const root of roots) {
+      if (results.length >= cap) {
+        break;
+      }
+      const directory = path.resolve(root, directoryPrefix);
+      const relative = path.relative(root, directory);
+      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        continue;
+      }
+      let entries;
+      try {
+        entries = await fs.readdir(directory, { withFileTypes: true });
+      } catch {
+        // 根目录不存在或不可读；继续尝试下一个候选根。
+        continue;
+      }
+      entries.sort((left, right) => left.name.localeCompare(right.name));
+      let inspected = 0;
+      for (const entry of entries) {
+        if (inspected++ >= MAX_INCLUDE_COMPLETION_ENTRIES || results.length >= cap) {
+          break;
+        }
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        if (base && !entry.name.toLowerCase().startsWith(lowerBase)) {
+          continue;
+        }
+        const directoryEntry = entry.isDirectory();
+        if (!directoryEntry && !isIncludeCompletionFile(entry.name)) {
+          continue;
+        }
+        const name = `${directoryPrefix ? `${directoryPrefix}/` : ''}${entry.name}${
+          directoryEntry ? '/' : ''
+        }`;
+        const key = name.toLowerCase();
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        results.push({ name, directory: directoryEntry, root });
+      }
+    }
+
+    // 目录排在前，方便继续输入下一级；文件按名字稳定排序。
+    results.sort(
+      (left, right) =>
+        Number(right.directory) - Number(left.directory) || left.name.localeCompare(right.name),
+    );
+    return results;
   }
 
   /**
@@ -2908,6 +3054,61 @@ export class IndexerService {
       ...this.config.includePaths,
       ...(this.config.resolvePaths ?? []),
     ]);
+  }
+
+  /**
+   * 计算 include 补全的候选根目录。
+   * Resolve candidate roots for include completion.
+   *
+   * 与 F12 的 include 顺序保持一致：双引号先看当前目录，再看配置根与推断项目根，
+   * 最后补充祖先目录；每个根都展开 `include/`、`include/uapi/` 与
+   * `arch/<arch>/include/` 变体。结果去重并限制数量。
+   * Mirrors include resolution: current directory, configured roots, inferred root, ancestors.
+   *
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @returns 去重后的绝对根目录 / De-duplicated absolute roots.
+   */
+  private async includeCompletionRoots(filePath: string, quoted: boolean): Promise<string[]> {
+    const roots = new Set<string>();
+    const arch = this.resolveArchHint(filePath);
+    const addVariants = (root: string): void => {
+      const resolved = path.resolve(root);
+      roots.add(resolved);
+      roots.add(path.join(resolved, 'include'));
+      roots.add(path.join(resolved, 'include', 'uapi'));
+      if (arch) {
+        roots.add(path.join(resolved, 'arch', arch, 'include'));
+        roots.add(path.join(resolved, 'arch', arch, 'include', 'uapi'));
+      }
+    };
+
+    if (quoted) {
+      // 引号 include 只优先当前目录；是否还有 include/ 由后面的根展开。
+      roots.add(path.dirname(path.resolve(filePath)));
+    }
+    for (const root of this.includeRoots()) {
+      addVariants(root);
+    }
+    const inferred = await inferProjectRoot(filePath);
+    if (inferred) {
+      addVariants(inferred);
+    }
+    if (!quoted) {
+      // 尖括号 include 的最后兜底也是当前目录，与 F12 的候选顺序一致。
+      roots.add(path.dirname(path.resolve(filePath)));
+    }
+
+    let ancestor = path.dirname(path.dirname(path.resolve(filePath)));
+    for (let depth = 0; depth < 6; depth++) {
+      addVariants(ancestor);
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        break;
+      }
+      ancestor = parent;
+    }
+    return [...roots].slice(0, MAX_INCLUDE_COMPLETION_ROOTS);
   }
 
   /**

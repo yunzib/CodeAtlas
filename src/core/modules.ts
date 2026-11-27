@@ -25,6 +25,9 @@ export const MODULE_INTERFACE_PATTERN = new RegExp(
 const IMPORT_PATTERN =
   /^\s*(?:export\s+)?import\s+(?:<[^>]+>|([A-Za-z_][\w.]*(?:::[A-Za-z_]\w*)*(?::[A-Za-z_]\w*)?))\s*;/gm;
 
+/** 未闭合的 import 模块名前缀 / Unclosed import module prefix regex. */
+const IMPORT_COMPLETION_PATTERN = /\b(?:export\s+)?import\s+([A-Za-z_][\w.:]*)$/;
+
 /**
  * 提取文档 import 的模块名。
  * Extract module names imported by a document.
@@ -60,6 +63,32 @@ export function isProjectModuleName(name: string): boolean {
     return false;
   }
   return /^[A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*$/.test(trimmed);
+}
+
+/**
+ * 解析光标前的未闭合 import 模块名前缀。
+ * Parse an unclosed import module prefix before the cursor.
+ *
+ * `import foo` / `export import foo.bar.` 这类尚未输入分号的位置可用；
+ * header import（`import <string>`）与注释后的文字不识别。
+ * Handles incomplete named imports only; header imports and comments are ignored.
+ *
+ * @param linePrefix 光标前的整行文本 / Full line text before the cursor.
+ * @returns 已输入模块名前缀与替换起点 / Typed module prefix and replacement start.
+ */
+export function importCompletionAt(
+  linePrefix: string,
+): { prefix: string; start: number } | undefined {
+  const match = IMPORT_COMPLETION_PATTERN.exec(linePrefix);
+  if (!match || match.index === undefined) {
+    return undefined;
+  }
+  const comment = linePrefix.indexOf('//');
+  if (comment >= 0 && match.index > comment) {
+    return undefined;
+  }
+  const prefix = match[1] ?? '';
+  return { prefix, start: linePrefix.length - prefix.length };
 }
 
 /**

@@ -209,6 +209,22 @@ export interface ModuleResolution {
   location?: SourceLocation;
 }
 
+/**
+ * include 路径补全候选。
+ * One include-path completion candidate.
+ *
+ * `name` 已包含用户输入的目录前缀，可直接替换当前路径片段；目录以 `/` 结尾。
+ * `name` already includes the typed directory prefix and directories end with `/`.
+ */
+export interface IncludeCompletionEntry {
+  /** 可插入的路径 / Insertable path. */
+  name: string;
+  /** 是否为目录 / Whether the candidate is a directory. */
+  directory: boolean;
+  /** 读取该候选的根目录 / Root directory the entry was read from. */
+  root: string;
+}
+
 /** 数据库中的符号记录 / A symbol record loaded from the database. */
 export interface SymbolRecord extends ExtractedSymbol {
   id: number;

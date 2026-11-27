@@ -15,9 +15,24 @@
 
 import * as vscode from 'vscode';
 import { findCallContextAt } from '../core/callContext';
+import {
+  COMPLETION_KEYWORDS,
+  COMPLETION_SNIPPETS,
+  matchCompletionScore,
+} from '../core/completion';
 import { parseParameterList } from '../core/declaration';
-import { headerUnitImportAt, includeDirectiveAt, moduleDirectiveAt } from '../core/directives';
-import { moduleScopeAt, parseImportedModules } from '../core/modules';
+import {
+  headerUnitImportAt,
+  includeCompletionAt,
+  includeDirectiveAt,
+  moduleDirectiveAt,
+} from '../core/directives';
+import { memberCompletionAt, visibleLocalsAt } from '../core/locals';
+import {
+  importCompletionAt,
+  moduleScopeAt,
+  parseImportedModules,
+} from '../core/modules';
 import { qualifierBeforeCursor } from '../core/scopes';
 import { emptySyntaxSnapshot } from '../core/syntax';
 import type {
@@ -28,7 +43,10 @@ import type {
 } from '../core/syntax';
 import type { SymbolKind, SymbolRecord } from '../core/types';
 import { canonicalFileUri } from '../core/uri';
-import { isSemanticHighlightingEnabled } from './config';
+import {
+  isCompletionSnippetsEnabled,
+  isSemanticHighlightingEnabled,
+} from './config';
 import { IndexController } from './controller';
 import { DeclarationReader } from './declarationReader';
 import { kindsForCursor, toSymbolKind } from './providers';
@@ -80,6 +98,24 @@ const MAX_SYNTAX_LENGTH = 2 * 1024 * 1024;
 const HOVER_LIMIT = 5;
 const COMPLETION_LIMIT = 100;
 
+/**
+ * 补全来源分组。
+ * Completion source groups.
+ *
+ * `sortText` 以组号开头，数字越小越靠前；组内用四位序号保持稳定顺序。
+ * The leading digit orders sources; a four-digit suffix keeps group order stable.
+ */
+const GROUP = {
+  LOCAL: '0',
+  MEMBER: '1',
+  MODULE_EXPORT: '2',
+  MODULE: '3',
+  INCLUDE: '4',
+  KEYWORD: '5',
+  SNIPPET: '6',
+  GLOBAL: '7',
+} as const;
+
 /** Signature Help 最多展示的候选与签名长度 / Signature candidates and label cap. */
 const SIGNATURE_LIMIT = 3;
 const SIGNATURE_MAX_LENGTH = 1000;
@@ -130,8 +166,13 @@ export class SyntaxController implements vscode.Disposable {
       ),
       vscode.languages.registerCompletionItemProvider(
         SELECTOR,
-        new CodeAtlasCompletionProvider(controller),
+        new CodeAtlasCompletionProvider(controller, this),
         ':',
+        '.',
+        '>',
+        '"',
+        '<',
+        '/',
       ),
       vscode.languages.registerDocumentSymbolProvider(
         SYNTAX_SELECTOR,
@@ -511,58 +552,387 @@ class CodeAtlasSignatureHelpProvider implements vscode.SignatureHelpProvider {
   }
 }
 
-/** 补全：按前缀返回工作区符号 / Completion from indexed workspace symbols. */
+/**
+ * 补全：局部变量、成员、模块、include 路径、关键字与全局符号。
+ * Completion for locals, members, modules, include paths, keywords, and global symbols.
+ *
+ * 按上下文分流，用 `sortText` 分组；不做自动 import/include 编辑，也不做类型推导。
+ * Context-routed with grouped sort text; no automatic edits or type inference.
+ */
 class CodeAtlasCompletionProvider implements vscode.CompletionItemProvider {
-  constructor(private readonly controller: IndexController) {}
+  constructor(
+    private readonly controller: IndexController,
+    private readonly syntax: SyntaxController,
+  ) {}
 
   async provideCompletionItems(
     document: vscode.TextDocument,
     position: vscode.Position,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CompletionList | undefined> {
+    const lineText = document.lineAt(position.line).text;
+    const linePrefix = lineText.slice(0, position.character);
+
+    const include = includeCompletionAt(linePrefix);
+    if (include) {
+      return this.provideIncludeCompletion(document, position, include, token);
+    }
+    // 已闭合的 include/header-unit/import 目标内不提供符号补全。
+    if (
+      includeDirectiveAt(lineText, position.character) ||
+      headerUnitImportAt(lineText, position.character) ||
+      moduleDirectiveAt(lineText, position.character)
+    ) {
+      return undefined;
+    }
+    const importContext = importCompletionAt(linePrefix);
+    if (importContext) {
+      return this.provideModuleNameCompletion(document, position, importContext, token);
+    }
+    const member = memberCompletionAt(linePrefix);
+    if (member) {
+      return this.provideMemberCompletion(document, position, member, token);
+    }
+    return this.provideDefaultCompletion(document, position, linePrefix, token);
+  }
+
+  /**
+   * include 路径候选：目录带 `/`，文件只保留源码/头文件扩展名。
+   * Include-path candidates; directories end with `/`.
+   *
+   * @param document 当前文档 / Current document.
+   * @param position 光标位置 / Cursor position.
+   * @param context 未闭合 include 上下文 / Unclosed include context.
+   * @param token 取消标记 / Cancellation token.
+   * @returns 补全列表 / Completion list.
+   */
+  private async provideIncludeCompletion(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    context: { quoted: boolean; prefix: string; start: number },
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CompletionList | undefined> {
+    const entries = await this.controller.includeCompletion(
+      document,
+      context.prefix,
+      context.quoted,
+    );
+    if (token.isCancellationRequested) {
+      return undefined;
+    }
+    const range = new vscode.Range(
+      position.line,
+      context.start,
+      position.line,
+      position.character,
+    );
+    const items = entries.map((entry, index) => {
+      const item = new vscode.CompletionItem(
+        entry.name,
+        entry.directory ? vscode.CompletionItemKind.Folder : vscode.CompletionItemKind.File,
+      );
+      item.detail = entry.directory ? 'include directory' : 'include file';
+      item.filterText = entry.name;
+      item.insertText = entry.name;
+      item.range = range;
+      item.sortText = groupSort(GROUP.INCLUDE, index);
+      return item;
+    });
+    return items.length > 0 ? new vscode.CompletionList(items, false) : undefined;
+  }
+
+  /**
+   * import 模块名候选。
+   * Module-name candidates for `import`.
+   *
+   * @param document 当前文档 / Current document.
+   * @param position 光标位置 / Cursor position.
+   * @param context 未闭合 import 上下文 / Unclosed import context.
+   * @param token 取消标记 / Cancellation token.
+   * @returns 补全列表 / Completion list.
+   */
+  private async provideModuleNameCompletion(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    context: { prefix: string; start: number },
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CompletionList | undefined> {
+    const modules = await this.controller.listModules(500);
+    if (token.isCancellationRequested) {
+      return undefined;
+    }
+    const scored = modules
+      .map((module) => ({
+        module,
+        score: matchCompletionScore(module.name, context.prefix),
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort(
+        (left, right) =>
+          right.score - left.score || left.module.name.localeCompare(right.module.name),
+      )
+      .slice(0, COMPLETION_LIMIT);
+    const range = new vscode.Range(
+      position.line,
+      context.start,
+      position.line,
+      position.character,
+    );
+    const items = scored.map(({ module }, index) => {
+      const item = new vscode.CompletionItem(module.name, vscode.CompletionItemKind.Module);
+      item.detail = `module · ${module.files} file${module.files === 1 ? '' : 's'}`;
+      item.documentation = new vscode.MarkdownString(`Imported module \`${module.name}\`.`);
+      item.filterText = module.name;
+      item.insertText = module.name;
+      item.range = range;
+      item.sortText = groupSort(GROUP.MODULE, index);
+      return item;
+    });
+    return items.length > 0 ? new vscode.CompletionList(items, false) : undefined;
+  }
+
+  /**
+   * 成员候选：由局部变量类型或 `this` 所在类型查询成员。
+   * Member candidates from the local's type hint or the enclosing type of `this`.
+   *
+   * @param document 当前文档 / Current document.
+   * @param position 光标位置 / Cursor position.
+   * @param member 成员访问上下文 / Member-access context.
+   * @param token 取消标记 / Cancellation token.
+   * @returns 补全列表 / Completion list.
+   */
+  private async provideMemberCompletion(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    member: {
+      receiver: string;
+      access: 'arrow' | 'dot';
+      prefix: string;
+      start: number;
+    },
+    token: vscode.CancellationToken,
+  ): Promise<vscode.CompletionList | undefined> {
+    const records = await this.memberCandidates(document, position, member.receiver);
+    if (token.isCancellationRequested) {
+      return undefined;
+    }
+    const scored = records
+      .map((record) => ({ record, score: matchCompletionScore(record.name, member.prefix) }))
+      .filter((entry) => entry.score > 0)
+      .sort(
+        (left, right) =>
+          right.score - left.score || left.record.name.localeCompare(right.record.name),
+      );
+    const range = new vscode.Range(
+      position.line,
+      member.start,
+      position.line,
+      position.character,
+    );
+    const seen = new Set<string>();
+    const items: vscode.CompletionItem[] = [];
+    for (const { record } of scored) {
+      if (seen.has(record.name)) {
+        continue;
+      }
+      seen.add(record.name);
+      const item = toCompletionItem(record, GROUP.MEMBER, items.length, 'member');
+      item.range = range;
+      items.push(item);
+      if (items.length >= COMPLETION_LIMIT) {
+        break;
+      }
+    }
+    return items.length > 0 ? new vscode.CompletionList(items, false) : undefined;
+  }
+
+  /**
+   * 普通补全：局部变量、模块导出、关键字/片段与全局符号。
+   * Default completion: locals, module exports, keywords/snippets, and global symbols.
+   *
+   * @param document 当前文档 / Current document.
+   * @param position 光标位置 / Cursor position.
+   * @param linePrefix 光标前行文本 / Line text before the cursor.
+   * @param token 取消标记 / Cancellation token.
+   * @returns 补全列表 / Completion list.
+   */
+  private async provideDefaultCompletion(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    linePrefix: string,
+    token: vscode.CancellationToken,
   ): Promise<vscode.CompletionList | undefined> {
     const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
     const prefix = wordRange ? document.getText(wordRange) : '';
-    const linePrefix = document.lineAt(position.line).text.slice(0, position.character);
     const scope = moduleScopeAt(linePrefix);
-    if (prefix.length < 2 && !scope) {
-      return undefined;
-    }
-
-    // import 过的模块导出优先：这是阶段四的模块桥接补全。
-    const imported = parseImportedModules(document.getText());
-    const moduleSymbols = imported.length > 0 ? await this.controller.moduleExports(imported) : [];
-    const lower = prefix.toLowerCase();
-    const filteredModules = moduleSymbols.filter(
-      (record) =>
-        (scope ? record.scope === scope || record.qualifiedName.startsWith(`${scope}::`) : true) &&
-        (prefix ? record.name.toLowerCase().startsWith(lower) : true),
-    );
-
-    const records =
-      prefix.length >= 2
-        ? await this.controller.search(prefix, document.uri, position.line)
-        : [];
-    const moduleIds = new Set(filteredModules.map((record) => record.id));
-    const seen = new Set<number>();
-    const combined = [...filteredModules, ...records]
-      .filter((record) => {
-        if (seen.has(record.id)) {
-          return false;
-        }
-        seen.add(record.id);
-        return true;
-      })
-      .slice(0, COMPLETION_LIMIT);
-
-    if (combined.length === 0) {
-      return undefined;
-    }
     const range = wordRange ?? new vscode.Range(position, position);
-    const items = combined.map((record, index) => {
-      const item = toCompletionItem(record, index, moduleIds.has(record.id) ? 'module export' : undefined);
+    const items: vscode.CompletionItem[] = [];
+    const seen = new Set<string>();
+    const push = (item: vscode.CompletionItem): void => {
+      if (seen.has(item.label.toString())) {
+        return;
+      }
+      seen.add(item.label.toString());
+      items.push(item);
+    };
+
+    const snapshot = await this.syntax.analyze(document);
+    if (token.isCancellationRequested) {
+      return undefined;
+    }
+    const locals = visibleLocalsAt(snapshot.locals, position.line, position.character)
+      .map((local) => ({ local, score: matchCompletionScore(local.name, prefix) }))
+      .filter((entry) => entry.score > 0)
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          Number(right.local.kind === 'parameter') -
+            Number(left.local.kind === 'parameter') ||
+          left.local.name.localeCompare(right.local.name),
+      );
+    for (const { local } of locals) {
+      const item = new vscode.CompletionItem(local.name, vscode.CompletionItemKind.Variable);
+      item.detail = `${local.kind} · ${local.typeText || 'auto'}`;
+      item.documentation = new vscode.MarkdownString(
+        `\`${local.typeText || 'auto'} ${local.name}\``,
+      );
+      item.filterText = local.name;
       item.range = range;
-      return item;
-    });
-    return new vscode.CompletionList(items, false);
+      item.sortText = groupSort(GROUP.LOCAL, items.length);
+      push(item);
+      if (items.length >= COMPLETION_LIMIT) {
+        return new vscode.CompletionList(items, false);
+      }
+    }
+
+    const imported = parseImportedModules(document.getText());
+    if (imported.length > 0 && (prefix.length > 0 || scope)) {
+      const moduleSymbols = await this.controller.moduleExports(imported);
+      if (token.isCancellationRequested) {
+        return undefined;
+      }
+      const scored = moduleSymbols
+        .filter(
+          (record) =>
+            !scope ||
+            record.scope === scope ||
+            record.qualifiedName.startsWith(`${scope}::`),
+        )
+        .map((record) => ({
+          record,
+          score: matchCompletionScore(record.name, prefix),
+        }))
+        .filter((entry) => entry.score > 0)
+        .sort(
+          (left, right) =>
+            right.score - left.score || left.record.name.localeCompare(right.record.name),
+        );
+      for (const { record } of scored) {
+        const item = toCompletionItem(record, GROUP.MODULE_EXPORT, items.length, 'module export');
+        item.range = range;
+        push(item);
+        if (items.length >= COMPLETION_LIMIT) {
+          return new vscode.CompletionList(items, false);
+        }
+      }
+    }
+
+    if (prefix.length > 0) {
+      // 片段先入，同名关键字被去重；关闭片段时仍保留关键字。
+      if (isCompletionSnippetsEnabled()) {
+        for (const snippet of COMPLETION_SNIPPETS) {
+          if (matchCompletionScore(snippet.label, prefix) <= 0) {
+            continue;
+          }
+          const item = new vscode.CompletionItem(
+            snippet.label,
+            vscode.CompletionItemKind.Snippet,
+          );
+          item.insertText = new vscode.SnippetString(snippet.insertText);
+          item.detail = snippet.detail;
+          item.filterText = snippet.label;
+          item.range = range;
+          item.sortText = groupSort(GROUP.SNIPPET, items.length);
+          push(item);
+        }
+      }
+      for (const keyword of COMPLETION_KEYWORDS) {
+        if (matchCompletionScore(keyword, prefix) <= 0) {
+          continue;
+        }
+        const item = new vscode.CompletionItem(keyword, vscode.CompletionItemKind.Keyword);
+        item.detail = 'keyword';
+        item.filterText = keyword;
+        item.range = range;
+        item.sortText = groupSort(GROUP.KEYWORD, items.length);
+        push(item);
+        if (items.length >= COMPLETION_LIMIT) {
+          break;
+        }
+      }
+    }
+
+    // 全局候选仍走 FTS 前缀查询；Prefix>=2 才发起，避免一次命中整库。
+    if (prefix.length >= 2 || (scope && prefix.length >= 1)) {
+      const records = await this.controller.search(prefix, document.uri, position.line);
+      if (token.isCancellationRequested) {
+        return undefined;
+      }
+      for (const record of records) {
+        const item = toCompletionItem(record, GROUP.GLOBAL, items.length);
+        item.range = range;
+        push(item);
+        if (items.length >= COMPLETION_LIMIT) {
+          break;
+        }
+      }
+    }
+
+    items.sort((left, right) => String(left.sortText).localeCompare(String(right.sortText)));
+    return items.length > 0
+      ? new vscode.CompletionList(items.slice(0, COMPLETION_LIMIT), false)
+      : undefined;
+  }
+
+  /**
+   * 查询成员候选：已知类型优先，未知类型回退当前文件成员。
+   * Resolve member candidates, falling back to members of the current file.
+   *
+   * @param document 当前文档 / Current document.
+   * @param position 光标位置 / Cursor position.
+   * @param receiver 接收者 / Receiver.
+   * @returns 成员符号 / Member symbols.
+   */
+  private async memberCandidates(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    receiver: string,
+  ): Promise<SymbolRecord[]> {
+    let fileSymbols: SymbolRecord[] | undefined;
+    const loadFileSymbols = async (): Promise<SymbolRecord[]> => {
+      fileSymbols ??= await this.controller.getSymbolsByFile(document.uri);
+      return fileSymbols;
+    };
+
+    let scope: string | undefined;
+    if (receiver === 'this') {
+      scope = enclosingContainer(await loadFileSymbols(), position.line)?.qualifiedName;
+    } else {
+      const snapshot = await this.syntax.analyze(document);
+      scope = visibleLocalsAt(snapshot.locals, position.line, position.character).find(
+        (local) => local.name === receiver,
+      )?.typeName;
+    }
+    if (scope) {
+      const members = await this.controller.listMembers(scope, 500);
+      if (members.length > 0) {
+        return members;
+      }
+    }
+    return (await loadFileSymbols()).filter(
+      (record) =>
+        record.kind === 'field' || record.kind === 'method' || record.kind === 'enumerator',
+    );
   }
 }
 
@@ -645,8 +1015,7 @@ class CodeAtlasSemanticTokensProvider
 }
 
 /** 判断位置是否落在语法特性范围内 / Whether a position lies inside a syntax feature range. */
-function containsPosition(feature: SyntaxFeatureInfo, position: vscode.Position): boolean {
-  const afterStart =
+function containsPosition(feature: SyntaxFeatureInfo, position: vscode.Position): boolean {  const afterStart =
     position.line > feature.startLine ||
     (position.line === feature.startLine && position.character >= feature.startCharacter);
   const beforeEnd =
@@ -817,10 +1186,43 @@ function clampText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** 构造补全分组排序键 / Build a grouped completion sort key. */
+function groupSort(group: string, rank: number): string {
+  return `${group}${Math.min(rank, 9999).toString().padStart(4, '0')}`;
+}
+
+/**
+ * 找到包含光标的最内层类型定义。
+ * Find the innermost class/struct/union containing the cursor line.
+ *
+ * @param records 当前文件符号 / Symbols of the current file.
+ * @param line 光标行（0-based）/ 0-based cursor line.
+ * @returns 容器类型；不在类型内时为 undefined / Enclosing type, or undefined.
+ */
+function enclosingContainer(
+  records: readonly SymbolRecord[],
+  line: number,
+): SymbolRecord | undefined {
+  let best: SymbolRecord | undefined;
+  for (const record of records) {
+    if (record.kind !== 'class' && record.kind !== 'struct' && record.kind !== 'union') {
+      continue;
+    }
+    if (record.line > line || record.rangeEndLine < line) {
+      continue;
+    }
+    if (!best || record.line > best.line) {
+      best = record;
+    }
+  }
+  return best;
+}
+
 /** 构造补全项 / Build a completion item from a symbol record. */
 function toCompletionItem(
   record: SymbolRecord,
-  index: number,
+  group: string,
+  rank: number,
   detailPrefix?: string,
 ): vscode.CompletionItem {
   const item = new vscode.CompletionItem(record.name, toCompletionItemKind(record.kind));
@@ -829,8 +1231,9 @@ function toCompletionItem(
   item.documentation = new vscode.MarkdownString(
     `**${record.kind}** \`${record.qualifiedName}\`\n\n${record.conditional ? `conditional: \`${record.conditionalExpr}\`` : ''}`,
   );
-  // 用序号补齐排序，保持 Store 的候选顺序。
-  item.sortText = index.toString().padStart(4, '0');
+  item.filterText = record.name;
+  // 组号 + 组内序号，保持同一来源的候选顺序。
+  item.sortText = groupSort(group, rank);
   return item;
 }
 

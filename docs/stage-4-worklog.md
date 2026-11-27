@@ -1162,3 +1162,36 @@ npm run package
 - 新增 `scripts/acceptance-stage7.mjs`：`syntax.calls`、`resolveIncludeInfo`、`resolveModuleInfo` 的 Worker 契约。
 - `npm run check`：26 个测试文件、214 个测试通过；`acceptance:stage7` 通过。
 - 限制：Hover/Signature Help 的真实 VS Code Markdown/参数切换 UI 仍需手工验收；include Hover 不触发 F12 的引号 include 工作区扫描；dirty 文档回退首行签名；不实现 Inlay Hints。
+
+## 36. 0.1.37：核心补全
+
+### 36.1 需求与边界
+
+- §3.3 补全；用户选择“核心补全”：局部变量/参数、轻量成员、关键字/片段、include 路径、import 模块名、来源分组与有限模糊匹配。
+- 不做自动 `import` / 自动补 `#include` 的 `additionalTextEdits`，不做 clangd 等 Provider 的跨来源去重；宏参数补全、完整类型推导不在本轮。
+- 成员只做语法级类型提示：局部变量的声明类型名或 `this` 所在 class/struct/union；推断不出时回退当前文件成员。
+- include 补全只读候选根下一层目录，不递归、不写索引；拒绝 `..`、绝对路径和根目录逃逸。
+- 不升 schema；不需要重建索引。
+
+### 36.2 实现
+
+- 新增 `src/core/completion.ts`：`matchCompletionScore`（大小写不敏感前缀 > 驼峰/下划线分段前缀 > 子序列 > 单字符编辑/换位）；关键字复用 `syntax.ts` 导出的 `CPP_KEYWORDS`，过滤 `pre`/`post`/`assert`；`COMPLETION_SNIPPETS` 提供 for/while/switch/namespace/class/struct。
+- `src/core/locals.ts`：新增 `visibleLocalsAt()`（作用域 + 声明位置 + 同名最新）与 `memberCompletionAt()`（`obj.`/`ptr->` + 已输入部分成员名与替换起点）。
+- `src/core/directives.ts` / `src/core/modules.ts`：新增未闭合 `#include` / `import` 前缀解析，返回前缀与替换起点；注释后的文本不识别。
+- Store：`SqliteStore.listMembers(scope, limit)` 只查 `field/method/enumerator`，`scope` 精确或 `::` 后缀匹配；`IndexerService.listMembers()` 透传。
+- include 补全：`IndexerService.includeCompletion(filePath, prefix, quoted, limit)` 复用 include 解析口径（当前目录、include 根、`include/`、`include/uapi/`、`arch/<arch>/include/`、推断项目根与祖先目录），最多 32 个根、单目录检查 1000 项、总候选 100；目录带 `/`，文件只留源码/头文件扩展名。
+- Worker/Controller：新增 `members` 与 `includeCompletion` RPC 及对应方法。
+- Provider 重写：
+  - 触发字符 `: . > " < /`；未闭合 include/import 先分流，已闭合指令内不提供符号补全；
+  - 成员由局部类型或 `this` 容器查询 `listMembers`，失败回退当前文件成员；
+  - 普通补全依次加入局部变量、模块导出、关键字/片段、全局 FTS 前缀候选，按名字去重；
+  - `sortText` 分组 0 局部、1 成员、2 模块导出、3 模块名、4 include、5 关键字、6 片段、7 全局；`filterText` 用实际插入文本；每个 await 后检查取消。
+- 设置：新增 `codeatlas.completion.snippets`（默认 false）。
+
+### 36.3 验证
+
+- 新增 `test/completion.test.ts`（9）：模糊匹配四档、关键字/片段、`visibleLocalsAt` 作用域/遮蔽/未来声明、成员 `./->`/替换位置、include/import 前缀与注释/闭合排除。
+- `test/store.test.ts` 增加 `listMembers` 精确/后缀/kind/limit；`test/indexer.test.ts` 增加 include 补全的目录/扩展名过滤、`..`/绝对路径拒绝与上限。
+- 新增 `scripts/acceptance-stage8.mjs`：`members`、`includeCompletion`、`listModules`、`search` 的 Worker 契约。
+- `npm run check`：27 个测试文件、225 个测试通过；`acceptance:stage8` 通过。
+- 限制：CompletionItem 的分组排序、片段开关与 clangd 共存仍需在 VS Code UI 手工验收；成员候选不做重载/模板/宏类型推导；不提供自动 import/include 编辑。

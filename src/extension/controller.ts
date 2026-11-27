@@ -27,6 +27,7 @@ import type {
   IndexHealth,
   IndexSaveError,
   IndexStatus,
+  IncludeCompletionEntry,
   ModuleInfo,
   ModuleResolution,
   ModuleSummary,
@@ -546,6 +547,48 @@ export class IndexController implements vscode.Disposable {
       return [];
     }
     return this.client.request<ModuleSummary[]>('listModules', { limit });
+  }
+
+  /**
+   * 按类型/命名空间列成员。
+   * List members of a type or namespace.
+   *
+   * @param scope 类型或命名空间 / Type or namespace name.
+   * @param limit 最大返回数 / Maximum rows.
+   * @returns 成员符号；Worker 未启动时为空数组 / Members, or [].
+   */
+  async listMembers(scope: string, limit = 500): Promise<SymbolRecord[]> {
+    if (!this.client || !scope.trim()) {
+      return [];
+    }
+    return this.client.request<SymbolRecord[]>('members', { scope, limit });
+  }
+
+  /**
+   * 列出 include 路径候选。
+   * List include-path candidates.
+   *
+   * @param document 当前文档 / Current document.
+   * @param prefix 已输入路径 / Typed path.
+   * @param quoted 是否双引号 include / Whether the directive used quotes.
+   * @param limit 最大候选数 / Maximum candidates.
+   * @returns 目录与文件候选；Worker 未启动时为空数组 / Candidates, or [].
+   */
+  async includeCompletion(
+    document: vscode.TextDocument,
+    prefix: string,
+    quoted: boolean,
+    limit = 100,
+  ): Promise<IncludeCompletionEntry[]> {
+    if (!this.client || document.uri.scheme !== 'file') {
+      return [];
+    }
+    return this.client.request<IncludeCompletionEntry[]>('includeCompletion', {
+      path: document.uri.fsPath,
+      prefix,
+      quoted,
+      limit,
+    });
   }
 
   /**

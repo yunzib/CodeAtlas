@@ -173,6 +173,21 @@ export function isSemanticHighlightingEnabled(): boolean {
 }
 
 /**
+ * 是否在补全中提供代码片段。
+ * Whether completion offers snippets.
+ *
+ * 默认关闭，避免默认插入多行代码；关闭时仍提供关键字补全。
+ * Off by default; keyword completion remains available.
+ *
+ * @returns 启用时为 true / True when enabled.
+ */
+export function isCompletionSnippetsEnabled(): boolean {
+  return vscode.workspace
+    .getConfiguration('codeatlas')
+    .get<boolean>('completion.snippets', false);
+}
+
+/**
  * 读取诊断配置。
  * Read diagnostics configuration.
  *

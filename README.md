@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.36-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.37-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -40,7 +40,7 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - 调用层级：右键 `Show Call Hierarchy` 或 `Shift+Alt+H`，入边按调用者函数分组（声明文件 + 直接 includer），出边列出函数体内的被调用名并尽量解析到声明；侧边栏树与 Peek 浮层由 VS Code 渲染。
 - 上下文窗口：`CodeAtlas: Show Symbol Context` 在侧边只读视图里显示光标处符号的定义片段，不离开当前文件。
 - Device Tree：`dts`/`dtsi` 进入索引，`label:` 与 `&label` 支持定义跳转，节点名、标签、属性、引用、注释与字符串有语义高亮，节点块可折叠。
-- 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
+- 补全：当前文档的局部变量/参数、`obj.`/`ptr->` 成员、`import` 模块名、include 路径、关键字与少量可选片段；按来源分组排序，支持有限模糊匹配。`import foo;` 后的模块导出补全保留。
 - Signature Help：在函数调用参数列表中显示参数名、类型与 `@param` 说明；输入 `(` 或 `,` 触发，最多展示 3 个索引候选，不做重载决议。
 - Hover 增强：优先读取声明文件展示完整签名、文档注释与参数说明；宏只显示声明不展开；`#include` / header unit / `import` / `module` 目标显示解析路径与索引状态。
 - 语义高亮开关：`codeatlas.syntax.semanticHighlighting=false` 可关闭 CodeAtlas Semantic Tokens，避免与 clangd 重叠。
@@ -61,10 +61,10 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 2. 打开包含 C/C++ 源码的工作区；状态栏显示索引进度。
 3. 打开文件后会自动增量索引该文件；若文件声明了 C++20 模块，还会按模块名补齐接口/实现与直接 import 的模块。点击状态栏播放图标可启动全量索引，运行中点击可停止。
 4. `Ctrl/Cmd+T` 搜索工作区符号；`F12`/`Ctrl+Click` 跳转定义。
-5. 悬停查看签名与位置；输入两个字符以上可获得索引符号补全。
+5. 悬停查看签名与位置；输入标识符可获得局部变量/参数、关键字、模块导出与索引符号补全；输入 `obj.` / `ptr->` 获得轻量成员补全；`#include "..."` 内输入路径可获得 include 候选。
 6. 点击 Activity Bar 的 CodeAtlas 图标，展开 `Symbols` 浏览模块、文件、imports、exports 与符号分组。
 7. 点击侧边栏标题栏的搜索图标，或执行命令 `CodeAtlas: Search Symbols`，在编辑区打开 Webview 搜索；执行 `CodeAtlas: Search Text in Folder`（或 Explorer 右键文件夹）打开目录文本搜索。
-8. 在 `.cppm` 文件 `import foo;` 后，输入 `foo::` 或标识符前缀可获得模块导出补全。
+8. 在 `.cppm` 文件 `import foo;` 后，输入 `foo::` 或标识符前缀可获得模块导出补全；输入 `import ` 时可直接补全已索引模块名。
 9. 命令面板提供 `CodeAtlas: Reindex Workspace`、`CodeAtlas: Show Index Status`、`CodeAtlas: Show Index Health`、`CodeAtlas: Show Workspace Diagnostics`、`CodeAtlas: Find References (Search)`、`CodeAtlas: Show Symbol Context` 与 `CodeAtlas: Refresh Symbol Tree`。
 10. 编辑器右键 `CodeAtlas: Find References (Search)` 会在 VS Code 搜索面板中查找当前标识符的引用；file-local 符号只搜当前文件，其他符号是全工作区文本搜索，可能包含注释/宏/重名。
 11. `Shift+F12` 使用索引版引用查找：只返回调用与取地址位置，候选文件是声明文件及其直接 includer。
@@ -138,7 +138,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | 功能 | 当前能力 | 边界 |
 | --- | --- | --- |
 | 悬停 Hover | 符号种类、限定名、签名、文件位置、条件编译标记；无符号时回退显示 C++20/26 特性（module/import/concept/contract/reflection/splice） | 依赖索引；局部变量/参数不在索引中；不做类型推导 |
-| 补全 Completion | 按索引前缀搜索工作区符号；`import foo;` 后支持 `foo::` 的模块导出补全；`:` 为触发字符 | 只有全局/模块导出符号；没有局部变量、参数、成员、关键字、代码片段；不按类型过滤；未保存的新符号要等索引后出现 |
+| 补全 Completion | 当前文档局部变量/参数；`obj.` / `ptr->` 成员；`import` 模块名；include 路径；关键字与可选片段；模块导出与全局符号；按来源分组，支持前缀/驼峰/下划线/子序列/单字符编辑匹配 | 成员类型只来自局部声明提示或 `this` 所在类型，不做重载/模板/宏类型推导；不做自动 import/include 编辑；不读取 clangd 结果去重；`codeatlas.completion.snippets` 默认关闭 |
 | 语义高亮 | 自定义 Semantic Tokens：类型、类/结构体/枚举、函数/方法、宏、变量、字段、枚举项、命名空间、模块名、关键字、注释、字符串、数字、运算符、C++26 `^^` / `[: :]` | 语法级分类，不做类型解析；可用 `codeatlas.syntax.semanticHighlighting` 关闭，避免与 clangd/C++ 扩展重叠 |
 | 折叠 Folding | 函数、类、命名空间、预处理分支、注释、requires 等 | 语法级 |
 | 引用 References | `Shift+F12` 返回调用与取地址位置；`CodeAtlas: Find References (Search)` 仍走文本搜索 | 只扫声明文件与直接 includer；不覆盖函数指针赋值、宏展开后的调用 |
@@ -152,11 +152,11 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 关键区别：
 
 - **高亮、折叠、诊断**直接解析当前文档，包含未保存内容。
-- **补全、悬停、定义、大纲**依赖索引；索引只收文件级声明/定义，不收函数内局部变量和参数。
-- 补全是“工作区符号前缀 + 模块导出”，不是类型感知的成员补全；`obj.` 不会按 `obj` 的类型列成员。
+- **补全、悬停、定义、大纲**依赖索引；补全还会从当前文档语法树读取局部变量与参数，未保存的局部改动即时可见，但新的全局符号仍需索引后出现。
+- 补全提供局部变量、轻量成员、模块名/导出、include 路径与关键字，不是 clangd 级 IntelliSense；`obj.` 只有在局部变量声明类型可识别或接收者是 `this` 时才能按类型列成员。
 - 语义高亮是语法分类，同名变量/函数按语法位置分类，可能与 clangd 不完全一致。
-- 单文件/无工作区模式：高亮、折叠、诊断可用；补全会随打开文件被索引而逐步可用。
-- 写代码时的完整 IntelliSense 建议继续使用 clangd；CodeAtlas 的补全更适合按名字找全局符号/模块导出。
+- 单文件/无工作区模式：高亮、折叠、诊断可用；补全的全局/成员候选随打开文件被索引而逐步可用。
+- 写代码时的完整 IntelliSense 建议继续使用 clangd；CodeAtlas 的补全更适合按名字找全局符号、模块导出与 include 路径。
 
 # 5. 设置与项目配置
 
@@ -176,6 +176,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.arch` | `（空）` | 目标架构名（如 `arm64`），用于 `<asm/...>` 等 include 解析；留空时按文件路径的 `/arch/<name>/` 段推断 |
 | `codeatlas.index.transparentMacros` | `[]` | 追加的透明宏：`name` 只遮宏名，`name(...)` 连同括号参数；对所有文件生效 |
 | `codeatlas.syntax.semanticHighlighting` | `true` | 是否启用 CodeAtlas 语义高亮；关闭后不影响诊断、悬停和补全 |
+| `codeatlas.completion.snippets` | `false` | 是否在补全中提供 `for`/`while`/`switch`/`namespace`/`class`/`struct` 多行片段；关闭时仍有关键字补全 |
 | `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
 | `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
 | `codeatlas.diagnostics.rules` | 全部 `true` | 按规则开关：`syntax-error` / `unindexed-file` / `unresolved-include` / `unresolved-import` |
@@ -342,11 +343,12 @@ npm run acceptance:stage4  # 模块导出/import 图与 C++26 特性验收
 npm run acceptance:stage5  # 诊断规则、开关、严重级别、工作区汇总与未索引文件验收
 npm run acceptance:stage6  # 独立目录文本搜索 Worker 验收
 npm run acceptance:stage7  # 调用点、include/module 只读解析验收
+npm run acceptance:stage8  # 成员查询与 include 路径补全验收
 npm run build              # 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack（只保留最新）
 ```
 
-- 当前测试基线：26 个测试文件、214 个测试通过。
+- 当前测试基线：27 个测试文件、225 个测试通过。
 - VSIX 输出到 `dist/pack/codeatlas-cpp-<version>.vsix`，打包成功后清理旧包。
 - 代码注释规范由 `npm run check:comments` 校验：每个源文件有 `@file` 头，导出符号有 JSDoc。
 - 修改行为后同步更新 `README.md`、相关 `docs/` 文档和 `.agents/skills/codeatlas-cpp/SKILL.md`。
@@ -389,9 +391,10 @@ media/        扩展图标
 - `defines` 只识别简单的 `#ifdef` / `#ifndef` / `defined()` 形式，用于排序而非活跃分支判断。
 - 模块 import 图是文件级直达边，不做传递闭包、反向依赖或模块分区实例化。
 - 模块补全只使用显式 `export` 标记且过滤字段/方法/枚举项；不解析模块导出重命名。
+- 补全的成员查询只按 `scope` 精确或 `::` 后缀匹配；局部变量类型只取声明中的类型名，`auto`、函数返回值、模板实例化与宏包装类型无法推断时会回退到当前文件成员。include 路径补全只读取候选根下的一层目录，不递归、不写索引，并拒绝 `..` 与绝对路径。
 - C++26 支持限于语法级高亮、折叠与悬停，不求值 contract、不执行 reflection/splice。
 - 工作区外 `includePaths` 的增量文件变化不会触发现成 watcher，需要重新索引。
-- 补全只按工作区符号前缀匹配，不提供类型感知的成员补全。
+- 补全不做自动 `import` / 自动补 `#include` 的 `additionalTextEdits`，也不做 clangd 等 Provider 的跨来源去重；宏参数补全与完整类型推导不在补全范围内。
 - Signature Help 只处理已索引的函数/方法，按索引排序展示最多 3 个候选；不做重载决议、类型推导、宏展开。`obj.method()` 无法确定接收者类型时只按方法名查找；输入中的未闭合调用由文本扫描兜底，控制语句与字符串/注释内的括号会被排除。
 - Hover 的完整声明和文档注释按需读取声明文件；文档未保存（dirty）或读取失败时回退到索引中的首行签名。宏只显示 `#define` 与续行，不展开；文档注释按文本关联，不解析 C++ 语义。
 - include/import Hover 使用只读解析，不触发后台补索引或工作区文件名扫描；因此引号 include 如果只能靠 F12 的工作区扫描找到，Hover 会显示“未找到”。模块 Hover 只显示索引文件或 `modules` 映射路径，不读取 BMI/`.pcm`。
