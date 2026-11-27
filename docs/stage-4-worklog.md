@@ -974,3 +974,44 @@ npm run package
 
 - `npm run check`：22 个测试文件、180 个测试通过；`acceptance:stage1` 全绿。
 - z: 盘在修复后断开，无法对 fsi-core / mlx4 定点复测；需在 SDK 实机重跑全量（约 38 分钟），复验计数与 29.4% 解析错误率。
+
+## 31. 0.1.32：标准库与 import std 导航
+
+### 31.1 问题与方案
+
+- 普通使用中 `<stdbool.h>` / `<stdio.h>` / `<stdint.h>` / `<string.h>` 无法 Ctrl+Click，`printf` / `memcpy` 等函数也无法 F12：系统头文件不在工作区，索引里没有它们。
+- 编译器路径探测和文件名启发式都不可靠；最终选择“内置支持 + 显式配置”：复用 include 配置，新增只解析根和模块映射，不调用编译器、不读构建系统。
+- 没有走“把整个 SDK/工具链加入索引”的路线：libstdc++ 头文件多且宏密集，全量扫描会显著放大索引体积和解析错误；改为按需解析 include/import 闭包。
+
+### 31.2 配置与索引
+
+- `include` / `includePaths` 条目支持 `string | { path, scan?: boolean }`，字符串默认 `scan:true`；`scan:false` 只参与 include 解析与 F12 兜底，不进入扫描、全量索引与模块 peer。
+- 新增 `modules: Record<string, string>`：模块名映射到模块源文件；`std` / `std.compat` 缺省时从兄弟文件推导。映射文件进入 pinned 集合，全量清理不删除。
+- 新增 `resolveDepth`（默认 2，0–3），控制 F12 兜底的 include 层数。
+- `scanRoots()` 只返回 `scan:true` 根；`includeCandidates()` 使用全部根；`resolveModule()` 先查映射，未映射的 `std` / `std.compat` 仍返回 undefined。
+- F12 兜底 `findDefinitionInIncludes()`：从当前文档的 `#include` / `import` 出发 BFS，普通文件上限 100、含模块 import 上限 300、总字节 8 MB，结果缓存 2 分钟；命中后台补索引。
+- 模块入口额外加一层深度（默认 3），覆盖 `std.cc` → 聚合头 → 声明；`completeFallback()` 统一返回完整范围。
+- 宏包裹声明（libstdc++ 的 `_GLIBCXX_BEGIN_NAMESPACE_CONTAINER` 等）可能被提取器漏掉；增加文本级声明兜底：`class/struct/union/enum`、`#define` 为强候选，`using`/`typedef` 为弱候选，跳过注释与字符串。`std::vector` 因此能从 `<vector>` 的 `pmr` 别名继续走到 `bits/stl_vector.h` 的 `class vector`。
+- 兜底解析不要求 `isSupportedSourceFile`：`<vector>` 等无扩展名头文件必须能解析。
+
+### 31.3 接入与验收
+
+- Worker 新增 `definitionFallback` RPC；controller 传当前文档文本与光标限定名 scope；provider 在索引候选为空时调用，返回完整 `Location`，并跳过当前位置。
+- `test/stdlib.test.ts`（4）：只解析根不扫描、`printf` 闭包与深度 1/2、宏包裹声明的文本兜底、`std`/`std.compat` 映射与 pinned 清理。
+- `test/projectConfig.test.ts`：include 条目规范化、`scan:false`、`modules`、`resolveDepth` 夹紧。
+- `acceptance:stage1` 增加模拟 sysroot：`<stdio.h>` 解析、`printf` 兜底、`std::vector` 跳过 pmr 别名、`import std` 模块映射与 `printf` 兜底。
+- `npm run check`：23 个测试文件、185 个测试通过。
+
+### 31.4 本机 MinGW 实测
+
+- 工具链：`C:\software\x86_64-16.2.0-release-posix-seh-ucrt-rt_v14-rev1\mingw64`，GCC 16.2。
+- `<stdio.h>` → `x86_64-w64-mingw32/include/stdio.h`；`printf` → 同文件第 349 行（0 基）。
+- `<vector>` → `include/c++/vector`；`std::vector` → `include/c++/bits/stl_vector.h` 第 459 行（`class vector`）。
+- `import std` → `include/c++/bits/std.cc`；`import std;` 下 `std::vector` 同样到达 `bits/stl_vector.h`。
+- 临时实测文件不提交；提交测试使用临时 sysroot，不写死本机路径。
+
+### 31.5 边界
+
+- 不调用编译器、不读 `compile_commands.json` / CMake / Kbuild、不展开宏、不判断 `#if`、不读 BMI / `.pcm`。
+- 兜底只按当前文档的直接/传递 include 找同名声明，不处理重载决议与模板特化；返回第一个强候选。
+- 未配置 `modules` 时 `import std;` 仍不跳转；`scan:false` 根不参与全量索引，搜索不到系统头里的符号，只能通过 include 跳转与 F12 兜底到达。

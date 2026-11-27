@@ -371,8 +371,35 @@ class CodeAtlasDefinitionProvider implements vscode.DefinitionProvider {
       preferredKinds,
       preferredScopes,
     );
-    if (token.isCancellationRequested || records.length === 0) {
+    if (token.isCancellationRequested) {
       return [];
+    }
+    if (records.length === 0) {
+      // 索引里没有时，再顺着当前文件的 include/import 闭包找一次；
+      // 这样 <stdio.h> 里的 printf 不必先点开头文件就能 F12。
+      const fallback = await this.controller.findDefinitionInIncludes(word, document, scope);
+      if (!fallback || token.isCancellationRequested) {
+        return [];
+      }
+      const fallbackUri = canonicalFileUri(document.uri.fsPath);
+      if (
+        fallback.uri === fallbackUri &&
+        fallback.line === wordRange.start.line &&
+        fallback.character === wordRange.start.character
+      ) {
+        return [];
+      }
+      return [
+        new vscode.Location(
+          vscode.Uri.parse(fallback.uri),
+          new vscode.Range(
+            fallback.line,
+            fallback.character,
+            fallback.endLine,
+            fallback.endCharacter,
+          ),
+        ),
+      ];
     }
     const currentUri = canonicalFileUri(document.uri.fsPath);
     const currentStart = wordRange.start;

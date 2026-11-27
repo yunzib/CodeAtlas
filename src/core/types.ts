@@ -27,6 +27,14 @@ export interface SourceLocation {
   character: number;
 }
 
+/** 定义兜底命中的位置，带结束范围 / Fallback definition hit with an end range. */
+export interface FallbackLocation extends SourceLocation {
+  /** 结束行（0-based）/ 0-based end line. */
+  endLine: number;
+  /** 结束列（0-based）/ 0-based end character. */
+  endCharacter: number;
+}
+
 /** 符号种类 / Symbol kinds indexed by the extractor. */
 export type SymbolKind =
   | 'function'
@@ -252,6 +260,24 @@ export interface IndexConfig {
    * Project-config `include` and `includePaths` are merged into this list.
    */
   includePaths: string[];
+  /**
+   * 只用于 include 解析、不参与全量扫描的根。
+   * Resolve-only include roots; never scanned.
+   *
+   * 项目配置里 `{ path, scan: false }` 的条目进入这里。
+   * Entries configured with `scan: false` land here.
+   */
+  resolvePaths?: string[];
+  /**
+   * 模块名 → 模块源文件；`std` / `std.compat` 及工作区外模块使用。
+   * Module name to module source file, including `std` / `std.compat`.
+   */
+  modules?: Record<string, string>;
+  /**
+   * F12 include 闭包兜底的层数；0 关闭，默认 2。
+   * Include-closure depth for the definition fallback; 0 disables it.
+   */
+  resolveDepth?: number;
   /** L1：用户宏，仅用于条件分支排序 / L1 macros used only for conditional ranking. */
   defines: string[];
   /** 返回给视图的最大候选数 / Maximum candidates returned to views. */

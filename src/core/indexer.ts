@@ -35,6 +35,7 @@ import type { IncomingCall, OutgoingCall } from './calls';
 import { extractDtsSymbols, isDtsFile } from './dts';
 import type { Tree } from '@willbooster/web-tree-sitter';
 import type {
+  FallbackLocation,
   FileMeta,
   FileRecord,
   IncludeResolution,
@@ -76,6 +77,14 @@ interface FileIndexResult {
   indexed: boolean;
   /** 写入的符号数 / Number of symbols written. */
   symbols: number;
+}
+
+/** 兜底命中的重载位置 / Location hit returned by the include fallback. */
+interface FallbackHit {
+  line: number;
+  character: number;
+  endLine: number;
+  endCharacter: number;
 }
 
 /** 批量预读的源码 / Source preloaded by the full-index read pipeline. */
@@ -132,6 +141,17 @@ const MODULE_IMPLEMENTATION_PATTERN = /\.(cpp|cc|cxx|c\+\+)$/i;
 
 /** 模块对端缓存有效期 / Module peer cache lifetime. */
 const MODULE_CACHE_TTL_MS = 5 * 60_000;
+
+/** F12 兜底：普通 include 闭包最多解析的文件数 / File cap for the include-closure fallback. */
+const FALLBACK_MAX_FILES = 100;
+/** F12 兜底：从 std 等模块源出发时的文件数上限 / File cap when starting from a module source. */
+const FALLBACK_MODULE_MAX_FILES = 300;
+/** F12 兜底：单次最多读取的源文本字节数 / Byte cap per fallback lookup. */
+const FALLBACK_MAX_BYTES = 8 * 1024 * 1024;
+/** F12 兜底结果缓存有效期 / Fallback result cache lifetime. */
+const FALLBACK_CACHE_TTL = 2 * 60_000;
+/** F12 兜底结果缓存条目上限 / Fallback result cache entry cap. */
+const FALLBACK_CACHE_LIMIT = 200;
 
 /** 单个根目录扫描结果最多缓存的条目数 / Maximum files cached per scan root. */
 const SCAN_CACHE_MAX_FILES = 20_000;
@@ -212,6 +232,11 @@ export class IndexerService {
   private readonly rootScans = new Map<string, { at: number; files: ScannedFile[] }>();
   /** 模块名到接口/对端文件的映射缓存 / Module-name to interface/peer map cache. */
   private readonly moduleMaps = new Map<string, { at: number; modules: Map<string, ModulePeerEntry> }>();
+  /** F12 include 闭包兜底的结果缓存 / Cached include-closure fallback results. */
+  private readonly fallbackCache = new Map<
+    string,
+    { at: number; location: FallbackLocation | undefined }
+  >();
   /** 解析 Worker 池；未配置路径时不启用 / Parse worker pool, disabled without a path. */
   private parsePool: ParseWorkerPool | undefined;
   /** 解析池配置键，用于配置变化时重建 / Pool config key used to rebuild on changes. */
@@ -452,6 +477,7 @@ export class IndexerService {
     // 扫描根、排除规则或 includePaths 变化后，旧的对端缓存不再可信。
     this.rootScans.clear();
     this.moduleMaps.clear();
+    this.fallbackCache.clear();
     this.dialect.configure(this.config.dialect, this.config.transparentMacros);
     if (
       previous.parseWorkersThread !== this.config.parseWorkersThread ||
@@ -856,7 +882,7 @@ export class IndexerService {
         candidates.add(path.resolve(root, 'arch', arch, 'include', 'uapi', target));
       }
     };
-    for (const root of this.scanRoots()) {
+    for (const root of this.includeRoots()) {
       addRootCandidates(root);
     }
     const inferred = await inferProjectRoot(filePath);
@@ -1220,6 +1246,15 @@ export class IndexerService {
    */
   async resolveModule(name: string, filePath: string): Promise<SourceLocation | undefined> {
     const moduleName = name.trim();
+    // 显式模块映射优先：`std` / `std.compat` 以及工作区外模块。
+    const mapped = await this.mappedModuleFile(moduleName);
+    if (mapped) {
+      return this.locationForFile(mapped);
+    }
+    // 没有映射的 std 仍不猜：避免落到同名符号或错误的模块文件。
+    if (moduleName === 'std' || moduleName === 'std.compat') {
+      return undefined;
+    }
     if (!isProjectModuleName(moduleName)) {
       return undefined;
     }
@@ -1243,6 +1278,381 @@ export class IndexerService {
       (candidatePath) => canonicalFileUri(candidatePath) !== currentUri,
     );
     return candidate ? this.locationForFile(candidate) : undefined;
+  }
+
+  /**
+   * 从模块映射解析出可用的模块源文件。
+   * Resolve a usable module source file from the configured module map.
+   *
+   * `std.compat` 缺省时从 `std` 推导同目录兄弟文件，反之亦然。
+   * Missing `std.compat` / `std` entries are derived from the sibling file.
+   *
+   * @param name 模块名 / Module name.
+   * @returns 已存在的绝对路径；没有映射或文件不存在时为 undefined / Existing path, or undefined.
+   */
+  private async mappedModuleFile(name: string): Promise<string | undefined> {
+    const modules = this.config.modules ?? {};
+    let configured = modules[name];
+    if (!configured) {
+      if (name === 'std.compat' && modules.std) {
+        configured = siblingModulePath(modules.std, 'std.compat');
+      } else if (name === 'std' && modules['std.compat']) {
+        configured = siblingModulePath(modules['std.compat']!, 'std');
+      }
+    }
+    return configured ? this.resolveConfiguredFile(configured) : undefined;
+  }
+
+  /**
+   * 解析配置中的文件路径；相对路径按工作区根展开。
+   * Resolve a configured file path, expanding relative values per workspace root.
+   */
+  private async resolveConfiguredFile(value: string): Promise<string | undefined> {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    if (path.isAbsolute(trimmed)) {
+      const absolute = path.normalize(trimmed);
+      return (await isFile(absolute)) ? absolute : undefined;
+    }
+    for (const folder of this.options.folders) {
+      const candidate = path.resolve(folder, trimmed);
+      if (await isFile(candidate)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 全量清理时必须保留的模块源文件。
+   * Module source files that must survive full-index cleanup.
+   */
+  private pinnedModulePaths(): Set<string> {
+    const pinned = new Set<string>();
+    const add = (value: string): void => {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        return;
+      }
+      if (path.isAbsolute(trimmed)) {
+        pinned.add(comparablePath(trimmed));
+        return;
+      }
+      for (const folder of this.options.folders) {
+        pinned.add(comparablePath(path.resolve(folder, trimmed)));
+      }
+    };
+    for (const [name, target] of Object.entries(this.config.modules ?? {})) {
+      add(target);
+      const sibling = siblingModulePath(target, name === 'std' ? 'std.compat' : 'std');
+      if (sibling) {
+        add(sibling);
+      }
+    }
+    return pinned;
+  }
+
+  /**
+   * 在索引没命中时，从当前文件的 include/import 闭包里找定义。
+   * Find a definition in the current file's include/import closure.
+   *
+   * 只做语法级扫描：不展开宏、不判断 `#if`；深度、文件数与总字节都有上限。
+   * Syntax-only lookup with depth, file-count and byte limits.
+   *
+   * @param name 精确符号名 / Exact symbol name.
+   * @param filePath 当前文件绝对路径 / Current absolute file path.
+   * @param sourceText 当前文档文本（可含未保存修改）/ Current document text, possibly unsaved.
+   * @param scope 限定名作用域（如 `std`）/ Qualifier scope such as `std`.
+   * @returns 命中位置；找不到时为 undefined / Hit location, or undefined.
+   */
+  async findDefinitionInIncludes(
+    name: string,
+    filePath: string,
+    sourceText?: string,
+    scope?: string,
+  ): Promise<FallbackLocation | undefined> {
+    const symbol = name.trim();
+    const requestedScope = scope?.trim() ?? '';
+    const depthLimit = this.config.resolveDepth ?? 2;
+    if (!symbol || !filePath || depthLimit <= 0 || !this.parser) {
+      return undefined;
+    }
+    const cacheKey = [
+      comparablePath(filePath),
+      sourceText === undefined ? 'disk' : textHash(sourceText),
+      symbol,
+      requestedScope,
+      String(depthLimit),
+    ].join('\u0000');
+    const cached = this.fallbackCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < FALLBACK_CACHE_TTL) {
+      return cached.location;
+    }
+
+    let parser: CppParser | undefined;
+    try {
+      parser = this.parser.createSharedInstance();
+      const current =
+        sourceText === undefined
+          ? await this.parseFallbackPath(filePath, parser)
+          : await this.parseFallbackText(sourceText, filePath, parser);
+      if (!current) {
+        return undefined;
+      }
+
+      const hasMappedImport = current.result.imports.some((entry) => {
+        if (/^["<]/.test(entry)) {
+          return false;
+        }
+        const modules = this.config.modules ?? {};
+        return (
+          modules[entry] !== undefined ||
+          (entry === 'std' && modules['std.compat'] !== undefined) ||
+          (entry === 'std.compat' && modules.std !== undefined)
+        );
+      });
+      const maxFiles = hasMappedImport ? FALLBACK_MODULE_MAX_FILES : FALLBACK_MAX_FILES;
+      const queue: Array<{ path: string; depth: number; maxDepth: number }> = [];
+      const visited = new Set<string>([comparablePath(filePath)]);
+      let files = 0;
+      let bytes = current.source.length;
+      let looseHit: { path: string; hit: FallbackHit } | undefined;
+
+      const pick = (
+        symbols: ExtractionResult['symbols'],
+        source: string,
+        symbolPath: string,
+      ): FallbackHit | undefined => {
+        const scoped = requestedScope
+          ? pickScopedFallbackSymbol(symbols, symbol, requestedScope)
+          : undefined;
+        if (scoped) {
+          return scoped;
+        }
+        const any = pickFallbackSymbol(symbols, symbol);
+        if (any) {
+          if (requestedScope) {
+            // 宏包裹的声明可能丢掉作用域；此时以同文件的强声明（class/struct 等）为准。
+            if (any.scope === '') {
+              const strong = findTextualSymbol(source, symbol);
+              if (strong && !strong.weak) {
+                return strong.hit;
+              }
+            }
+            // 先记住不匹配作用域的候选，闭包里找不到更合适的再退回。
+            looseHit ??= { path: symbolPath, hit: any };
+            return undefined;
+          }
+          return any;
+        }
+        // 宏包裹的声明（如 libstdc++ 的 `class vector`）可能无法被提取，
+        // 用声明模式补一次文本级查找；弱候选留给作用域匹配失败时退回。
+        const textual = findTextualSymbol(source, symbol);
+        if (!textual) {
+          return undefined;
+        }
+        if (textual.weak && requestedScope) {
+          looseHit ??= { path: symbolPath, hit: textual.hit };
+          return undefined;
+        }
+        return textual.hit;
+      };
+
+      const enqueue = async (
+        fromPath: string,
+        target: string,
+        quoted: boolean,
+        depth: number,
+        maxDepth: number,
+      ): Promise<void> => {
+        if (files + queue.length >= maxFiles) {
+          return;
+        }
+        const resolved = await this.findIncludePath(fromPath, target, quoted);
+        if (!resolved) {
+          return;
+        }
+        const key = comparablePath(resolved);
+        if (visited.has(key)) {
+          return;
+        }
+        visited.add(key);
+        queue.push({ path: resolved, depth, maxDepth });
+      };
+
+      const currentHit = pick(current.result.symbols, current.source, filePath);
+      if (currentHit) {
+        return this.completeFallback(cacheKey, filePath, currentHit, false);
+      }
+      for (const include of current.result.includes) {
+        await enqueue(filePath, include.name, include.quoted, 1, depthLimit);
+      }
+      for (const imported of current.result.imports) {
+        if (/^["<]/.test(imported)) {
+          const quoted = imported.startsWith('"');
+          await enqueue(filePath, imported.slice(1, -1), quoted, 1, depthLimit);
+          continue;
+        }
+        const mapped = await this.mappedModuleFile(imported);
+        if (!mapped) {
+          continue;
+        }
+        const key = comparablePath(mapped);
+        if (visited.has(key)) {
+          continue;
+        }
+        visited.add(key);
+        // 模块源通常还要经过一层聚合头（如 bits/stdc++.h）才到具体声明。
+        queue.push({ path: mapped, depth: 1, maxDepth: depthLimit + 1 });
+      }
+
+      while (queue.length > 0) {
+        if (files >= maxFiles || bytes >= FALLBACK_MAX_BYTES) {
+          break;
+        }
+        const node = queue.shift()!;
+        files++;
+        const parsed = await this.parseFallbackPath(node.path, parser);
+        if (!parsed) {
+          continue;
+        }
+        bytes += parsed.source.length;
+        const hit = pick(parsed.result.symbols, parsed.source, node.path);
+        if (hit) {
+          return this.completeFallback(cacheKey, node.path, hit);
+        }
+        if (node.depth >= node.maxDepth) {
+          continue;
+        }
+        for (const include of parsed.result.includes) {
+          await enqueue(node.path, include.name, include.quoted, node.depth + 1, node.maxDepth);
+        }
+      }
+
+      if (looseHit) {
+        return this.completeFallback(cacheKey, looseHit.path, looseHit.hit);
+      }
+      this.fallbackCache.set(cacheKey, { at: Date.now(), location: undefined });
+      this.trimFallbackCache();
+      return undefined;
+    } catch {
+      // 兜底失败只返回空，不影响正常定义查询。
+      return undefined;
+    } finally {
+      parser?.dispose();
+    }
+  }
+
+  /** 记录兜底命中；未索引的头文件后台补索引 / Record a hit and index the header in the background. */
+  private completeFallback(
+    cacheKey: string,
+    filePath: string,
+    hit: { line: number; character: number; endLine: number; endCharacter: number },
+    indexMissing = true,
+  ): FallbackLocation {
+    const uri = canonicalFileUri(filePath);
+    const location: FallbackLocation = {
+      uri,
+      line: hit.line,
+      character: hit.character,
+      endLine: hit.endLine,
+      endCharacter: hit.endCharacter,
+    };
+    this.fallbackCache.set(cacheKey, { at: Date.now(), location });
+    this.trimFallbackCache();
+    if (indexMissing && this.store && !this.store.getFile(uri)) {
+      void this.indexFile(filePath).catch(() => undefined);
+    }
+    return location;
+  }
+
+  /** 控制兜底缓存大小 / Cap the fallback cache size. */
+  private trimFallbackCache(): void {
+    while (this.fallbackCache.size > FALLBACK_CACHE_LIMIT) {
+      const oldest = this.fallbackCache.keys().next().value;
+      if (!oldest) {
+        return;
+      }
+      this.fallbackCache.delete(oldest);
+    }
+  }
+
+  /**
+   * 用 include 候选找文件，不触发索引或工作区扫描。
+   * Find an include file without indexing or workspace-wide scans.
+   */
+  private async findIncludePath(
+    filePath: string,
+    target: string,
+    quoted: boolean,
+  ): Promise<string | undefined> {
+    const trimmed = target.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    for (const candidate of await this.includeCandidates(filePath, trimmed, quoted)) {
+      if (await isFile(candidate)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+
+  /** 解析磁盘文件用于兜底 / Parse a file from disk for the fallback. */
+  private async parseFallbackPath(
+    filePath: string,
+    parser: CppParser,
+  ): Promise<{ result: ExtractionResult; source: string } | undefined> {
+    const maxBytes = this.config.maxFileSizeKB * 1024;
+    try {
+      const stat = await fs.stat(filePath);
+      if (!stat.isFile() || stat.size > maxBytes) {
+        return undefined;
+      }
+      const buffer = await fs.readFile(filePath);
+      if (buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)) {
+        return undefined;
+      }
+      const source = await this.dialect.mask(decodeSource(buffer), filePath);
+      const tree = parser.parse(source);
+      try {
+        return {
+          result: extractSymbols(tree, canonicalFileUri(filePath), this.config.defines),
+          source,
+        };
+      } finally {
+        tree.delete();
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 解析文档文本用于兜底 / Parse document text for the fallback. */
+  private async parseFallbackText(
+    text: string,
+    filePath: string,
+    parser: CppParser,
+  ): Promise<{ result: ExtractionResult; source: string } | undefined> {
+    if (text.length > this.config.maxFileSizeKB * 1024) {
+      return undefined;
+    }
+    try {
+      const source = await this.dialect.mask(text, filePath);
+      const tree = parser.parse(source);
+      try {
+        return {
+          result: extractSymbols(tree, canonicalFileUri(filePath), this.config.defines),
+          source,
+        };
+      } finally {
+        tree.delete();
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -1727,8 +2137,9 @@ export class IndexerService {
     // 删除已不存在的文件，避免跳转到已被删除的路径。
     // 已有文件列表可能来自较早的扫描，不能据此删除索引记录。
     if (removeMissing) {
+      const pinned = this.pinnedModulePaths();
       for (const record of existing.values()) {
-        if (!scannedUris.has(record.uri)) {
+        if (!scannedUris.has(record.uri) && !pinned.has(comparablePath(record.path))) {
           store.removeFile(record.uri);
           this.saveDirty = true;
           existing.delete(record.uri);
@@ -2382,9 +2793,34 @@ export class IndexerService {
    * @returns 去重后的绝对扫描根 / De-duplicated absolute scan roots.
    */
   private scanRoots(): string[] {
+    return this.resolveConfiguredRoots(this.config.includePaths);
+  }
+
+  /**
+   * 解析 include 使用的全部根：扫描根 + 只解析根。
+   * All include roots: scanned roots plus resolve-only roots.
+   *
+   * 只解析根不参与全量扫描，但仍用于 include 候选与 F12 兜底。
+   * Resolve-only roots never feed the scanner.
+   */
+  private includeRoots(): string[] {
+    return this.resolveConfiguredRoots([
+      ...this.config.includePaths,
+      ...(this.config.resolvePaths ?? []),
+    ]);
+  }
+
+  /**
+   * 把配置中的相对根展开到每个工作区。
+   * Expand configured relative roots against every workspace folder.
+   *
+   * @param configured 配置中的根列表 / Configured roots.
+   * @returns 去重后的绝对根 / De-duplicated absolute roots.
+   */
+  private resolveConfiguredRoots(configured: string[]): string[] {
     const roots = new Set(this.options.folders.map((folder) => path.resolve(folder)));
-    for (const includePath of this.config.includePaths) {
-      const trimmed = includePath.trim();
+    for (const configuredRoot of configured) {
+      const trimmed = configuredRoot.trim();
       if (!trimmed) {
         continue;
       }
@@ -2465,9 +2901,21 @@ export class IndexerService {
 /** 兼容旧配置/脚本缺失字段 / Normalize configs from older callers. */
 function normalizeConfig(config: IndexConfig): IndexConfig {
   const arch = typeof config.arch === 'string' ? config.arch.trim() : '';
+  const modules: Record<string, string> = {};
+  for (const [name, target] of Object.entries(config.modules ?? {})) {
+    const key = name.trim();
+    const value = typeof target === 'string' ? target.trim() : '';
+    if (key && value) {
+      modules[key] = value;
+    }
+  }
+  const depth = Number.isFinite(config.resolveDepth) ? Math.floor(config.resolveDepth!) : 2;
   return {
     ...config,
     includePaths: config.includePaths ?? [],
+    resolvePaths: config.resolvePaths ?? [],
+    modules,
+    resolveDepth: Math.max(0, Math.min(3, depth)),
     parseWorkersThread: config.parseWorkersThread ?? 1,
     dialect: normalizeDialectMode(config.dialect),
     transparentMacros: Array.isArray(config.transparentMacros) ? config.transparentMacros : [],
@@ -2499,6 +2947,166 @@ function decodeSource(buffer: Buffer): string {
 function chooseModuleTarget(files: FileRecord[], currentUri: string): FileRecord | undefined {
   const candidates = files.filter((file) => file.uri !== currentUri);
   return candidates.find((file) => MODULE_INTERFACE_PATTERN.test(file.uri)) ?? candidates[0];
+}
+
+/**
+ * 由 `std.cc` / `std.compat.cc` 推导同目录兄弟模块源。
+ * Derive the sibling module source in the same directory.
+ */
+function siblingModulePath(filePath: string, name: string): string | undefined {
+  const base = path.basename(filePath);
+  const match = /^std(\.compat)?(\.[A-Za-z0-9]+)$/i.exec(base);
+  if (!match) {
+    return undefined;
+  }
+  return path.join(path.dirname(filePath), `${name}${match[2]}`);
+}
+
+/** 用路径的规范形式比较；Windows 下忽略大小写 / Comparable path form. */
+function comparablePath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** 从未保存文档计算稳定的短哈希，用于兜底缓存 / Stable short hash for unsaved text. */
+function textHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+/** 从提取结果里选同名符号：定义优先 / Pick an exact-name symbol, preferring definitions. */
+function pickFallbackSymbol(
+  symbols: ExtractionResult['symbols'],
+  name: string,
+): ExtractionResult['symbols'][number] | undefined {
+  const matches = symbols.filter((symbol) => symbol.name === name);
+  return matches.find((symbol) => symbol.role === 'definition') ?? matches[0];
+}
+
+/** 在指定作用域内选同名符号；用于 `std::vector` 这类限定名 / Pick within a requested scope. */
+function pickScopedFallbackSymbol(
+  symbols: ExtractionResult['symbols'],
+  name: string,
+  scope: string,
+): ExtractionResult['symbols'][number] | undefined {
+  const matches = symbols.filter(
+    (symbol) =>
+      symbol.name === name && (symbol.scope === scope || symbol.scope.endsWith(`::${scope}`)),
+  );
+  return matches.find((symbol) => symbol.role === 'definition') ?? matches[0];
+}
+
+/** 文本级查找结果；weak 表示别名等低置信候选 / Textual hit; weak marks aliases. */
+interface TextualSymbol {
+  hit: FallbackHit;
+  weak: boolean;
+}
+
+/**
+ * 按声明模式在源码里查找符号。
+ * Find a symbol by declaration pattern in source text.
+ *
+ * 提取器遇到被未知宏包裹的声明（典型是 libstdc++ 的
+ * `_GLIBCXX_BEGIN_NAMESPACE_CONTAINER`）会漏掉符号；这里按
+ * `class/struct/union/enum`、`#define`、`using`/`typedef` 做一次文本兜底。
+ * Extraction misses declarations wrapped in unknown macros; this is a textual fallback.
+ */
+function findTextualSymbol(source: string, name: string): TextualSymbol | undefined {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const strong = [
+    new RegExp(`\\b(?:class|struct|union|enum)\\s+(?:class\\s+)?${escaped}\\b`),
+    new RegExp(`#\\s*define\\s+${escaped}\\b`),
+  ];
+  for (const pattern of strong) {
+    const hit = findCodeMatch(pattern, source, name);
+    if (hit) {
+      return { hit, weak: false };
+    }
+  }
+  const weak = [
+    new RegExp(`\\busing\\s+${escaped}\\s*=`),
+    new RegExp(`\\btypedef\\b[^;]*\\b${escaped}\\s*;`),
+  ];
+  for (const pattern of weak) {
+    const hit = findCodeMatch(pattern, source, name);
+    if (hit) {
+      return { hit, weak: true };
+    }
+  }
+  return undefined;
+}
+
+/** 找第一个不在注释/字符串里的正则命中 / First regex match outside comments and strings. */
+function findCodeMatch(pattern: RegExp, source: string, name: string): FallbackHit | undefined {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  const regex = new RegExp(pattern.source, flags);
+  for (let match = regex.exec(source); match; match = regex.exec(source)) {
+    const offset = match.index + match[0].lastIndexOf(name);
+    if (offset >= match.index && isCodeOffset(source, offset)) {
+      return offsetToHit(source, offset, name.length);
+    }
+  }
+  return undefined;
+}
+
+/** 判断偏移是否位于注释或字符串外 / Whether an offset is outside comments and strings. */
+function isCodeOffset(source: string, offset: number): boolean {
+  let state: 'code' | 'line' | 'block' | 'string' | 'char' = 'code';
+  for (let index = 0; index < offset; index++) {
+    const char = source[index];
+    const next = source[index + 1];
+    if (state === 'code') {
+      if (char === '/' && next === '/') {
+        state = 'line';
+        index++;
+      } else if (char === '/' && next === '*') {
+        state = 'block';
+        index++;
+      } else if (char === '"') {
+        state = 'string';
+      } else if (char === "'") {
+        state = 'char';
+      }
+    } else if (state === 'line') {
+      if (char === '\n') {
+        state = 'code';
+      }
+    } else if (state === 'block') {
+      if (char === '*' && next === '/') {
+        state = 'code';
+        index++;
+      }
+    } else if (state === 'string') {
+      if (char === '\\') {
+        index++;
+      } else if (char === '"') {
+        state = 'code';
+      }
+    } else if (char === '\\') {
+      index++;
+    } else if (char === "'") {
+      state = 'code';
+    }
+  }
+  return state === 'code';
+}
+
+/** 偏移转行列位置 / Convert a source offset to a range. */
+function offsetToHit(source: string, offset: number, length: number): FallbackHit {
+  let line = 0;
+  let lineStart = 0;
+  for (let index = 0; index < offset; index++) {
+    if (source.charCodeAt(index) === 10) {
+      line++;
+      lineStart = index + 1;
+    }
+  }
+  const character = offset - lineStart;
+  return { line, character, endLine: line, endCharacter: character + length };
 }
 
 /**

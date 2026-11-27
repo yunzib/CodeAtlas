@@ -20,6 +20,7 @@ import { isSupportedSourceFile } from '../core/scanner';
 import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
 import { canonicalFileUri } from '../core/uri';
 import type {
+  FallbackLocation,
   FileRecord,
   IndexExistingResult,
   IndexHealth,
@@ -498,6 +499,34 @@ export class IndexController implements vscode.Disposable {
       options.preferredScopes = preferredScopes;
     }
     return this.client.request<SymbolRecord[]>('definitions', options);
+  }
+
+  /**
+   * 索引没命中时，从当前文件的 include/import 闭包里找定义。
+   * Look for a definition in the current file's include/import closure.
+   *
+   * 只对本地文件可用；文本随请求传给 Worker，兼容未保存修改。
+   * Local files only; the document text is sent to handle unsaved changes.
+   *
+   * @param word 光标处的标识符 / Identifier under the cursor.
+   * @param document 当前文档 / Current document.
+   * @param scope 限定名作用域（如 `std`）/ Qualifier scope such as `std`.
+   * @returns 命中位置；找不到时为 undefined / Hit location, or undefined.
+   */
+  async findDefinitionInIncludes(
+    word: string,
+    document: vscode.TextDocument,
+    scope?: string,
+  ): Promise<FallbackLocation | undefined> {
+    if (!this.client || document.uri.scheme !== 'file' || word.trim().length === 0) {
+      return undefined;
+    }
+    return this.client.request<FallbackLocation | undefined>('definitionFallback', {
+      name: word,
+      path: document.uri.fsPath,
+      text: document.getText(),
+      scope,
+    });
   }
 
   /**

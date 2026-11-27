@@ -15,20 +15,50 @@ import path from 'node:path';
 import { normalizeDialectMode } from './dialect/presets';
 import type { DialectMode } from './dialect/types';
 
+/** 一条 include 根配置 / One include-root entry. */
+export interface IncludeEntry {
+  /** 目录路径 / Directory path. */
+  path: string;
+  /**
+   * 是否参与全量扫描；默认 true。false 表示只用于解析与按需索引。
+   * Whether this root is scanned; false keeps it resolve-only.
+   */
+  scan?: boolean;
+}
+
+/** 用户配置中的 include 条目：字符串或对象 / String or object include entry. */
+export type IncludeEntryConfig = string | IncludeEntry;
+
+/** 规范化后的 include 条目 / Normalized include entry. */
+export interface NormalizedIncludeEntry {
+  path: string;
+  scan: boolean;
+}
+
 /** 项目配置文件字段 / Project config file fields. */
 export interface ProjectConfig {
   /**
-   * 工作区**外**额外要扫描的目录/文件。
-   * Extra directories/files outside the workspace.
+   * 工作区**外**额外 include 根；字符串默认扫描，`{ path, scan: false }` 只解析。
+   * Extra include roots; strings are scanned, `scan: false` keeps them resolve-only.
    *
    * 工作区本身默认全扫；缩小工作区范围请用 `exclude`。
    * The workspace is scanned by default; use `exclude` to narrow it.
    */
-  include?: string[];
+  include?: IncludeEntryConfig[];
   /** 工作区内排除 glob / Workspace exclusion globs. */
   exclude?: string[];
-  /** `include` 的兼容别名，同为外部扫描根 / Alias for external roots, kept for compatibility. */
-  includePaths?: string[];
+  /** `include` 的兼容别名，同为外部 include 根 / Alias for external include roots. */
+  includePaths?: IncludeEntryConfig[];
+  /**
+   * 模块名 → 模块源文件；用于 `import std;` 或工作区外模块。
+   * Module name to module source file, used by `import std;` and external modules.
+   */
+  modules?: Record<string, string>;
+  /**
+   * F12 兜底向下查找的 include 层数；0 关闭，默认 2。
+   * Include-closure depth for the definition fallback; 0 disables it.
+   */
+  resolveDepth?: number;
   /** 条件分支排序宏 / Macros used for conditional ranking. */
   defines?: string[];
   /** 单文件大小上限 / Per-file size cap. */
@@ -82,18 +112,29 @@ export function parseProjectConfig(text: string): ProjectConfig {
 
   const record = data as Record<string, unknown>;
   const config: ProjectConfig = {};
-  const include = stringArray(record.include);
+  const include = normalizeIncludeEntries(record.include);
   const exclude = stringArray(record.exclude ?? record.excludeDirs);
-  const includePaths = stringArray(record.includePaths);
+  const includePaths = normalizeIncludeEntries(record.includePaths);
+  const modules = normalizeModuleMap(record.modules);
   const defines = stringArray(record.defines);
-  if (include) {
+  if (include.length > 0) {
     config.include = include;
   }
   if (exclude) {
     config.exclude = exclude;
   }
-  if (includePaths) {
+  if (includePaths.length > 0) {
     config.includePaths = includePaths;
+  }
+  if (modules) {
+    config.modules = modules;
+  }
+  if (
+    typeof record.resolveDepth === 'number' &&
+    Number.isFinite(record.resolveDepth) &&
+    record.resolveDepth >= 0
+  ) {
+    config.resolveDepth = Math.min(3, Math.floor(record.resolveDepth));
   }
   if (defines) {
     config.defines = defines;
@@ -155,6 +196,80 @@ export function resolveProjectCacheDir(
     return fallback;
   }
   return path.resolve(workspaceRoot, value);
+}
+
+/**
+ * 规范化 include 条目：字符串默认扫描，对象可关闭扫描。
+ * Normalize include entries; strings scan by default, objects may disable it.
+ *
+ * 同一路径同时出现扫描与非扫描时保留扫描，避免用户误配导致文件缺失。
+ * A scan=true entry wins over scan=false for the same path.
+ *
+ * @param value 原始配置值 / Raw configured value.
+ * @returns 去重后的规范化条目 / De-duplicated normalized entries.
+ */
+export function normalizeIncludeEntries(value: unknown): NormalizedIncludeEntry[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const entries: NormalizedIncludeEntry[] = [];
+  const indexes = new Map<string, number>();
+  for (const item of value) {
+    let rawPath = '';
+    let scan = true;
+    if (typeof item === 'string') {
+      rawPath = item;
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.path === 'string') {
+        rawPath = entry.path;
+      }
+      if (typeof entry.scan === 'boolean') {
+        scan = entry.scan;
+      }
+    }
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const normalized = path.normalize(trimmed);
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    const existing = indexes.get(key);
+    if (existing !== undefined) {
+      if (scan && !entries[existing]!.scan) {
+        entries[existing]!.scan = true;
+      }
+      continue;
+    }
+    indexes.set(key, entries.length);
+    entries.push({ path: trimmed, scan });
+  }
+  return entries;
+}
+
+/**
+ * 规范化模块映射；空名/空路径/非字符串条目忽略。
+ * Normalize the module map; invalid entries are ignored.
+ *
+ * @param value 原始配置值 / Raw configured value.
+ * @returns 模块名到路径的映射；没有有效条目时为 undefined / Map, or undefined.
+ */
+export function normalizeModuleMap(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const modules: Record<string, string> = {};
+  for (const [rawName, rawPath] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof rawPath !== 'string') {
+      continue;
+    }
+    const name = rawName.trim();
+    const target = rawPath.trim();
+    if (name && target) {
+      modules[name] = target;
+    }
+  }
+  return Object.keys(modules).length > 0 ? modules : undefined;
 }
 
 /** 规范化为非空字符串数组 / Normalize to a non-empty string array. */

@@ -20,7 +20,11 @@ import {
 import type { DiagnosticsConfig } from '../core/diagnostics/types';
 import { normalizeDialectMode } from '../core/dialect/presets';
 import type { ProjectConfig } from '../core/projectConfig';
-import { parseProjectConfig } from '../core/projectConfig';
+import {
+  normalizeIncludeEntries,
+  normalizeModuleMap,
+  parseProjectConfig,
+} from '../core/projectConfig';
 import type { IndexConfig } from '../core/types';
 
 const DEFAULT_EXCLUDES = [
@@ -97,18 +101,29 @@ export function readIndexConfig(): IndexConfig {
       ...(project.exclude ?? []),
     ]),
   ];
-  // include 与 includePaths 都是工作区外扫描根；合并去重后交给索引器。
-  const includePaths = [
-    ...new Set([
-      ...(project.include ?? []),
-      ...(project.includePaths ?? []),
-      ...configuration.get<string[]>('index.includePaths', []),
-    ]),
-  ];
+  // include 与 includePaths 是同一组外部根；字符串默认扫描，对象可用 scan:false 关闭扫描。
+  const includeEntries = normalizeIncludeEntries([
+    ...(project.include ?? []),
+    ...(project.includePaths ?? []),
+    ...configuration.get<unknown[]>('index.includePaths', []),
+  ]);
+  const includePaths = includeEntries.filter((entry) => entry.scan).map((entry) => entry.path);
+  const resolvePaths = includeEntries.filter((entry) => !entry.scan).map((entry) => entry.path);
+  const modules = {
+    ...(normalizeModuleMap(configuration.get<unknown>('index.modules', {})) ?? {}),
+    ...(project.modules ?? {}),
+  };
+  const configuredDepth = project.resolveDepth ?? configuration.get<number>('index.resolveDepth', 2);
+  const resolveDepth = Number.isFinite(configuredDepth)
+    ? Math.max(0, Math.min(3, Math.floor(configuredDepth)))
+    : 2;
   return {
     exclude,
     maxFileSizeKB: project.maxFileSizeKB ?? configuration.get<number>('index.maxFileSizeKB', 4096),
     includePaths,
+    resolvePaths,
+    modules,
+    resolveDepth,
     defines: project.defines ?? configuration.get<string[]>('index.defines', []),
     maxCandidates: configuration.get<number>('search.maxCandidates', 500),
     parseWorkersThread:

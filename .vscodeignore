@@ -4,6 +4,7 @@ test/**
 scripts/**
 docs/**
 .agents/**
+.zcode/**
 项目构想.md
 node_modules/**
 .gitignore
@@ -13,6 +14,7 @@ vitest.config.mts
 package-lock.json
 **/*.vsix
 dist/pack/**
+dist/kernel-spike*.cjs
 **/*.map
 **/*.ts
 !dist/**/*.js

@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.31）
+## 当前状态（0.1.32）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -19,12 +19,13 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
 - 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。新库不建 `idx_symbols_qualified`（无查询使用）；老库保留该索引，不 DROP、不迁移。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
+- 标准库：`include` 条目可用 `{ path, scan:false }` 只解析不扫描；F12 索引未命中时走 include/import 闭包兜底（默认 2 层，模块 import +1）；`modules` 映射 `std`/`std.compat` 到工具链模块源。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
-- 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
+- 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：22 个测试文件、180 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：23 个测试文件、185 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -70,7 +71,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 
 ## 索引流水线
 
-1. `scanner.ts` 扫描工作区与 `includePaths`，应用 `exclude`、大小上限、符号链接跳过与去重。
+1. `scanner.ts` 扫描工作区与 `scan:true` 的 include 根，应用 `exclude`、大小上限、符号链接跳过与去重；`scan:false` 的根只参与解析。
 2. 扫描成功后把文件列表写入 `<cacheDir>/scan-manifest.json`；`Scan Only` 到此为止，不改符号索引。
 3. `indexer.ts` 读取已有文件记录，按 size/mtime 跳过未变化文件；`Scan + Index` 删除已不存在的文件。
 4. 变化文件按批次送入解析：
@@ -109,7 +110,10 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 类/结构体/枚举前向声明标记 `declaration`，不能抢占 `definition`。
 - 光标位于实现函数自身时跳过当前符号：`.cpp` 优先回 `.cppm` 声明，`.cppm` 优先回 `.cpp` 定义。
 - 同一模块多个文件时，接口（`.cppm/.ixx/.mpp`）与实现按模块名和角色选择，不按文件名硬编码。
-- `#include` 解析只依赖源码路径、工作区、`includePaths` 与祖先目录；不读取构建系统。候选根还包括 `<root>/include/...`、`<root>/include/uapi/...` 与 `<root>/arch/<arch>/include/...`。
+- `#include` 解析只依赖源码路径、工作区、include 根（`scan:true` + `scan:false`）与祖先目录；不读取构建系统。候选根还包括 `<root>/include/...`、`<root>/include/uapi/...` 与 `<root>/arch/<arch>/include/...`。
+- **include/import 闭包兜底**：索引查询为空时，`findDefinitionInIncludes()` 从当前文档的 `#include` / `import` 出发 BFS；普通根按 `resolveDepth`（默认 2），模块入口 `maxDepth + 1`；普通文件上限 100、含模块 import 上限 300、总字节 8 MB、缓存 2 分钟。只做语法级扫描，不展开宏、不判断 `#if`。
+- 闭包命中的选择顺序：作用域匹配的同名符号 → 当前文件/闭包内同名符号 → 文本级强声明（`class`/`struct`/`union`/`enum`/`#define`）→ 弱别名（`using`/`typedef`）。宏包裹导致提取器漏掉 `class vector` 时，文本级查找会跳过注释/字符串。
+- **`modules` 映射**：`resolveModule` 先查映射（支持 `std`/`std.compat` 缺省时从兄弟文件推导）；未映射的 `std`/`std.compat` 返回 undefined，其他 `std.*` 继续拦截。映射文件进入 `pinnedModulePaths()`，全量清理不删除。
 - **局部变量优先**：F12 先查当前文档语法快照里的参数/局部变量（按块范围判断可见性），命中即跳到声明，不再查询索引。局部符号不进全局库。
 - **成员类型收窄**：`p->m` / `p.m` 用 `p` 的声明类型名、`container_of(p, struct T, m)` / `offsetof(T, m)` 用类型参数，作为 `preferredScopes` 软偏好传给 Store；推断错误时仍保留其他同名候选，不得改成硬过滤。
 - **同子树亲和**：Store 用当前文件路径的前 4 层目录前缀做排名，区分 `kernel/` 与 `u-boot/`、各 arch；当前文件未索引时跳过该排名。
@@ -165,7 +169,9 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 
 ## 配置语义
 
-- `include` / `includePaths`：工作区**外**额外扫描根；不是工作区内白名单。
+- `include` / `includePaths`：工作区**外**额外 include 根；字符串默认 `scan:true`，对象 `{ path, scan:false }` 只解析不扫描。不是工作区内白名单。
+- `modules`：模块名 → 模块源文件，相对路径按工作区根解析（多根时取第一个存在的文件）；项目配置覆盖同名 VS Code 设置。映射文件 pinned，全量清理保留。
+- `resolveDepth`：F12 include 闭包深度，默认 2，夹紧到 0–3；0 关闭兜底；具名 `import` 为模块源额外加一层。
 - `exclude`：工作区内 glob，扫描时剪枝；缩小工作区范围用它。
 - `defines`：只做条件分支排序，不做活跃分支判断。
 - `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。
@@ -234,6 +240,9 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 扫描是 I/O 密集型：提高并发不提升 CPU；在 SMB 上盲目增加并发可能变慢，调整前先用同一数据集测 `scan finished` 耗时。
 - 扫描清单是缓存：写入失败/损坏要回退到 `files` 表；`Index Existing Files` 不能删除清单之外的记录，否则过期清单会误删新索引。
 - L2 诊断只在文档 clean 时运行；编辑时 collection 只保留 L1，保存后再恢复 L2，避免未保存文本与索引不一致。
+- 标准库 F12 兜底是语法级：不调用编译器、不读构建系统、不展开宏、不判断 `#if`、不读 BMI/`.pcm`；不要把 `scan:false` 根加进全量扫描，否则工具链会把索引撑爆。兜底文件数/字节/缓存上限不要随手放宽。
+- 兜底解析不能要求 `isSupportedSourceFile`：libstdc++ 的 `<vector>`、`<cstdio>` 等头文件没有扩展名，过滤掉会直接失效。
+- 文本级声明兜底只匹配声明模式并跳过注释/字符串；不要把普通函数调用 `foo(` 加进去，否则会跳到调用点。
 - `unresolved-include` 不做工作区文件名扫描，也不触发后台索引；尖括号 include 的系统路径不可知，默认跳过，只对双引号 include 报警。仅靠扫描兜底才能找到的未索引头文件可能误报，用户可关闭该规则。
 - 诊断解析必须显式传 `indexMissing:false, scanFallback:false`；不要复用导航默认的 `resolveInclude` 策略。
 - VSIX 打包必须排除 `dist/pack/**` 与 `**/*.vsix`，否则安装包会包含自身。
@@ -272,3 +281,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.29 新增调用层级（CallHierarchyProvider）：入边按调用者分组、出边解析被调用者；测试基线 22/175。
 - 2026-11-27：0.1.30 新库不再创建未使用的 `idx_symbols_qualified`（实测 173 MB，无 WHERE/ORDER BY 使用）；老库不 DROP、schema 保持 10；测试基线 22/177。
 - 2026-11-27：0.1.31 修复遮罩器跨行指令注释（`#define … /*` 后的撇号导致后续宏漏遮），`__initmv` 加入内核词表；测试基线 22/180。
+- 2026-11-27：0.1.32 增加标准库导航：`include` 条目 `{path,scan:false}` 只解析不扫描、`modules` 映射 `std`/`std.compat`、F12 include/import 闭包兜底（深度/文件数/字节/缓存上限、宏包裹声明的文本兜底）；测试基线 23/185；stage1 增加 `<stdio.h>`、`printf`、`std::vector`、`import std` 验收。实测 MinGW-w64 GCC 16.2：`printf` → `stdio.h`，`std::vector` → `bits/stl_vector.h`，`import std` → `bits/std.cc`。

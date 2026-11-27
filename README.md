@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.31-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.32-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -41,7 +41,9 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - Device Tree：`dts`/`dtsi` 进入索引，`label:` 与 `&label` 支持定义跳转，节点名、标签、属性、引用、注释与字符串有语义高亮，节点块可折叠。
 - 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
 - Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
-- L1 配置：`includePaths` 扩展扫描目录；`defines` 仅用于条件分支排序。
+- L1 配置：`includePaths` 扩展 include 根，`scan: false` 的条目只解析不扫描；`defines` 仅用于条件分支排序。
+- 标准库 / 外部头文件：`include` / `includePaths` 条目可写成 `{ "path": "...", "scan": false }`，只参与解析、不加入全量扫描；`F12` 在索引没命中时从当前文件的 `#include` / `import` 闭包按需找声明（默认 2 层，模块入口再 +1），`printf`、`memcpy` 这类系统函数也能跳。
+- `import std;`：用 `modules` 把模块名映射到模块源文件（如 MinGW 的 `bits/std.cc`）；映射文件在全量清理时保留。未映射的 `std` / `std.compat` 仍不猜，避免误跳。
 - 模块映射：记录 `export module` / `import` 边；侧边栏展示模块 Imports/Exports；import 后补全模块导出。
 - C++26：contract、reflection（`^^`）与 splice（`[: :]`）的语义高亮、折叠与悬停说明。
 - 文件保存/删除触发增量索引，索引库默认落盘到工作区 `.vscode/cache/codeatlas/`；项目配置 `cacheDir` 可改为其他目录（只配置目录）。
@@ -92,9 +94,10 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 # 3. 定义跳转
 
 - `F12` / `Ctrl+Click` 直接跳到 Store 排名最高的候选，不再弹出多候选选择框。
-- **`#include` 跳转**：支持 `#include "quickjs.h"` / `#include <sys/types.h>`。引号形式先相对当前文件，再查工作区、`includePaths`、文件祖先目录；尖括号形式还会尝试 `<根>/include/...`、`<根>/include/uapi/...` 与 `<根>/arch/<arch>/include/...`，最后按文件名在已扫描工作区中兜底（`third_party/quickjs/quickjs.h` 这类未写入 includePaths 的头文件也能找到）。未索引头文件会先打开，再后台补索引。
+- **`#include` 跳转**：支持 `#include "quickjs.h"` / `#include <sys/types.h>`。引号形式先相对当前文件，再查工作区、`includePaths`、文件祖先目录；尖括号形式还会尝试 `<根>/include/...`、`<根>/include/uapi/...` 与 `<根>/arch/<arch>/include/...`，最后按文件名在已扫描工作区中兜底（`third_party/quickjs/quickjs.h` 这类未写入 includePaths 的头文件也能找到）。`{ "path": "...", "scan": false }` 的条目只用于这里和 F12 兜底，不会把整个工具链加入索引。未索引头文件会先打开，再后台补索引。
 - **架构感知**：`<asm/io.h>` 这类头文件在不同 arch 下同名，解析时按当前文件路径里的 `/arch/<name>/` 段（或被 `arch` 设置覆盖）挑选，不再落到最短路径的 `arch/sh`。
-- **`import` / `module` 跳转**：光标在模块名内时直接解析到模块接口或实现对端；`import std;` 不跳转，`import <header>;` / `import "x.h";` 按 include 方式解析。
+- **`import` / `module` 跳转**：光标在模块名内时直接解析到模块接口或实现对端；`import std;` / `import std.compat;` 通过 `modules` 映射跳转，未映射时保持不跳转；`import <header>;` / `import "x.h";` 按 include 方式解析。
+- **索引没命中时的 include 闭包兜底**：从当前文档的 `#include` / `import` 出发，用扫描根、只解析根和 `modules` 映射广度优先找同名声明。普通 include 默认 `resolveDepth` 2 层；`import` 的模块源多算一层（默认 3 层，覆盖 `std.cc` → 聚合头 → 声明）。上限 100 个普通文件 / 300 个模块文件 / 8 MB，2 分钟缓存；命中后返回声明位置并后台补索引。`std::vector` 这类被 libstdc++ 宏包裹、提取器漏掉的声明会再按 `class` / `struct` / `using` 等模式做一次文本级定位。
 - 只按**大小写敏感的精确同名**匹配；找不到同名符号时不跳转，不再退化为前缀搜索（前缀回退是“乱跳”的根源）。
 - 语义标记只影响符号种类排序，不做硬过滤：基类/类型名优先类/结构体/枚举/别名，变量名优先变量/字段。
 - 光标前的 `Class::` / `ns::Class::` 限定符参与查询，排除其他类中的同名方法。
@@ -145,7 +148,9 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.index.enabled` | `true` | 启用后台索引 |
 | `codeatlas.index.exclude` | 常见构建/依赖目录 | 工作区内不参与索引的 glob；在扫描时剪枝 |
 | `codeatlas.index.maxFileSizeKB` | `4096` | 超过大小的文件跳过 |
-| `codeatlas.index.includePaths` | `[]` | 工作区**外**额外扫描目录，相对工作区根目录或绝对路径 |
+| `codeatlas.index.includePaths` | `[]` | 工作区**外**额外 include 根；字符串默认扫描，`{ "path": "...", "scan": false }` 只解析不扫描 |
+| `codeatlas.index.modules` | `{}` | 模块名 → 模块源文件（如 `std` → `.../bits/std.cc`），供 `import` 跳转与兜底使用 |
+| `codeatlas.index.resolveDepth` | `2` | F12 include 闭包深度（0–3）；`0` 关闭兜底，模块 import 额外 +1 |
 | `codeatlas.index.defines` | `[]` | L1 宏，仅参与条件分支排序 |
 | `codeatlas.index.parseWorkersThread` | `1` | 全量索引的解析 Worker 数；超过机器一半 CPU/内存会自动夹紧 |
 | `codeatlas.index.dialect` | `auto` | 源码树方言：`auto` 按文件识别 Linux 内核 / U-Boot 源码树；`kernel` / `uboot` 对所有文件强制启用；`none` 关闭 |
@@ -168,21 +173,27 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
 
 ```json
 {
-  "include": ["../shared/include"],
+  "include": [
+    "../shared/include",
+    { "path": "../sdk/sysroot/usr/include", "scan": false }
+  ],
   "exclude": ["third_party", "**/generated/**"],
   "defines": ["CONFIG_SMP"],
   "maxFileSizeKB": 4096,
   "cacheDir": ".cache/codeatlas",
   "parseWorkersThread": 1,
+  "resolveDepth": 2,
   "dialect": "auto",
   "arch": "arm64",
   "transparentMacros": []
 }
 ```
 
-- `include`：工作区**外**额外要扫描的目录/文件（相对第一个工作区根目录或绝对路径）；`[]` 表示只扫工作区。**不是**工作区内白名单。
+- `include`：工作区**外**额外 include 根（相对第一个工作区根目录或绝对路径）；字符串默认加入全量扫描，对象 `{ "path": "...", "scan": false }` 只解析、不扫描。`[]` 表示只扫工作区。**不是**工作区内白名单。
 - `exclude`：工作区内不参与索引的 glob，扫描时直接剪枝；`[]` 表示只用默认值。缩小工作区范围用它。
-- `includePaths`：与 `include` 同义的外部扫描根，保留兼容；项目配置与 VS Code 设置会合并。
+- `includePaths`：与 `include` 同义的外部根，保留兼容；项目配置与 VS Code 设置会合并。同一路径同时出现 `scan: true` 与 `false` 时以扫描为准。
+- `modules`：模块名到模块源文件的映射，主要用于工具链的 `std` / `std.compat`。相对路径按工作区根解析（多根时取第一个存在的文件）；映射文件即使在工作区外，全量清理也不会删除。
+- `resolveDepth`：F12 兜底的 include 闭包深度，默认 `2`（0–3）；`0` 关闭。含具名 `import` 的文档会为模块源额外加一层。
 - `defines` / `maxFileSizeKB`：覆盖对应 VS Code 设置。
 - `cacheDir`：索引库**目录**（不是 `index.db` 文件路径）。相对路径按第一个工作区根目录解析，绝对路径直接使用；为空/缺省保持 `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，为后续拆分多个库文件预留。修改后 Worker 会自动重启并使用新目录，新目录从打开文件/手动全量索引开始填充。
 - `parseWorkersThread`：全量索引使用的解析 Worker 数，默认 `1`。超过当前机器一半 CPU 或一半可用内存时自动压到上限；每个 Worker 同时只处理一个文件，SQLite 仍只有一个写库线程。全量索引结束后解析池会释放，避免空闲内存占用。
@@ -195,7 +206,37 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
 
 > 0.1.18 语义修正：旧版本的 `include` 是“工作区内白名单”，现在改为“工作区外扫描根”。旧配置请把工作区内的路径限制改到 `exclude`。
 
-## 5.3 Linux SDK 示例
+## 5.3 标准库与 import std（MinGW 示例）
+
+系统头文件和标准库源码通常不在工作区里。把工具链的 include 根写成 `scan: false`，只用于解析；需要 `import std;` 时再加 `modules` 映射：
+
+```json
+{
+  "include": [
+    { "path": "C:/toolchains/mingw64/lib/gcc/x86_64-w64-mingw32/16.2.0/include", "scan": false },
+    { "path": "C:/toolchains/mingw64/x86_64-w64-mingw32/include", "scan": false },
+    { "path": "C:/toolchains/mingw64/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++", "scan": false },
+    { "path": "C:/toolchains/mingw64/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/x86_64-w64-mingw32", "scan": false },
+    { "path": "C:/toolchains/mingw64/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/backward", "scan": false }
+  ],
+  "modules": {
+    "std": "C:/toolchains/mingw64/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/bits/std.cc",
+    "std.compat": "C:/toolchains/mingw64/lib/gcc/x86_64-w64-mingw32/16.2.0/include/c++/bits/std.compat.cc"
+  },
+  "resolveDepth": 2
+}
+```
+
+配置后：
+
+- `<stdio.h>` / `<stdint.h>` / `<string.h>` 可直接 Ctrl+Click 打开；F12 在 `printf` / `memcpy` 上按 include 闭包找到声明。
+- `<vector>` 可打开；`std::vector` 会继续进入 `bits/stl_vector.h`，即使 libstdc++ 用 `_GLIBCXX_*` 宏包裹了类声明。
+- `import std;` 跳到 `bits/std.cc`；F12 在 `printf` 上也能从 `std.cc` 的 include 闭包找到声明。
+- 这些目录**不参与全量扫描**，索引体积不会因为整套 libstdc++ 膨胀；只有 F12 兜底时按需读取，结果缓存 2 分钟。
+- 兜底是语法级的：不调用编译器、不读 `compile_commands.json` / CMake / Kbuild、不展开宏、不判断 `#if`、不读 BMI / `.pcm`。因此重载、模板特化、条件分支里的声明只能尽力而为；路径版本不同时按本机工具链调整。
+- 未配置 `modules` 时 `import std;` 仍不跳转；其他 `std.*` 模块名也不会猜。
+
+## 5.4 Linux SDK 示例
 
 在一个 Linux SDK 里只读内核，可以排除其它顶层目录。内核源码树（根目录有 `include/linux/kernel.h`）会被自动识别，`__init` / `__iomem` / `__initdata` 这类宏不需要额外配置：
 
@@ -338,8 +379,10 @@ media/        扩展图标
 - 诊断规则可按 `codeatlas.diagnostics.rules` 单独关闭；`codeatlas.diagnostics.enabled=false` 同时关闭 L1。
 - 单文件模式（无工作区）会索引打开的源码、模块对端与直接 import；推断项目根依赖 `.git/.hg/.svn/.vscode` 或 `modules/`+`src|include/` 布局，找不到时只补齐同目录同名文件。
 - 模块对端发现只读取 `.cppm/.ixx/.mpp` 与 `.cpp/.cc/.cxx` 的头部 16 KiB；单次最多读取 2000 个实现文件，超出后可能漏掉文件名与接口完全不同的实现单元。
-- include 解析不读取构建系统：尖括号 include 只查当前文件目录、工作区、`includePaths`、祖先目录与已索引路径后缀；引号 include 额外按文件名扫描工作区（受 `exclude` 限制），首次可能触发一次元数据扫描。宏形式 include（`#include HEADER`）不支持。
-- `import` 具名模块解析到模块文件；`import <header>;` 按 include 解析；`import std;` 保持不跳转。
+- include 解析不读取构建系统：尖括号 include 只查当前文件目录、工作区、`includePaths`（含 `scan:false` 的只解析根）、祖先目录与已索引路径后缀；引号 include 额外按文件名扫描工作区（受 `exclude` 限制），首次可能触发一次元数据扫描。宏形式 include（`#include HEADER`）不支持。
+- `import` 具名模块解析到模块文件；`import <header>;` 按 include 解析；`import std;` / `std.compat` 需要 `modules` 映射，未映射时不跳转。
+- 标准库 F12 兜底有边界：只按当前文档的 include/import 闭包向下找，不调用编译器、不读构建系统、不展开宏、不判断 `#if`、不读 BMI/`.pcm`；普通文件上限 100 个、模块文件 300 个、总计 8 MB。重载与模板特化只返回第一个同名声明；被未知宏包裹的声明用文本模式兜底，注释/字符串内的同名文本会被跳过。
+- `modules` 映射文件固定保留，但不会因此把整个工具链加入索引；映射错误或路径不存在时该 `import` 不跳转。
 - Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；Shift+F12 语义引用尚未实现。
 - 索引 schema 10：提取语义或 `file_local` / `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
 - 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。

@@ -27,14 +27,38 @@ describe('parseProjectConfig', () => {
       }),
     );
     expect(config).toEqual({
-      include: ['src', 'include'],
+      include: [
+        { path: 'src', scan: true },
+        { path: 'include', scan: true },
+      ],
       exclude: ['build'],
-      includePaths: ['../shared/include'],
+      includePaths: [{ path: '../shared/include', scan: true }],
       defines: ['CONFIG_SMP'],
       maxFileSizeKB: 2048,
       cacheDir: '.cache/codeatlas',
       parseWorkersThread: 2,
     });
+  });
+
+  it('parses resolve-only include entries and module maps', () => {
+    const config = parseProjectConfig(
+      JSON.stringify({
+        include: [
+          '../third_party',
+          { path: '/usr/include', scan: false },
+          { path: '../third_party', scan: false },
+          { scan: false },
+        ],
+        modules: { std: ' /usr/include/c++/bits/std.cc ', broken: 42 },
+        resolveDepth: 9,
+      }),
+    );
+    expect(config.include).toEqual([
+      { path: '../third_party', scan: true },
+      { path: '/usr/include', scan: false },
+    ]);
+    expect(config.modules).toEqual({ std: '/usr/include/c++/bits/std.cc' });
+    expect(config.resolveDepth).toBe(3);
   });
 
   it('ignores an empty cacheDir', () => {

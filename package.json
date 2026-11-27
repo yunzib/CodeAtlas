@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "Zero-config Source Insight-style C/C++ symbol index for VS Code.",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "publisher": "codeatlas",
   "license": "MIT",
   "repository": {
@@ -188,10 +188,46 @@
         "codeatlas.index.includePaths": {
           "type": "array",
           "items": {
-            "type": "string"
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "scan": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether to scan this root during full indexing. / 是否在全量索引时扫描该根。"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "additionalProperties": false
+              }
+            ]
           },
           "default": [],
-          "description": "Extra directories OUTSIDE the workspace to scan, relative to a workspace root or absolute. / 工作区外额外扫描目录，相对工作区根目录或绝对路径。"
+          "description": "Extra include roots outside the workspace. Strings are scanned; use { path, scan: false } to resolve without scanning. / 工作区外 include 根：字符串会扫描，scan:false 只解析不扫描。"
+        },
+        "codeatlas.index.modules": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Module name to module source file, e.g. { \"std\": \".../bits/std.cc\" }. / 模块名到模块源文件，例如 std → bits/std.cc。"
+        },
+        "codeatlas.index.resolveDepth": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Include-closure depth for the F12 fallback; 0 disables it. / F12 include 闭包兜底层数；0 关闭。"
         },
         "codeatlas.index.defines": {
           "type": "array",

@@ -74,6 +74,25 @@ const rpc = serveWorkerRpc({
     return service?.findDefinitions(params as SearchOptions) ?? [];
   },
 
+  async definitionFallback(params: unknown) {
+    await ready;
+    const { name, path, text, scope } = params as {
+      name: string;
+      path: string;
+      text?: string;
+      scope?: string;
+    };
+    if (typeof name !== 'string' || typeof path !== 'string') {
+      return undefined;
+    }
+    return service?.findDefinitionInIncludes(
+      name,
+      path,
+      typeof text === 'string' ? text : undefined,
+      typeof scope === 'string' ? scope : undefined,
+    );
+  },
+
   async references(params: unknown) {
     await ready;
     const { name, uri, fileLocal, limit } = params as {

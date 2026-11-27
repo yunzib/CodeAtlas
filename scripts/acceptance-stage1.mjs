@@ -233,10 +233,42 @@ const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-ws-'
 const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-cache-'));
 // 内核树之外的目录，用来确认方言预设不影响普通 C++。
 const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-outside-'));
+// 模拟编译器 sysroot：只参与解析，不进入工作区扫描。
+const toolchainDir = await fs.mkdtemp(path.join(os.tmpdir(), 'codeatlas-accept-toolchain-'));
+const toolchainInclude = path.join(toolchainDir, 'include');
 const client = createClient();
 
 try {
   await writeKernelSubset(workspace);
+  await fs.mkdir(path.join(toolchainInclude, 'bits'), { recursive: true });
+  await fs.writeFile(
+    path.join(toolchainInclude, 'stdio.h'),
+    'int printf(const char *format, ...);\n',
+  );
+  await fs.writeFile(
+    path.join(toolchainInclude, 'vector'),
+    '#include <bits/stl_vector.h>\nnamespace std { namespace pmr { using vector = ::std::vector<int>; } }\n',
+  );
+  // 与 libstdc++ 一样，声明被未知宏包裹，提取器看不到 class vector。
+  await fs.writeFile(
+    path.join(toolchainInclude, 'bits', 'stl_vector.h'),
+    [
+      'namespace std _GLIBCXX_VISIBILITY(default)',
+      '{',
+      '_GLIBCXX_BEGIN_NAMESPACE_CONTAINER',
+      '  template<typename _Tp>',
+      '    class vector',
+      '    {',
+      '    };',
+      '_GLIBCXX_END_NAMESPACE_CONTAINER',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  await fs.writeFile(
+    path.join(toolchainInclude, 'bits', 'std.cc'),
+    'module;\n#include <stdio.h>\n#include <vector>\nexport module std;\n',
+  );
 
   await client.request('init', {
     folders: [workspace],
@@ -246,6 +278,9 @@ try {
       exclude: ['**/.git/**', '**/node_modules/**'],
       maxFileSizeKB: 4096,
       includePaths: [],
+      resolvePaths: [toolchainInclude],
+      resolveDepth: 2,
+      modules: { std: path.join(toolchainInclude, 'bits', 'std.cc') },
       defines: [],
       maxCandidates: 100,
     },
@@ -529,6 +564,62 @@ try {
     quoted: true,
   });
   assert(dtsInclude?.uri === dtsiUri, 'dts include did not resolve');
+
+  // 标准库：resolvePaths 只解析不扫描，F12 在 include/import 闭包里兜底；
+  // `import std` 通过 modules 映射进入 std.cc 再展开。
+  const stdlibPath = path.join(workspace, 'stdlib', 'main.cpp');
+  await fs.mkdir(path.dirname(stdlibPath), { recursive: true });
+  await fs.writeFile(
+    stdlibPath,
+    '#include <stdio.h>\n#include <vector>\nint main(void) { printf("x"); std::vector<int> v; }\n',
+  );
+  const stdioInclude = await client.request('resolveInclude', {
+    path: stdlibPath,
+    name: 'stdio.h',
+    quoted: false,
+  });
+  assert(
+    stdioInclude?.uri.endsWith('/include/stdio.h'),
+    `<stdio.h> must resolve through resolvePaths, got ${stdioInclude?.uri}`,
+  );
+  const printfFallback = await client.request('definitionFallback', {
+    name: 'printf',
+    path: stdlibPath,
+    text: '#include <stdio.h>\nint main(void) { return printf("x"); }\n',
+  });
+  assert(
+    printfFallback?.uri.endsWith('/include/stdio.h') && printfFallback.line === 0,
+    `printf fallback failed: ${JSON.stringify(printfFallback)}`,
+  );
+  const vectorFallback = await client.request('definitionFallback', {
+    name: 'vector',
+    path: stdlibPath,
+    text: '#include <vector>\nstd::vector<int> values;\n',
+    scope: 'std',
+  });
+  assert(
+    vectorFallback?.uri.endsWith('/bits/stl_vector.h'),
+    `std::vector fallback must skip the pmr alias and reach the class: ${JSON.stringify(vectorFallback)}`,
+  );
+  const stdModule = await client.request('resolveModule', {
+    path: stdlibPath,
+    name: 'std',
+  });
+  assert(
+    stdModule?.uri.endsWith('/bits/std.cc'),
+    `import std must use the module map, got ${stdModule?.uri}`,
+  );
+  const importFallback = await client.request('definitionFallback', {
+    name: 'printf',
+    path: stdlibPath,
+    text: 'import std;\nint main(void) { return printf("x"); }\n',
+  });
+  assert(
+    importFallback?.uri.endsWith('/include/stdio.h'),
+    `printf through import std failed: ${JSON.stringify(importFallback)}`,
+  );
+  console.log('[acceptance] stdlib: header, printf, std::vector, import std');
+
   console.log('[acceptance] references: call and address-of only, includers only');
   console.log('[acceptance] device tree: label jump and include');
   console.log('[acceptance] dialect: kernel tree masked, C++ outside the tree untouched');
@@ -546,4 +637,5 @@ try {
   await fs.rm(workspace, { recursive: true, force: true });
   await fs.rm(cacheDir, { recursive: true, force: true });
   await fs.rm(outsideDir, { recursive: true, force: true });
+  await fs.rm(toolchainDir, { recursive: true, force: true });
 }
