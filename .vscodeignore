@@ -6,6 +6,8 @@ docs/**
 .agents/**
 .zcode/**
 项目构想.md
+README.md
+media/CodeAtlas-C++图标设计.png
 node_modules/**
 .gitignore
 tsconfig.json

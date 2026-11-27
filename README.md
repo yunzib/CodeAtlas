@@ -1,4 +1,5 @@
 <div align="center">
+<img src="media/icon.png" alt="CodeAtlas icon" width="96" height="96">
 <h1>CodeAtlas C++</h1>
 <p>零配置 · Source Insight 风格 · C/C++ 全局符号索引与阅读辅助</p>
 </div>
@@ -378,7 +379,7 @@ test/         单元测试与 C/C++ 语法夹具
 scripts/      验收、注释检查、打包脚本
 docs/         项目构想、阶段工作日志、本地任务清单
 dist/pack/    打包输出（每次只保留最新 VSIX）
-media/        扩展图标
+media/        扩展图标 `icon.png` / `icon.svg` 与 Activity Bar 单色 `codeatlas.svg`
 ```
 
 # 11. 已知限制
