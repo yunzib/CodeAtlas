@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.32）
+## 当前状态（0.1.33）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -20,12 +20,13 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。新库不建 `idx_symbols_qualified`（无查询使用）；老库保留该索引，不 DROP、不迁移。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
 - 标准库：`include` 条目可用 `{ path, scan:false }` 只解析不扫描；F12 索引未命中时走 include/import 闭包兜底（默认 2 层，模块 import +1）；`modules` 映射 `std`/`std.compat` 到工具链模块源。
+- 搜索：Webview 支持种类/模块/目录过滤（SQL 内完成）、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关；Ctrl/Cmd+T 传活动编辑器上下文；引用 includer 按路径稳定排序；侧边栏补上 dts 种类。
 - 语法：诊断、悬停、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 诊断：L1 语法错误实时；L2 保存后检查未索引文件、未解析 include/import；规则可开关。
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：23 个测试文件、185 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：23 个测试文件、189 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -118,6 +119,19 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - **成员类型收窄**：`p->m` / `p.m` 用 `p` 的声明类型名、`container_of(p, struct T, m)` / `offsetof(T, m)` 用类型参数，作为 `preferredScopes` 软偏好传给 Store；推断错误时仍保留其他同名候选，不得改成硬过滤。
 - **同子树亲和**：Store 用当前文件路径的前 4 层目录前缀做排名，区分 `kernel/` 与 `u-boot/`、各 arch；当前文件未索引时跳过该排名。
 - **架构提示**：`arch` 配置优先，其次从文件路径 `/arch/<name>/` 推断；只影响 include 解析与后缀兜底排序，不影响索引文件集合。
+
+## 搜索与分页（0.1.33）
+
+- 核心契约：`SearchOptions` 增加 `modules/pathPrefix/offset/preferCurrentFile/preferCurrentScope`；`SearchPage { items, hasMore }`；`SqliteStore.searchPage()` 负责 SQL 内过滤、排序与 `LIMIT ? OFFSET ?`，`search()` 只是返回 `items` 的兼容包装。
+- 过滤：kind 走 `s.kind`；module 走 `f.module_name`（空串表示无模块文件）；目录前缀统一 `/`，绝对前缀从头比较，相对前缀按 `/prefix/` 路径段匹配，Windows 下小写。
+- 排序：精确同名 → 当前文件/行距离（`preferCurrentFile !== false`）→ 当前 scope（`enclosingScope`，仅 `preferCurrentScope`）→ 条件分支 → bm25 → `s.id ASC`。`s.id` 是分页稳定键，不能删。
+- 分页：每页最多 200；Store 一次取 `limit + 1` 计算 `hasMore`；offset 最大 10000；扩展层再用 `codeatlas.search.maxCandidates` 截断总候选。
+- `listModules()` 用 `files.module_name GROUP BY` 提供筛选下拉，默认上限 500；不新增 schema/索引。
+- Webview：`search` 消息携带 `filters/offset/requestId`；输入事件立即递增 requestId 再防抖，旧响应直接丢弃；`results` 带 `hasMore/offset/append`；`facets` 提供模块列表；`error` 必须在 UI 显示。
+- 上下文：Webview 获得焦点时 `activeTextEditor` 可能为空，`SearchPanel` 保存最后一次有效 URI/行号；`Ctrl/Cmd+T` 由 Provider 传活动编辑器 URI/行。
+- 分组：前端按 kind/module/directory 分组，保留扁平索引用于 ↑/↓/Enter；分组计数只代表已加载页。
+- 引用/调用：`filesIncluding()` 用 `ORDER BY f.path ASC` 保证 includer 顺序稳定；声明文件仍排第一。
+- DTS 侧边栏：`SYMBOL_KIND_ORDER` 必须包含 `dts_node`/`dts_label`；搜索面板与侧边栏共用 `src/extension/symbolKinds.ts`，不要各自维护种类表。
 
 ## 语法功能边界
 
@@ -260,6 +274,15 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 调用层级按需扫描：入边同引用范围，出边只扫定义文件；不建全量调用图。回调注册（register(foo)）与函数指针调用不会出现在出边里。
 - 同子树亲和只在候选真正位于各自子树内时才区分（`kernel/include/...` vs `u-boot/include/...`）。如果内核头文件放在工作区顶层 `include/`，两者前缀相同，仍会退回到行号排序。
 
+## Git 操作规范
+
+- **禁止自动 push**：没有用户在当次对话中的明确许可（如“push”“推送”“同步远程”），不得执行 `git push`，也不得创建远端 tag、PR 或 release。
+- 一次授权只对当次操作有效；此前允许过提交/推送、测试通过或版本已打包，都不能推断为后续任务也允许推送。
+- 默认只做本地修改；用户明确要求提交时才 `git commit`，默认提交到 `main`，不创建新分支。
+- 未经明确要求，不执行 `git reset --hard`、`git rebase`、`git push --force`、`git clean -fdx` 等破坏性操作。
+- 提交前检查 `git status` 与 `git diff --check`；只暂存本次相关文件，不提交 `docs/task-list.md`、`.zcode/`、临时测试、缓存或本地日志。
+- 推送前再次确认 README/LICENSE 与实现一致、无本地绝对路径/密钥、`dist/pack` 仅最新产物；推送后报告 commit 与远端分支。
+
 ## 文档与发布
 
 - 架构决策变更：先与用户确认，再同步更新 `docs/项目构想.md` 与本 skill。
@@ -282,3 +305,5 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.30 新库不再创建未使用的 `idx_symbols_qualified`（实测 173 MB，无 WHERE/ORDER BY 使用）；老库不 DROP、schema 保持 10；测试基线 22/177。
 - 2026-11-27：0.1.31 修复遮罩器跨行指令注释（`#define … /*` 后的撇号导致后续宏漏遮），`__initmv` 加入内核词表；测试基线 22/180。
 - 2026-11-27：0.1.32 增加标准库导航：`include` 条目 `{path,scan:false}` 只解析不扫描、`modules` 映射 `std`/`std.compat`、F12 include/import 闭包兜底（深度/文件数/字节/缓存上限、宏包裹声明的文本兜底）；测试基线 23/185；stage1 增加 `<stdio.h>`、`printf`、`std::vector`、`import std` 验收。实测 MinGW-w64 GCC 16.2：`printf` → `stdio.h`，`std::vector` → `bits/stl_vector.h`，`import std` → `bits/std.cc`。
+- 2026-11-27：新增 Git 操作规范：没有用户当次明确许可，禁止 push、远端 tag、PR 与 release；一次授权只对当次有效。
+- 2026-11-27：0.1.33 搜索/查找体验：`SearchOptions` 过滤/offset、`searchPage` 稳定分页、`listModules` 模块筛选、Webview 种类/模块/目录过滤与分组、每页 200 条 Load More、当前文件/scope 开关、Ctrl/Cmd+T 当前文件优先、引用 includer 路径排序、dts 侧边栏种类修复；测试基线 23/189；不升 schema。

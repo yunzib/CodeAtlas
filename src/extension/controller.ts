@@ -27,7 +27,9 @@ import type {
   IndexSaveError,
   IndexStatus,
   ModuleInfo,
+  ModuleSummary,
   SearchOptions,
+  SearchPage,
   SourceLocation,
   SymbolKind,
   SymbolRecord,
@@ -45,6 +47,30 @@ import { StatusBar } from './status';
  * Navigation needs only a handful of candidates; 100 covers overloads and module declarations.
  */
 const DEFINITION_LIMIT = 100;
+
+/** 搜索面板分页请求 / Paged search request from the search panel. */
+export interface SearchPageRequest {
+  /** 用户输入 / User query. */
+  query: string;
+  /** 分页偏移 / Paging offset. */
+  offset?: number;
+  /** 本页数量 / Page size. */
+  limit?: number;
+  /** 符号种类过滤 / Symbol-kind filter. */
+  kinds?: SymbolKind[];
+  /** 模块过滤；空串表示无模块 / Module filter; "" means no module. */
+  modules?: string[];
+  /** 目录前缀过滤 / Directory prefix filter. */
+  pathPrefix?: string;
+  /** 是否优先当前文件 / Whether to prefer the current file. */
+  preferCurrentFile?: boolean;
+  /** 是否优先当前作用域 / Whether to prefer the enclosing scope. */
+  preferCurrentScope?: boolean;
+  /** 当前编辑器 / Current editor. */
+  currentUri?: vscode.Uri;
+  /** 当前光标行 / Current cursor line. */
+  currentLine?: number;
+}
 
 /**
  * 索引控制器。
@@ -460,6 +486,63 @@ export class IndexController implements vscode.Disposable {
       options.currentLine = currentLine;
     }
     return this.client.request<SymbolRecord[]>('search', options);
+  }
+
+  /**
+   * 分页搜索；过滤与分页都在 Worker 内完成。
+   * Paged search with SQL-side filters and paging.
+   *
+   * 总数受 `codeatlas.search.maxCandidates` 约束；最后一页会提前返回
+   * `hasMore=false`，避免面板请求已超出上限的 offset。
+   * The candidate cap bounds all pages; the final capped page reports no more.
+   *
+   * @param request 查询、过滤与分页参数 / Query, filters, and paging options.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  async searchPage(request: SearchPageRequest): Promise<SearchPage> {
+    const empty: SearchPage = { items: [], hasMore: false };
+    if (!this.client || request.query.trim().length === 0) {
+      return empty;
+    }
+    const max = maxCandidates();
+    const offset = Math.max(0, Math.floor(request.offset ?? 0));
+    if (offset >= max) {
+      return empty;
+    }
+    const limit = Math.max(1, Math.min(Math.floor(request.limit ?? 200), max - offset));
+    const options: SearchOptions = {
+      query: request.query,
+      limit,
+      offset,
+      kinds: request.kinds,
+      modules: request.modules,
+      pathPrefix: request.pathPrefix,
+      preferCurrentFile: request.preferCurrentFile,
+      preferCurrentScope: request.preferCurrentScope,
+    };
+    if (request.currentUri) {
+      // 必须与 Worker 写入索引时使用同一套 URI 规范化。
+      options.currentUri = canonicalFileUri(request.currentUri.fsPath);
+      if (request.currentLine !== undefined) {
+        options.currentLine = request.currentLine;
+      }
+    }
+    const page = await this.client.request<SearchPage>('searchPage', options);
+    return offset + page.items.length >= max ? { items: page.items, hasMore: false } : page;
+  }
+
+  /**
+   * 列出已索引模块，供搜索面板筛选。
+   * List indexed modules for the search panel filter.
+   *
+   * @param limit 最大模块数 / Maximum number of modules.
+   * @returns 模块摘要 / Module summaries.
+   */
+  async listModules(limit = 500): Promise<ModuleSummary[]> {
+    if (!this.client) {
+      return [];
+    }
+    return this.client.request<ModuleSummary[]>('listModules', { limit });
   }
 
   /**

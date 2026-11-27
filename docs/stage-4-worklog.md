@@ -1015,3 +1015,43 @@ npm run package
 - 不调用编译器、不读 `compile_commands.json` / CMake / Kbuild、不展开宏、不判断 `#if`、不读 BMI / `.pcm`。
 - 兜底只按当前文档的直接/传递 include 找同名声明，不处理重载决议与模板特化；返回第一个强候选。
 - 未配置 `modules` 时 `import std;` 仍不跳转；`scan:false` 根不参与全量索引，搜索不到系统头里的符号，只能通过 include 跳转与 F12 兜底到达。
+
+## 32. 0.1.33：搜索/查找体验第一版
+
+### 32.1 问题
+
+- `SearchOptions.kinds/scope/currentLine` 在 `store.search` 中未生效；搜索只有 FTS 前缀 + 同文件排序，没有过滤、分页、分组。
+- Webview 结果是扁平列表；过滤只能靠肉眼，500 条截断后再过滤会漏结果。
+- Ctrl/Cmd+T 不传当前文件；Shift+F12 的 includer 顺序没有 ORDER BY，结果不稳定；侧边栏 `KIND_ORDER` 漏了 dts 种类。
+- 诊断/代码检查按用户要求放到下一批；本批不升 schema、不触发重建。
+
+### 32.2 后端
+
+- `SearchOptions` 增加 `modules/pathPrefix/offset/preferCurrentFile/preferCurrentScope`；新增 `SearchPage { items, hasMore }`。
+- `SqliteStore.searchPage()`：
+  - SQL 内过滤 kind / module（空串 = 无模块）/ 目录前缀；相对前缀按 `/prefix/` 路径段匹配，绝对前缀从头比较，Windows 转小写。
+  - 排序：精确同名 → 当前文件/行距离 → 当前 scope（`enclosingScope`，软偏好）→ 条件分支 → bm25 → `s.id ASC`。
+  - `LIMIT ? OFFSET ?` 一次取 `limit + 1` 计算 `hasMore`；offset 上限 10000，稳定 tiebreaker 保证跨页不重复/不丢行。
+- `search()` 保留为 `searchPage().items` 包装；新增 `listModules()` 按 `files.module_name` 分组（默认 500）。
+- `filesIncluding()` 增加 `ORDER BY f.path ASC`，引用与调用层级的 includer 顺序稳定。
+- `IndexerService.searchPage()/listModules()` 与 Worker `searchPage/listModules` RPC 接通。
+
+### 32.3 前端
+
+- `IndexController.searchPage()` 统一构造 `SearchOptions`，用 `codeatlas.search.maxCandidates` 截断总候选；`listModules()` 供筛选下拉。
+- `SearchPanel`：
+  - 保存最后一次有效编辑器 URI/行，避免 Webview 获得焦点后 `activeTextEditor` 为空导致“当前文件优先”失效。
+  - 过滤栏：种类、模块、目录前缀；开关：当前文件优先（默认开）、当前作用域优先（默认关）。
+  - 分组：None / Kind / Module / Directory；保留扁平索引供键盘导航。
+  - 每页 200 条 Load More；`hasMore` 由后端返回；`error` 消息在 UI 显示。
+  - 输入事件立即递增 requestId 再防抖，旧响应直接丢弃；结果 DTO 增加 moduleName/scope/role。
+- `CodeAtlasWorkspaceSymbolProvider` 传入活动编辑器 URI/行，Ctrl/Cmd+T 也优先当前文件与光标附近。
+- 抽出 `src/extension/symbolKinds.ts`，侧边栏与搜索面板共用种类顺序/标签/图标；补 `dts_node`/`dts_label`，修复 dts 符号在侧边栏消失。
+
+### 32.4 验证
+
+- `test/store.test.ts` +3：过滤（kind/module/path）、分页无重复/漏项、当前文件/scope 开关；`listModules` 与 includer 路径排序断言。
+- `test/indexer.test.ts` +1：`searchPage` 两页与 `listModules` 集成。
+- `acceptance-stage3`：增加 `searchPage` 分页、kind/path 过滤与 `listModules` 断言。
+- `npm run check`：23 个测试文件、189 个测试通过。
+- 限制：Webview 过滤/分组/Load More 的 UI 交互尚未在真实 VS Code 窗口做人工验收；分组计数只代表已加载页；FTS 仍是分词前缀匹配。

@@ -1,22 +1,32 @@
 /**
- * @file Webview 全局搜索：输入即查询、键盘选择与跳转。
- * Webview global search with instant queries, keyboard selection, and navigation.
+ * @file Webview 全局搜索：输入即查询、过滤、分组与分页。
+ * Webview global search with instant queries, filters, grouping, and paging.
  *
  * 职责 / Responsibilities:
- * - 创建/复用一个 Webview 面板，承载搜索输入与结果列表。
- * - 把输入防抖后发给 IndexController，由 Worker 做 FTS5 粗筛。
- * - 在 Webview 内做展示层排序/高亮与键盘导航，避免主线程重复渲染。
+ * - 创建/复用一个 Webview 面板，承载搜索输入、过滤与结果列表。
+ * - 把输入防抖后发给 IndexController，由 Worker 做 FTS5 粗筛、过滤与分页。
+ * - 在 Webview 内做展示层分组/高亮与键盘导航，避免主线程重复渲染。
  *
  * 边界 / Boundaries:
  * - 不直接访问数据库或 Worker。
  * - 不加载外部资源；脚本使用 nonce CSP。
- * - 结果集上限由 `codeatlas.search.maxCandidates` 控制。
+ * - 单页上限固定 200，总候选由 `codeatlas.search.maxCandidates` 控制。
  */
 
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
-import type { SymbolRecord } from '../core/types';
-import { IndexController } from './controller';
+import type { SymbolKind, SymbolRecord } from '../core/types';
+import { IndexController, type SearchPageRequest } from './controller';
+import { SYMBOL_KIND_LABELS, SYMBOL_KIND_ORDER } from './symbolKinds';
+
+/** 单页结果数 / Symbols fetched per page. */
+const SEARCH_PAGE_SIZE = 200;
+/** 模块下拉最多展示的模块数 / Maximum modules in the filter dropdown. */
+const MAX_MODULES = 500;
+/** 查询文本上限 / Maximum query length. */
+const MAX_QUERY_LENGTH = 200;
+/** 目录过滤文本上限 / Maximum path-filter length. */
+const MAX_PATH_LENGTH = 300;
 
 /** 发送给 Webview 的结果 DTO / Result DTO sent to the webview. */
 interface SearchResultDto {
@@ -30,8 +40,23 @@ interface SearchResultDto {
   signature: string;
   conditional: boolean;
   conditionalExpr: string;
+  moduleName: string;
+  scope: string;
+  role: string;
   path: string;
 }
+
+/** Webview 过滤条件 / Search filters from the webview. */
+interface SearchFilters {
+  kind?: SymbolKind;
+  module?: string;
+  pathPrefix: string;
+  preferCurrentFile: boolean;
+  preferCurrentScope: boolean;
+}
+
+/** 可用于过滤的符号种类 / Symbol kinds accepted from the webview. */
+const KIND_SET = new Set<string>(SYMBOL_KIND_ORDER);
 
 /**
  * 全局搜索面板。
@@ -43,6 +68,14 @@ interface SearchResultDto {
 export class SearchPanel implements vscode.Disposable {
   private panel: vscode.WebviewPanel | undefined;
   private readonly disposables: vscode.Disposable[] = [];
+  /**
+   * 最后一次有效编辑器上下文。
+   * Last valid editor context.
+   *
+   * Webview 获得焦点时 `activeTextEditor` 可能变成 undefined；不能因此丢掉
+   * 用户刚才所在的文件与行号，否则“当前文件优先”会时有时无。
+   */
+  private editorContext: { uri: vscode.Uri; line: number } | undefined;
 
   /**
    * 创建搜索面板控制器。
@@ -50,12 +83,25 @@ export class SearchPanel implements vscode.Disposable {
    *
    * @param controller 索引控制器 / Index controller.
    */
-  constructor(private readonly controller: IndexController) {}
+  constructor(private readonly controller: IndexController) {
+    this.updateEditorContext(vscode.window.activeTextEditor);
+    this.disposables.push(
+      vscode.window.onDidChangeActiveTextEditor((editor) => this.updateEditorContext(editor)),
+      // 光标在同一文件内移动时 activeTextEditor 不变，仍需更新行号。
+      vscode.window.onDidChangeTextEditorSelection((event) => {
+        if (event.textEditor === vscode.window.activeTextEditor) {
+          this.updateEditorContext(event.textEditor);
+        }
+      }),
+    );
+  }
 
   /** 打开或聚焦搜索面板 / Open or focus the search panel. */
   show(): void {
+    this.updateEditorContext(vscode.window.activeTextEditor);
     if (this.panel) {
       this.panel.reveal(vscode.ViewColumn.Beside);
+      void this.sendFacets();
       return;
     }
 
@@ -100,6 +146,30 @@ export class SearchPanel implements vscode.Disposable {
     this.disposables.length = 0;
   }
 
+  /** 记录最后一次有效编辑器上下文 / Remember the last valid editor context. */
+  private updateEditorContext(editor: vscode.TextEditor | undefined): void {
+    if (!editor) {
+      return;
+    }
+    this.editorContext = {
+      uri: editor.document.uri,
+      line: editor.selection.active.line,
+    };
+  }
+
+  /** 把模块列表发给 Webview / Send module facets to the webview. */
+  private async sendFacets(): Promise<void> {
+    if (!this.panel) {
+      return;
+    }
+    try {
+      const modules = await this.controller.listModules(MAX_MODULES);
+      await this.panel.webview.postMessage({ type: 'facets', modules });
+    } catch {
+      // 模块列表只是筛选辅助；失败时保留现有下拉内容。
+    }
+  }
+
   /** 处理 Webview 消息 / Handle a webview message. */
   private async handleMessage(message: unknown): Promise<void> {
     if (!message || typeof message !== 'object') {
@@ -109,31 +179,64 @@ export class SearchPanel implements vscode.Disposable {
       type?: unknown;
       query?: unknown;
       requestId?: unknown;
+      offset?: unknown;
+      filters?: unknown;
       uri?: unknown;
       line?: unknown;
       character?: unknown;
       side?: unknown;
     };
 
+    if (data.type === 'ready') {
+      await this.sendFacets();
+      return;
+    }
+
+    if (data.type === 'facets') {
+      await this.sendFacets();
+      return;
+    }
+
     if (data.type === 'search') {
-      const query = String(data.query ?? '').slice(0, 200);
+      const query = String(data.query ?? '').slice(0, MAX_QUERY_LENGTH);
       const requestId = Number(data.requestId ?? 0);
+      const offset = Math.max(0, Math.floor(Number(data.offset ?? 0)));
+      const filters = parseFilters(data.filters);
       if (!query.trim()) {
-        await this.panel?.webview.postMessage({ type: 'results', requestId, query, results: [] });
-        return;
-      }
-      const editor = vscode.window.activeTextEditor;
-      try {
-        const records = await this.controller.search(
-          query,
-          editor?.document.uri,
-          editor?.selection.active.line,
-        );
         await this.panel?.webview.postMessage({
           type: 'results',
           requestId,
           query,
-          results: records.map(toDto),
+          results: [],
+          hasMore: false,
+          offset: 0,
+          append: false,
+        });
+        return;
+      }
+      const useContext = filters.preferCurrentFile || filters.preferCurrentScope;
+      const request: SearchPageRequest = {
+        query,
+        offset,
+        limit: SEARCH_PAGE_SIZE,
+        kinds: filters.kind ? [filters.kind] : undefined,
+        modules: filters.module !== undefined ? [filters.module] : undefined,
+        pathPrefix: filters.pathPrefix || undefined,
+        preferCurrentFile: filters.preferCurrentFile,
+        preferCurrentScope: filters.preferCurrentScope,
+        currentUri: useContext ? this.editorContext?.uri : undefined,
+        currentLine: useContext ? this.editorContext?.line : undefined,
+      };
+      try {
+        const page = await this.controller.searchPage(request);
+        await this.panel?.webview.postMessage({
+          type: 'results',
+          requestId,
+          query,
+          results: page.items.map(toDto),
+          hasMore: page.hasMore,
+          offset,
+          append: offset > 0,
         });
       } catch (error) {
         await this.panel?.webview.postMessage({
@@ -167,6 +270,28 @@ export class SearchPanel implements vscode.Disposable {
   }
 }
 
+/** 解析并收紧 Webview 过滤条件 / Validate and clamp webview filters. */
+function parseFilters(value: unknown): SearchFilters {
+  const raw = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  const kind =
+    typeof raw.kind === 'string' && KIND_SET.has(raw.kind) ? (raw.kind as SymbolKind) : undefined;
+  const module =
+    typeof raw.module === 'string' && raw.module.length <= MAX_QUERY_LENGTH
+      ? raw.module
+      : undefined;
+  const pathPrefix =
+    typeof raw.pathPrefix === 'string'
+      ? raw.pathPrefix.slice(0, MAX_PATH_LENGTH).trim()
+      : '';
+  return {
+    kind,
+    module,
+    pathPrefix,
+    preferCurrentFile: raw.preferCurrentFile !== false,
+    preferCurrentScope: raw.preferCurrentScope === true,
+  };
+}
+
 /** 转换为 Webview DTO / Convert a symbol record to a webview DTO. */
 function toDto(record: SymbolRecord): SearchResultDto {
   return {
@@ -180,7 +305,12 @@ function toDto(record: SymbolRecord): SearchResultDto {
     signature: record.signature,
     conditional: record.conditional,
     conditionalExpr: record.conditionalExpr,
-    path: vscode.workspace.asRelativePath(vscode.Uri.parse(record.uri)),
+    moduleName: record.moduleName,
+    scope: record.scope,
+    role: record.role,
+    path: vscode.workspace
+      .asRelativePath(vscode.Uri.parse(record.uri))
+      .replace(/\\/g, '/'),
   };
 }
 
@@ -201,6 +331,10 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     `style-src ${webview.cspSource} 'unsafe-inline'`,
     `script-src 'nonce-${nonce}'`,
   ].join('; ');
+  const kindOptions = SYMBOL_KIND_ORDER.map(
+    (kind) => `<option value="${kind}">${SYMBOL_KIND_LABELS[kind]}</option>`,
+  ).join('');
+  const kindLabels = JSON.stringify(SYMBOL_KIND_LABELS);
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -218,44 +352,78 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     font-size: var(--vscode-font-size);
     color: var(--vscode-foreground);
     background: var(--vscode-editor-background);
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
   }
   .search-bar {
-    display: flex;
-    gap: 8px;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
     position: sticky;
     top: 0;
-    background: var(--vscode-editor-background);
     z-index: 2;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 10px 12px;
+    background: var(--vscode-editor-background);
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
   }
-  #query {
+  .search-bar input {
     flex: 1;
+    min-width: 0;
     padding: 6px 8px;
-    font-size: 14px;
     color: var(--vscode-input-foreground);
     background: var(--vscode-input-background);
     border: 1px solid var(--vscode-input-border, transparent);
+    border-radius: 3px;
     outline: none;
   }
-  #query:focus { border-color: var(--vscode-focusBorder); }
-  .count { align-self: center; opacity: .7; font-size: 12px; white-space: nowrap; }
-  #results { overflow: auto; flex: 1; padding: 4px 0 12px; }
+  .search-bar input:focus { border-color: var(--vscode-focusBorder); }
+  .count { font-size: 12px; opacity: .7; min-width: 36px; text-align: right; }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: center;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.2));
+    font-size: 12px;
+  }
+  .filters select,
+  .filters input[type="text"] {
+    padding: 3px 6px;
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, transparent);
+    border-radius: 3px;
+    font-size: 12px;
+  }
+  .filters input[type="text"] { width: 180px; }
+  .filters label { display: inline-flex; gap: 4px; align-items: center; opacity: .85; }
+  .filters .spacer { flex: 1; }
+  .status { display: none; padding: 8px 12px; font-size: 12px; }
+  .status.error {
+    display: block;
+    color: var(--vscode-errorForeground);
+    background: var(--vscode-inputValidation-errorBackground, transparent);
+  }
+  .group { margin-top: 2px; }
+  .group-title {
+    display: flex;
+    justify-content: space-between;
+    padding: 5px 12px;
+    font-size: 11px;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+    opacity: .65;
+    background: var(--vscode-sideBarSectionHeader-background, transparent);
+    border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,.18));
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.18));
+  }
   .result {
     padding: 6px 12px;
-    border-left: 2px solid transparent;
     cursor: pointer;
+    border-bottom: 1px solid transparent;
   }
   .result:hover { background: var(--vscode-list-hoverBackground); }
-  .result.selected {
-    background: var(--vscode-list-activeSelectionBackground);
-    color: var(--vscode-list-activeSelectionForeground);
-    border-left-color: var(--vscode-focusBorder);
-  }
-  .row1 { display: flex; align-items: baseline; gap: 8px; }
+  .result.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+  .row1 { display: flex; gap: 8px; align-items: baseline; }
   .kind {
     font-size: 11px;
     text-transform: uppercase;
@@ -276,6 +444,16 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
   mark { background: var(--vscode-editor-findMatchHighlightBackground); color: inherit; }
   .empty { padding: 24px 12px; opacity: .6; text-align: center; }
   .hint { padding: 6px 12px; font-size: 11px; opacity: .55; }
+  .footer { padding: 10px 12px; text-align: center; }
+  .footer button {
+    padding: 5px 14px;
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+    border: 0;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .footer button:hover { background: var(--vscode-button-hoverBackground); }
   kbd {
     font-family: var(--vscode-editor-font-family);
     border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.35));
@@ -289,17 +467,44 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     <input id="query" type="text" placeholder="Search C/C++ symbols (Ctrl/Cmd+Enter to open aside)" autofocus />
     <span id="count" class="count"></span>
   </div>
+  <div class="filters">
+    <select id="kind"><option value="*">All kinds</option>${kindOptions}</select>
+    <select id="module"><option value="*">All modules</option><option value="">No module</option></select>
+    <input id="path" type="text" placeholder="Path prefix (e.g. kernel/drivers)" />
+    <label><input id="prefer-file" type="checkbox" checked /> 当前文件</label>
+    <label><input id="prefer-scope" type="checkbox" /> 当前作用域</label>
+    <span class="spacer"></span>
+    <select id="group">
+      <option value="none">No grouping</option>
+      <option value="kind">Group by kind</option>
+      <option value="module">Group by module</option>
+      <option value="directory">Group by directory</option>
+    </select>
+  </div>
+  <div id="status" class="status"></div>
   <div id="results"></div>
+  <div id="footer" class="footer"></div>
   <div class="hint"><kbd>↑</kbd>/<kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 跳转 · <kbd>Ctrl/Cmd+Click</kbd> 侧开</div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
+  const KIND_LABELS = ${kindLabels};
   const input = document.getElementById('query');
-  const results = document.getElementById('results');
   const count = document.getElementById('count');
+  const kindSelect = document.getElementById('kind');
+  const moduleSelect = document.getElementById('module');
+  const pathInput = document.getElementById('path');
+  const preferFile = document.getElementById('prefer-file');
+  const preferScope = document.getElementById('prefer-scope');
+  const groupSelect = document.getElementById('group');
+  const status = document.getElementById('status');
+  const results = document.getElementById('results');
+  const footer = document.getElementById('footer');
   let latestRequest = 0;
   let debounceTimer = 0;
   let items = [];
+  let visibleItems = [];
   let selected = -1;
+  let hasMore = false;
 
   function escapeHtml(value) {
     return String(value)
@@ -330,42 +535,188 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     return result;
   }
 
+  function currentFilters() {
+    const filters = {
+      preferCurrentFile: preferFile.checked,
+      preferCurrentScope: preferScope.checked,
+      pathPrefix: pathInput.value.trim(),
+    };
+    if (kindSelect.value !== '*') filters.kind = kindSelect.value;
+    if (moduleSelect.value !== '*') filters.module = moduleSelect.value;
+    return filters;
+  }
+
+  function groupKey(item) {
+    if (groupSelect.value === 'kind') return item.kind;
+    if (groupSelect.value === 'module') return item.moduleName || 'No module';
+    if (groupSelect.value === 'directory') {
+      const slash = item.path.lastIndexOf('/');
+      return slash >= 0 ? item.path.slice(0, slash) : '.';
+    }
+    return '';
+  }
+
+  function buildVisibleItems() {
+    if (groupSelect.value === 'none') {
+      return items.slice();
+    }
+    const groups = new Map();
+    for (const item of items) {
+      const key = groupKey(item);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    const ordered = [];
+    for (const group of groups.values()) {
+      for (const item of group) ordered.push(item);
+    }
+    return ordered;
+  }
+
+  function groupTitle(key) {
+    if (groupSelect.value === 'kind') return KIND_LABELS[key] || key;
+    return key;
+  }
+
+  function itemHtml(item, index, query) {
+    const sig = item.signature
+      ? '<div class="signature">' + escapeHtml(item.signature) + '</div>'
+      : '';
+    const conditional = item.conditional
+      ? ' · conditional: ' + escapeHtml(item.conditionalExpr)
+      : '';
+    return '<div class="result' + (index === selected ? ' selected' : '') +
+      '" data-index="' + index + '">' +
+      '<div class="row1"><span class="kind">' + escapeHtml(item.kind) + '</span>' +
+      '<span class="name">' + highlight(item.name, query) + '</span></div>' +
+      '<div class="meta">' + highlight(item.qualifiedName, query) + ' · ' +
+      escapeHtml(item.path) + ':' + (item.line + 1) + conditional + '</div>' + sig + '</div>';
+  }
+
   function render() {
-    count.textContent = items.length ? String(items.length) : '';
+    count.textContent = items.length ? String(items.length) + (hasMore ? '+' : '') : '';
     if (items.length === 0) {
+      visibleItems = [];
       results.innerHTML = input.value.trim()
         ? '<div class="empty">No symbols</div>'
         : '<div class="empty">Type to search indexed symbols</div>';
+      footer.innerHTML = '';
       return;
     }
+    visibleItems = buildVisibleItems();
     const query = input.value;
-    results.innerHTML = items.map((item, index) => {
-      const sig = item.signature ? '<div class="signature">' + escapeHtml(item.signature) + '</div>' : '';
-      const conditional = item.conditional ? ' · conditional: ' + escapeHtml(item.conditionalExpr) : '';
-      return '<div class="result' + (index === selected ? ' selected' : '') + '" data-index="' + index + '">' +
-        '<div class="row1"><span class="kind">' + escapeHtml(item.kind) + '</span>' +
-        '<span class="name">' + highlight(item.name, query) + '</span></div>' +
-        '<div class="meta">' + highlight(item.qualifiedName, query) + ' · ' +
-        escapeHtml(item.path) + ':' + (item.line + 1) + conditional + '</div>' + sig + '</div>';
-    }).join('');
+    let html = '';
+    if (groupSelect.value === 'none') {
+      html = visibleItems.map((item, index) => itemHtml(item, index, query)).join('');
+    } else {
+      const groups = new Map();
+      for (const item of items) {
+        const key = groupKey(item);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(item);
+      }
+      let index = 0;
+      for (const [key, group] of groups) {
+        html += '<div class="group"><div class="group-title"><span>' +
+          escapeHtml(groupTitle(key)) + '</span><span>' + group.length + '</span></div>';
+        for (const item of group) {
+          html += itemHtml(item, index++, query);
+        }
+        html += '</div>';
+      }
+    }
+    results.innerHTML = html;
+    footer.innerHTML = hasMore ? '<button id="load-more" type="button">Load more</button>' : '';
     const active = results.querySelector('.result.selected');
     if (active) active.scrollIntoView({ block: 'nearest' });
   }
 
-  function requestSearch() {
-    latestRequest += 1;
-    vscode.postMessage({ type: 'search', query: input.value, requestId: latestRequest });
+  function postSearch(requestId, offset) {
+    vscode.postMessage({
+      type: 'search',
+      query: input.value,
+      requestId,
+      offset,
+      filters: currentFilters(),
+    });
   }
 
-  input.addEventListener('input', () => {
+  function searchNow() {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(requestSearch, 120);
+    const requestId = ++latestRequest;
+    items = [];
+    visibleItems = [];
+    selected = -1;
+    hasMore = false;
+    postSearch(requestId, 0);
+  }
+
+  function scheduleSearch() {
+    const requestId = ++latestRequest;
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      items = [];
+      visibleItems = [];
+      selected = -1;
+      hasMore = false;
+      postSearch(requestId, 0);
+    }, 120);
+  }
+
+  function appendResults(message) {
+    const next = Array.isArray(message.results) ? message.results : [];
+    items = message.append ? items.concat(next) : next;
+    hasMore = message.hasMore === true;
+    selected = message.append && items.length > 0 ? Math.min(selected, items.length - 1) : (items.length > 0 ? 0 : -1);
+    render();
+  }
+
+  function applyFacets(modules) {
+    const current = moduleSelect.value;
+    const options = ['<option value="*">All modules</option>', '<option value="">No module</option>'];
+    for (const module of Array.isArray(modules) ? modules : []) {
+      if (!module || typeof module.name !== 'string' || !module.name) continue;
+      options.push('<option value="' + escapeHtml(module.name) + '">' +
+        escapeHtml(module.name) + ' (' + Number(module.files || 0) + ')</option>');
+    }
+    moduleSelect.innerHTML = options.join('');
+    moduleSelect.value = current;
+    if (moduleSelect.value !== current && current && current !== '*') {
+      const option = document.createElement('option');
+      option.value = current;
+      option.textContent = current;
+      moduleSelect.appendChild(option);
+      moduleSelect.value = current;
+    }
+  }
+
+  function mergeResultModules(results) {
+    const known = new Set(Array.from(moduleSelect.options).map((option) => option.value));
+    for (const item of Array.isArray(results) ? results : []) {
+      if (!item.moduleName || known.has(item.moduleName)) continue;
+      known.add(item.moduleName);
+      const option = document.createElement('option');
+      option.value = item.moduleName;
+      option.textContent = item.moduleName;
+      moduleSelect.appendChild(option);
+    }
+  }
+
+  input.addEventListener('input', scheduleSearch);
+  pathInput.addEventListener('input', scheduleSearch);
+  kindSelect.addEventListener('change', searchNow);
+  moduleSelect.addEventListener('change', searchNow);
+  preferFile.addEventListener('change', searchNow);
+  preferScope.addEventListener('change', searchNow);
+  groupSelect.addEventListener('change', () => {
+    selected = visibleItems.length > 0 ? 0 : -1;
+    render();
   });
 
   input.addEventListener('keydown', (event) => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      selected = Math.min(items.length - 1, selected + 1);
+      selected = Math.min(visibleItems.length - 1, selected + 1);
       render();
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
@@ -383,8 +734,14 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     open(Number(target.dataset.index), event.ctrlKey || event.metaKey);
   });
 
+  footer.addEventListener('click', (event) => {
+    if (!event.target.closest('#load-more')) return;
+    const requestId = ++latestRequest;
+    postSearch(requestId, items.length);
+  });
+
   function open(index, side) {
-    const item = items[index];
+    const item = visibleItems[index];
     if (!item) return;
     vscode.postMessage({
       type: 'open',
@@ -397,13 +754,25 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
 
   window.addEventListener('message', (event) => {
     const message = event.data;
-    if (!message || message.type !== 'results') return;
+    if (!message || message.type === 'facets') {
+      if (message && message.type === 'facets') applyFacets(message.modules);
+      return;
+    }
+    if (message.type === 'error') {
+      if (message.requestId !== latestRequest) return;
+      status.textContent = message.message || 'Search failed';
+      status.className = 'status error';
+      return;
+    }
+    if (message.type !== 'results') return;
     if (message.requestId !== latestRequest) return;
-    items = Array.isArray(message.results) ? message.results : [];
-    selected = items.length > 0 ? 0 : -1;
-    render();
+    status.textContent = '';
+    status.className = 'status';
+    mergeResultModules(message.results);
+    appendResults(message);
   });
 
+  vscode.postMessage({ type: 'ready' });
   render();
 </script>
 </body>

@@ -274,7 +274,14 @@ class CodeAtlasWorkspaceSymbolProvider implements vscode.WorkspaceSymbolProvider
     query: string,
     token: vscode.CancellationToken,
   ): Promise<vscode.SymbolInformation[]> {
-    const records = await this.controller.search(query);
+    // Ctrl/Cmd+T 没有 Webview 可用；用活动编辑器提供同文件/行偏好。
+    // Use the active editor so workspace-symbol search shares the same context bias.
+    const editor = vscode.window.activeTextEditor;
+    const records = await this.controller.search(
+      query,
+      editor?.document.uri,
+      editor?.selection.active.line,
+    );
     // Worker 请求本身不可取消；只能在返回后丢弃结果，避免已取消的视图再渲染。
     if (token.isCancellationRequested) {
       return [];

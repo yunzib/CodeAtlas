@@ -47,7 +47,9 @@ import type {
   IndexStatus,
   IndexerInitOptions,
   ModuleInfo,
+  ModuleSummary,
   SearchOptions,
+  SearchPage,
   SourceLocation,
   SymbolRecord,
 } from './types';
@@ -505,6 +507,28 @@ export class IndexerService {
    */
   search(options: SearchOptions): SymbolRecord[] {
     return this.store?.search(options) ?? [];
+  }
+
+  /**
+   * 分页搜索，供搜索面板使用。
+   * Paged search for the search panel.
+   *
+   * @param options 查询、过滤与分页参数 / Query, filters, and paging options.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  searchPage(options: SearchOptions): SearchPage {
+    return this.store?.searchPage(options) ?? { items: [], hasMore: false };
+  }
+
+  /**
+   * 列出已索引模块及文件数。
+   * List indexed modules with file counts.
+   *
+   * @param limit 最大模块数 / Maximum number of modules.
+   * @returns 模块摘要 / Module summaries.
+   */
+  listModules(limit = 500): ModuleSummary[] {
+    return this.store?.listModules(limit) ?? [];
   }
 
   /**

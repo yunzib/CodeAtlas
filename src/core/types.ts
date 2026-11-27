@@ -370,6 +370,41 @@ export interface SearchOptions {
    * Unlike `scope`, this only reorders candidates and never filters them.
    */
   preferredScopes?: string[];
+  /**
+   * 仅返回这些模块中的符号；空串表示无模块文件。
+   * Restrict results to these modules; "" selects files without a module.
+   */
+  modules?: string[];
+  /** 目录前缀过滤；统一用 `/` 分隔 / Directory prefix filter using `/`. */
+  pathPrefix?: string;
+  /** 分页偏移（0-based）/ 0-based paging offset. */
+  offset?: number;
+  /**
+   * 是否优先当前文件；默认 true。
+   * Prefer the current file; defaults to true when `currentUri` is set.
+   */
+  preferCurrentFile?: boolean;
+  /**
+   * 是否优先当前光标所在作用域；默认 false。
+   * Prefer the scope enclosing the cursor; defaults to false.
+   */
+  preferCurrentScope?: boolean;
+}
+
+/** 搜索分页结果 / Paged search result. */
+export interface SearchPage {
+  /** 当前页符号 / Symbols in this page. */
+  items: SymbolRecord[];
+  /** 是否还有下一页 / Whether another page is available. */
+  hasMore: boolean;
+}
+
+/** 搜索面板的模块筛选项 / Module facet for the search panel. */
+export interface ModuleSummary {
+  /** 模块名 / Module name. */
+  name: string;
+  /** 文件数 / Number of files. */
+  files: number;
 }
 
 /**

@@ -113,6 +113,157 @@ describe('SqliteStore search', () => {
     expect(() => store.search({ query: 'NEAR(task struct)', limit: 10 })).not.toThrow();
   });
 
+  it('filters search results by kind, module, and path prefix', () => {
+    const appUri = 'file:///project/src/app/widget.cpp';
+    const libUri = 'file:///project/src/lib/widget.cpp';
+    const testUri = 'file:///project/tests/widget.cpp';
+    const appFunction = makeSymbol({
+      uri: appUri,
+      name: 'WidgetFunction',
+      qualifiedName: 'WidgetFunction',
+    });
+    const appClass = makeSymbol({
+      uri: appUri,
+      name: 'WidgetClass',
+      qualifiedName: 'WidgetClass',
+      kind: 'class',
+    });
+    const libValue = makeSymbol({
+      uri: libUri,
+      name: 'WidgetLibValue',
+      qualifiedName: 'WidgetLibValue',
+      kind: 'variable',
+    });
+    const testClass = makeSymbol({
+      uri: testUri,
+      name: 'WidgetTestClass',
+      qualifiedName: 'WidgetTestClass',
+      kind: 'class',
+    });
+    store.upsertFile(makeMeta(appUri, [appFunction, appClass], { moduleName: 'app' }), [
+      appFunction,
+      appClass,
+    ]);
+    store.upsertFile(makeMeta(libUri, [libValue], { moduleName: 'lib' }), [libValue]);
+    store.upsertFile(makeMeta(testUri, [testClass]), [testClass]);
+
+    const byKind = store.searchPage({ query: 'Widget', limit: 10, kinds: ['class'] });
+    expect(byKind.items.map((record) => record.name).sort()).toEqual([
+      'WidgetClass',
+      'WidgetTestClass',
+    ]);
+
+    expect(
+      store.searchPage({ query: 'Widget', limit: 10, modules: ['app'] }).items.map((record) => record.name).sort(),
+    ).toEqual(['WidgetClass', 'WidgetFunction']);
+    expect(
+      store.searchPage({ query: 'Widget', limit: 10, modules: ['lib'] }).items.map((record) => record.name),
+    ).toEqual(['WidgetLibValue']);
+    expect(
+      store.searchPage({ query: 'Widget', limit: 10, modules: [''] }).items.map((record) => record.name),
+    ).toEqual(['WidgetTestClass']);
+    expect(
+      store
+        .searchPage({ query: 'Widget', limit: 10, pathPrefix: 'project/src/app' })
+        .items.map((record) => record.name)
+        .sort(),
+    ).toEqual(['WidgetClass', 'WidgetFunction']);
+
+    expect(store.listModules()).toEqual([
+      { name: 'app', files: 1 },
+      { name: 'lib', files: 1 },
+    ]);
+  });
+
+  it('pages search results without duplicates or gaps', () => {
+    const uri = 'file:///paging.cpp';
+    const symbols = Array.from({ length: 5 }, (_value, index) =>
+      makeSymbol({
+        uri,
+        name: `PageItem${index}`,
+        qualifiedName: `PageItem${index}`,
+        line: index,
+      }),
+    );
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    const first = store.searchPage({ query: 'PageItem', limit: 2 });
+    const second = store.searchPage({ query: 'PageItem', limit: 2, offset: 2 });
+    const third = store.searchPage({ query: 'PageItem', limit: 2, offset: 4 });
+    expect(first.items).toHaveLength(2);
+    expect(first.hasMore).toBe(true);
+    expect(second.items).toHaveLength(2);
+    expect(second.hasMore).toBe(true);
+    expect(third.items).toHaveLength(1);
+    expect(third.hasMore).toBe(false);
+
+    const names = [...first.items, ...second.items, ...third.items].map((record) => record.name);
+    expect(new Set(names).size).toBe(5);
+    expect(store.searchPage({ query: 'PageItem', limit: 2, offset: 10 })).toEqual({
+      items: [],
+      hasMore: false,
+    });
+  });
+
+  it('honors current-file and current-scope preference toggles', () => {
+    const otherUri = 'file:///project/other.cpp';
+    const currentUri = 'file:///project/current.cpp';
+    const other = makeSymbol({
+      uri: otherUri,
+      name: 'ContextTarget',
+      qualifiedName: 'Beta::ContextTarget',
+      scope: 'Beta',
+      line: 1,
+    });
+    const container = makeSymbol({
+      uri: currentUri,
+      name: 'Alpha',
+      qualifiedName: 'Alpha',
+      kind: 'class',
+      line: 0,
+      rangeEndLine: 100,
+    });
+    const current = makeSymbol({
+      uri: currentUri,
+      name: 'ContextTarget',
+      qualifiedName: 'Alpha::ContextTarget',
+      scope: 'Alpha',
+      line: 90,
+    });
+    store.upsertFile(makeMeta(otherUri, [other]), [other]);
+    store.upsertFile(makeMeta(currentUri, [container, current]), [container, current]);
+
+    expect(
+      store.searchPage({
+        query: 'ContextTarget',
+        limit: 10,
+        currentUri,
+        currentLine: 10,
+        preferCurrentFile: true,
+      }).items[0]?.uri,
+    ).toBe(currentUri);
+    // 关闭当前文件优先后按稳定 id 顺序；开启当前作用域优先后回到 Alpha。
+    expect(
+      store.searchPage({
+        query: 'ContextTarget',
+        limit: 10,
+        currentUri,
+        currentLine: 10,
+        preferCurrentFile: false,
+      }).items[0]?.uri,
+    ).toBe(otherUri);
+    expect(
+      store.searchPage({
+        query: 'ContextTarget',
+        limit: 10,
+        currentUri,
+        currentLine: 10,
+        preferCurrentFile: false,
+        preferCurrentScope: true,
+      }).items[0]?.uri,
+    ).toBe(currentUri);
+  });
+
   it('prefers same file, definitions, unconditional branches, and nearby lines', () => {
     const fileA = 'file:///a.cpp';
     const fileB = 'file:///b.cpp';
@@ -811,7 +962,8 @@ describe('SqliteStore include reverse lookup', () => {
 
     // 后缀匹配：`linux/sched.h` 与 `sched.h` 都指向同一个头文件，`net/sock.h` 不是。
     const includers = store.filesIncluding('/ws/include/linux/sched.h');
-    expect(includers.map((file) => file.uri).sort()).toEqual([usesBareName, usesLinuxPath].sort());
+    // 按路径排序，保证引用/调用层级结果稳定可复现。
+    expect(includers.map((file) => file.uri)).toEqual([usesLinuxPath, usesBareName]);
     expect(store.filesIncluding('/ws/include/linux/none.h')).toEqual([]);
   });
 });

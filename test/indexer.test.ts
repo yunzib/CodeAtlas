@@ -427,3 +427,42 @@ describe('IndexerService call hierarchy', () => {
     }
   });
 });
+
+describe('IndexerService paged search', () => {
+  it('returns pages and module facets through the service', async () => {
+    const ws = await createTempDir('codeatlas-search-page-');
+    await fs.writeFile(
+      path.join(ws, 'app.cppm'),
+      'export module app;\nexport int alpha_one() { return 1; }\nexport int alpha_two() { return 2; }\n',
+    );
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: {
+        exclude: [],
+        maxFileSizeKB: 1024,
+        includePaths: [],
+        defines: [],
+        maxCandidates: 100,
+        parseWorkersThread: 1,
+      },
+    });
+    try {
+      await service.init();
+      await service.startFullIndex();
+
+      const first = service.searchPage({ query: 'alpha', limit: 1 });
+      expect(first.items).toHaveLength(1);
+      expect(first.hasMore).toBe(true);
+      const second = service.searchPage({ query: 'alpha', limit: 1, offset: 1 });
+      expect(second.items).toHaveLength(1);
+      expect(second.items[0]?.name).not.toBe(first.items[0]?.name);
+      expect(second.hasMore).toBe(false);
+      expect(service.listModules()).toEqual([{ name: 'app', files: 1 }]);
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+});

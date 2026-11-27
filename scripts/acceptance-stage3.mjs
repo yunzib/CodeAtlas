@@ -123,6 +123,10 @@ int selected(void) { return 0; }
     path.join(external, 'external.h'),
     'struct ExternalType { int value; };\n',
   );
+  await fs.writeFile(
+    path.join(workspace, 'app.cppm'),
+    'export module app;\nexport int AppThing() { return 1; }\n',
+  );
 
   await client.request('init', {
     folders: [workspace],
@@ -138,7 +142,7 @@ int selected(void) { return 0; }
   });
   await client.request('startFullIndex');
 
-  const files = await waitForFiles(client, 2);
+  const files = await waitForFiles(client, 3);
   assert(
     files.some((file) => file.path.endsWith('external.h')),
     'L1 includePaths directory was not indexed',
@@ -148,6 +152,47 @@ int selected(void) { return 0; }
   assert(
     externalSearch.some((symbol) => symbol.name === 'ExternalType'),
     'ExternalType not found after includePaths indexing',
+  );
+
+  // 分页搜索：过滤在 SQL 内完成，第二页不能重复第一页。
+  const firstPage = await client.request('searchPage', { query: 'selected', limit: 1, offset: 0 });
+  assert(firstPage.items.length === 1 && firstPage.hasMore === true, `unexpected first page: ${JSON.stringify(firstPage)}`);
+  const secondPage = await client.request('searchPage', { query: 'selected', limit: 1, offset: 1 });
+  assert(secondPage.items.length === 1, `unexpected second page: ${JSON.stringify(secondPage)}`);
+  assert(
+    secondPage.items[0].line !== firstPage.items[0].line,
+    'search pages overlap or skip results',
+  );
+  assert(secondPage.hasMore === false, `last page must report hasMore=false: ${JSON.stringify(secondPage)}`);
+
+  const onlyStruct = await client.request('searchPage', {
+    query: 'ExternalType',
+    limit: 10,
+    kinds: ['struct'],
+  });
+  assert(onlyStruct.items.some((symbol) => symbol.name === 'ExternalType'), 'kind filter dropped a struct');
+  const onlyFunction = await client.request('searchPage', {
+    query: 'ExternalType',
+    limit: 10,
+    kinds: ['function'],
+  });
+  assert(onlyFunction.items.length === 0, 'kind filter returned a struct as function');
+
+  const pathFiltered = await client.request('searchPage', {
+    query: 'ExternalType',
+    limit: 10,
+    pathPrefix: external.replace(/\\/g, '/'),
+  });
+  assert(
+    pathFiltered.items.length > 0 &&
+      pathFiltered.items.every((symbol) => symbol.uri.endsWith('/external.h')),
+    `path prefix filter failed: ${JSON.stringify(pathFiltered)}`,
+  );
+
+  const modules = await client.request('listModules', { limit: 100 });
+  assert(
+    modules.some((module) => module.name === 'app' && module.files >= 1),
+    `module facet missing app: ${JSON.stringify(modules)}`,
   );
 
   const mainUri = files.find((file) => file.path.replace(/\\/g, '/').endsWith('/main.c'))?.uri;

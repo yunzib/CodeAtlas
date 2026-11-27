@@ -20,7 +20,9 @@ import type {
   FileRecord,
   IndexStats,
   ModuleInfo,
+  ModuleSummary,
   SearchOptions,
+  SearchPage,
   SymbolRecord,
 } from './types';
 
@@ -505,6 +507,7 @@ export class SqliteStore {
        FROM file_includes i
        JOIN files f ON f.id = i.file_id
        WHERE i.name IN (${placeholders})
+       ORDER BY f.path ASC
        LIMIT ?`,
       [...names, limit],
     );
@@ -554,29 +557,145 @@ export class SqliteStore {
    * @returns 已排序的候选符号 / Ranked candidate symbols.
    */
   search(options: SearchOptions): SymbolRecord[] {
+    return this.searchPage(options).items;
+  }
+
+  /**
+   * 分页搜索：FTS5 粗筛后按上下文排序，并在 SQL 内完成过滤与分页。
+   * Paged search with SQL-side filtering, ranking, and offset.
+   *
+   * 过滤必须在 LIMIT 之前完成，否则客户端过滤会漏掉被截断的候选。
+   * Filters run before LIMIT so paging never hides matching symbols.
+   *
+   * @param options 查询、过滤与分页参数 / Query, filters, and paging options.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  searchPage(options: SearchOptions): SearchPage {
     const match = toFtsQuery(options.query);
-    if (!match) {
-      return [];
+    const kinds = options.kinds ?? [];
+    if (!match || (options.kinds !== undefined && kinds.length === 0)) {
+      return { items: [], hasMore: false };
     }
     const limit = clampLimit(options.limit);
+    const offset = Math.max(0, Math.min(MAX_SEARCH_OFFSET, Math.floor(options.offset ?? 0)));
     const currentUri = options.currentUri ?? '';
+    const currentLine = options.currentLine ?? -1;
+    const preferCurrentFile = options.preferCurrentFile !== false;
+    const preferCurrentScope = options.preferCurrentScope === true;
+    const contextScope =
+      preferCurrentScope && currentUri && currentLine >= 0
+        ? this.enclosingScope(currentUri, currentLine)
+        : '';
+
+    const where: string[] = ['symbols_fts MATCH ?'];
+    const params: unknown[] = [match];
+    if (kinds.length > 0) {
+      where.push(`s.kind IN (${kinds.map(() => '?').join(',')})`);
+      params.push(...kinds);
+    }
+
+    // 模块过滤：空串代表“没有模块的文件”，与具名模块共存时用 OR。
+    const modules = (options.modules ?? []).filter((module) => typeof module === 'string');
+    if (modules.length > 0) {
+      const named = modules.filter(Boolean);
+      const clauses: string[] = [];
+      if (named.length > 0) {
+        clauses.push(`f.module_name IN (${named.map(() => '?').join(',')})`);
+        params.push(...named);
+      }
+      if (modules.includes('')) {
+        clauses.push("f.module_name = ''");
+      }
+      if (clauses.length > 0) {
+        where.push(`(${clauses.join(' OR ')})`);
+      }
+    }
+
+    // 目录前缀：统一分隔符；Windows 路径大小写不敏感，与索引路径保持一致。
+    // 绝对前缀从头比较；相对前缀按路径段匹配，方便输入 `kernel/drivers`。
+    const pathPrefix = normalizeSearchPathPrefix(options.pathPrefix ?? '');
+    if (pathPrefix) {
+      const normalizedPath =
+        process.platform === 'win32'
+          ? "lower(replace(f.path, char(92), '/'))"
+          : "replace(f.path, char(92), '/')";
+      const absolutePrefix = /^(?:[A-Za-z]:\/|\/\/|\/)/.test(pathPrefix);
+      if (absolutePrefix) {
+        where.push(`substr(${normalizedPath}, 1, ?) = ?`);
+        params.push(pathPrefix.length, pathPrefix);
+      } else {
+        where.push(`(substr(${normalizedPath}, 1, ?) = ? OR instr(${normalizedPath}, ?) > 0)`);
+        params.push(pathPrefix.length, pathPrefix, `/${pathPrefix}/`);
+      }
+    }
+
+    const order: string[] = ['CASE WHEN s.name = ? THEN 0 ELSE 1 END'];
+    const orderParams: unknown[] = [options.query.trim()];
+    if (preferCurrentFile && currentUri) {
+      order.push('CASE WHEN f.uri = ? THEN 0 ELSE 1 END');
+      orderParams.push(currentUri);
+      if (currentLine >= 0) {
+        order.push('CASE WHEN f.uri = ? THEN ABS(s.line - ?) ELSE 0 END');
+        orderParams.push(currentUri, currentLine);
+      }
+    }
+    if (contextScope) {
+      order.push(
+        `CASE
+           WHEN s.scope = ? THEN 0
+           WHEN ? LIKE s.scope || '::%' THEN 1
+           WHEN s.scope LIKE ? || '::%' THEN 2
+           ELSE 3
+         END`,
+      );
+      orderParams.push(contextScope, contextScope, contextScope);
+    }
+    order.push('s.conditional ASC');
+    order.push('s.condition_score DESC');
     // bm25 权重：name 10、qualified_name 4、search_text 1；数值越大越重要。
+    order.push('bm25(symbols_fts, 10.0, 4.0, 1.0)');
+    // 分页必须要有最终稳定键，否则相同 bm25/条件的行可能跨页重复或丢失。
+    order.push('s.id ASC');
+
     const rows = this.queryAll(
       `SELECT ${SYMBOL_COLUMNS}
        FROM symbols_fts
        JOIN symbols s ON s.id = symbols_fts.rowid
        JOIN files f ON f.id = s.file_id
-       WHERE symbols_fts MATCH ?
-       ORDER BY
-         CASE WHEN s.name = ? THEN 0 ELSE 1 END,
-         CASE WHEN f.uri = ? THEN 0 ELSE 1 END,
-         s.conditional ASC,
-         s.condition_score DESC,
-         bm25(symbols_fts, 10.0, 4.0, 1.0)
-       LIMIT ?`,
-      [match, options.query.trim(), currentUri, limit],
+       WHERE ${where.join(' AND ')}
+       ORDER BY ${order.join(', ')}
+       LIMIT ? OFFSET ?`,
+      [...params, ...orderParams, limit + 1, offset],
     );
-    return rows.map(mapSymbolRow);
+    const mapped = rows.map(mapSymbolRow);
+    const hasMore = mapped.length > limit;
+    return {
+      items: hasMore ? mapped.slice(0, limit) : mapped,
+      hasMore,
+    };
+  }
+
+  /**
+   * 列出已索引模块及其文件数，供搜索面板筛选。
+   * List indexed modules with file counts for the search panel.
+   *
+   * @param limit 最大模块数 / Maximum number of modules.
+   * @returns 按名称排序的模块摘要 / Name-sorted module summaries.
+   */
+  listModules(limit = 500): ModuleSummary[] {
+    const rows = this.queryAll(
+      `SELECT module_name AS name, COUNT(*) AS files
+       FROM files
+       WHERE module_name <> ''
+       GROUP BY module_name
+       ORDER BY module_name ASC
+       LIMIT ?`,
+      [clampLimit(limit)],
+    );
+    return rows.map((row) => ({
+      name: String(row.name ?? ''),
+      files: Number(row.files ?? 0),
+    }));
   }
 
   /**
@@ -1193,6 +1312,28 @@ export function splitIdentifier(value: string): string[] {
  */
 function clampLimit(limit: number): number {
   return Math.max(1, Math.min(5000, Math.floor(limit)));
+}
+
+/** 搜索分页允许的最大偏移；避免误配导致 FTS 反复深翻。 */
+const MAX_SEARCH_OFFSET = 10_000;
+
+/**
+ * 规范化搜索目录前缀。
+ * Normalize a search path prefix.
+ *
+ * @param value 用户输入 / User input.
+ * @returns `/` 分隔的前缀；Windows 下小写 / Slash-separated prefix, lowercased on Windows.
+ */
+function normalizeSearchPathPrefix(value: string): string {
+  let prefix = value.trim().replace(/\\/g, '/');
+  while (prefix.startsWith('./')) {
+    prefix = prefix.slice(2);
+  }
+  prefix = prefix.replace(/\/+$/, '');
+  if (!prefix) {
+    return '';
+  }
+  return process.platform === 'win32' ? prefix.toLowerCase() : prefix;
 }
 
 /** 同子树亲和最多比较的目录层数 / Directory levels compared for subtree affinity. */

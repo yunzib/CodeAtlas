@@ -69,6 +69,17 @@ const rpc = serveWorkerRpc({
     return service?.search(params as SearchOptions) ?? [];
   },
 
+  async searchPage(params: unknown) {
+    await ready;
+    return service?.searchPage(params as SearchOptions) ?? { items: [], hasMore: false };
+  },
+
+  async listModules(params: unknown) {
+    await ready;
+    const { limit } = (params ?? {}) as { limit?: number };
+    return service?.listModules(typeof limit === 'number' ? limit : 500) ?? [];
+  },
+
   async definitions(params: unknown) {
     await ready;
     return service?.findDefinitions(params as SearchOptions) ?? [];

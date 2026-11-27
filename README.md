@@ -4,7 +4,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.32-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.33-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -27,7 +27,7 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - 全量索引可启用解析 Worker 池（`parseWorkersThread`，默认 1）：解析并行、SQLite 单写库；超过机器一半 CPU/内存会自动夹紧，结束后释放。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引：优先使用 Node 内置 `node:sqlite`（磁盘库、WAL），旧 Node 自动回退 sql.js；支持前缀搜索、大小写与驼峰/下划线片段匹配。
-- 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转。
+- 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转；Ctrl/Cmd+T 会优先当前文件与光标附近。
 - `static` / 匿名 namespace 的 file-local 标记：源文件私有符号不会跨文件误跳；头文件 `static inline` 保持可跳转。
 - `CodeAtlas: Find References (Search)`：用 VS Code 内置搜索查找当前标识符的引用，编辑器右键可用。
 - `CodeAtlas: Show Index Health`：查看文件/符号数、解析错误文件、数据库大小、索引目录与可写状态、SQL 后端（node:sqlite/sql.js）、进程 RSS 与 schema/grammar 版本。
@@ -35,12 +35,12 @@ CodeAtlas C++ 是一个零配置、Source Insight 风格的 VS Code C/C++ 符号
 - 内核 / U-Boot 方言：自动识别源码树，解析前把 `__init`、`__iomem`、`__initdata` 这类透明宏按等长遮掉，内核函数和变量不再丢失或记错名字；其他 C/C++ 不受影响。可用 `dialect` 与 `transparentMacros` 调整。
 - C 跳转消歧：局部变量与参数优先跳本函数内的声明；`p->m`、`container_of(p, struct T, m)`、`offsetof(T, m)` 用推断出的类型收窄成员候选；同名符号按与当前文件的公共目录前缀排序（`kernel/` 与 `u-boot/`、各 arch 之间）。
 - `#include` 解析增加 `<root>/include/...`、`<root>/include/uapi/...`、`<root>/arch/<arch>/include/...` 候选；`<asm/...>` 按当前文件所在架构解析，可用 `arch` 覆盖。
-- 引用查找（Shift+F12）：按需扫描声明文件与直接 include 它的文件，只返回调用与取地址处；file-local 符号只扫声明文件。文本版 Find References 对 file-local 符号也限定当前文件。
+- 引用查找（Shift+F12）：按需扫描声明文件与直接 include 它的文件，只返回调用与取地址处；file-local 符号只扫声明文件。includer 按路径稳定排序。文本版 Find References 对 file-local 符号也限定当前文件。
 - 调用层级：右键 `Show Call Hierarchy` 或 `Shift+Alt+H`，入边按调用者函数分组（声明文件 + 直接 includer），出边列出函数体内的被调用名并尽量解析到声明；侧边栏树与 Peek 浮层由 VS Code 渲染。
 - 上下文窗口：`CodeAtlas: Show Symbol Context` 在侧边只读视图里显示光标处符号的定义片段，不离开当前文件。
 - Device Tree：`dts`/`dtsi` 进入索引，`label:` 与 `&label` 支持定义跳转，节点名、标签、属性、引用、注释与字符串有语义高亮，节点块可折叠。
 - 悬停、前缀补全、语义高亮与折叠；当前文件可在大纲中浏览。
-- Webview 全局搜索：输入即查询、键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
+- Webview 全局搜索：输入即查询、按种类/模块/目录过滤、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关、错误提示；键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - L1 配置：`includePaths` 扩展 include 根，`scan: false` 的条目只解析不扫描；`defines` 仅用于条件分支排序。
 - 标准库 / 外部头文件：`include` / `includePaths` 条目可写成 `{ "path": "...", "scan": false }`，只参与解析、不加入全量扫描；`F12` 在索引没命中时从当前文件的 `#include` / `import` 闭包按需找声明（默认 2 层，模块入口再 +1），`printf`、`memcpy` 这类系统函数也能跳。
 - `import std;`：用 `modules` 把模块名映射到模块源文件（如 MinGW 的 `bits/std.cc`）；映射文件在全量清理时保留。未映射的 `std` / `std.compat` 仍不猜，避免误跳。
@@ -113,6 +113,8 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 - 光标位于实现函数自身时，会跳过当前符号：`.cpp` 实现优先跳回同模块 `.cppm` 声明，`.cppm` 声明优先跳到 `.cpp` 定义。
 - 模块对端按**模块名**配对，不依赖文件名：`text_face.cppm` 可以对应 `text_face_ft.cpp`。
 - 需要浏览重载或全部候选时，使用 `Ctrl/Cmd+T` 工作区符号搜索或 Webview 搜索。
+- Webview 搜索的过滤在 Worker 的 SQL 内完成：种类、模块、目录前缀都先过滤再分页，避免“先截断 500 条再过滤”导致漏结果。当前文件/作用域优先是排序开关，不做硬过滤。
+- 搜索每页 200 条，`Load More` 按 offset 追加；总候选受 `codeatlas.search.maxCandidates` 约束。分组（种类/模块/目录）和组内计数基于已加载页，不是全库统计。
 
 # 4. 语法提示
 
@@ -159,7 +161,7 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `codeatlas.diagnostics.enabled` | `true` | 启用 L1+L2 诊断；关闭后同时清空 Problems |
 | `codeatlas.diagnostics.maxPerFile` | `50` | 每文件最大诊断数（1–500）；超出时追加截断提示 |
 | `codeatlas.diagnostics.rules` | 全部 `true` | 按规则开关：`syntax-error` / `unindexed-file` / `unresolved-include` / `unresolved-import` |
-| `codeatlas.search.maxCandidates` | `500` | 单次查询返回上限 |
+| `codeatlas.search.maxCandidates` | `500` | 搜索总候选上限；Webview 每页固定 200 条，Load More 不超过该上限 |
 
 L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后、文档没有未保存修改时运行，避免打字过程中出现暂时的未解析警告。
 
@@ -383,13 +385,14 @@ media/        扩展图标
 - `import` 具名模块解析到模块文件；`import <header>;` 按 include 解析；`import std;` / `std.compat` 需要 `modules` 映射，未映射时不跳转。
 - 标准库 F12 兜底有边界：只按当前文档的 include/import 闭包向下找，不调用编译器、不读构建系统、不展开宏、不判断 `#if`、不读 BMI/`.pcm`；普通文件上限 100 个、模块文件 300 个、总计 8 MB。重载与模板特化只返回第一个同名声明；被未知宏包裹的声明用文本模式兜底，注释/字符串内的同名文本会被跳过。
 - `modules` 映射文件固定保留，但不会因此把整个工具链加入索引；映射错误或路径不存在时该 `import` 不跳转。
-- Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；Shift+F12 语义引用尚未实现。
+- Find References 复用 VS Code 文本搜索（稳定 API 无 `findTextInFiles`），是文本级结果，不区分注释/宏/重名；`Shift+F12` 是索引版语义引用（按需扫描声明文件与直接 includer）。
+- Webview 搜索过滤在 SQL 内完成，但分组/组内计数基于已加载页；分页 offset 上限 10000，总候选仍受 `codeatlas.search.maxCandidates` 限制。FTS 匹配仍是分词前缀，不做拼写纠错或正则。
+- Webview 搜索的过滤、分组、Load More、键盘与错误提示尚未在真实 VS Code 窗口中做人工 UI 验收；当前自动化只覆盖 Worker 的查询/过滤/分页契约。
 - 索引 schema 10：提取语义或 `file_local` / `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
 - 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。
 - `parseWorkersThread` 只加速全量索引的解析阶段；SQLite 写库仍是单线程。每个解析 Worker 约 80–150 MB（大生成头文件更高），4 GB 内存建议保持默认 `1`。
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。
 - 符号树最多展示 5000 个文件、每文件 5000 个符号；尚无虚拟化分页。
-- Webview 搜索尚未在真实 VS Code 窗口中做人工 UI 验收。
 - 索引默认存于工作区 `.vscode/cache/codeatlas/`，可用项目配置 `cacheDir` 改到其他目录；只接受目录，误填 `.db` 文件会回退默认目录。schema 升级后首次打开会重建索引。
 - `cacheDir` 与项目配置一样只读取第一个工作区根目录；修改后 Worker 自动重启，旧目录中的索引不会迁移。
 - 回退 sql.js 时整库运行在 WASM 内存中，索引库越大，稳定内存越高；优先 `node:sqlite` 可避免这一限制。

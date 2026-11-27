@@ -16,6 +16,11 @@ import path from 'node:path';
 import * as vscode from 'vscode';
 import type { FileRecord, SymbolKind, SymbolRecord } from '../core/types';
 import { IndexController } from './controller';
+import {
+  SYMBOL_KIND_ICONS as KIND_ICONS,
+  SYMBOL_KIND_LABELS as KIND_LABELS,
+  SYMBOL_KIND_ORDER as KIND_ORDER,
+} from './symbolKinds';
 
 /** 单个文件的最大符号数 / Maximum symbols shown per file. */
 const MAX_SYMBOLS_PER_FILE = 5000;
@@ -78,61 +83,6 @@ type TreeNode =
   | FileNode
   | KindNode
   | SymbolNode;
-
-/** 符号种类展示顺序 / Display order of symbol kinds. */
-const KIND_ORDER: SymbolKind[] = [
-  'namespace',
-  'class',
-  'struct',
-  'union',
-  'enum',
-  'concept',
-  'type_alias',
-  'function',
-  'method',
-  'macro',
-  'variable',
-  'field',
-  'enumerator',
-];
-
-/** 符号种类显示名 / Human-readable kind labels. */
-const KIND_LABELS: Record<SymbolKind, string> = {
-  function: 'Functions',
-  method: 'Methods',
-  class: 'Classes',
-  struct: 'Structs',
-  union: 'Unions',
-  enum: 'Enums',
-  enumerator: 'Enumerators',
-  namespace: 'Namespaces',
-  macro: 'Macros',
-  variable: 'Variables',
-  field: 'Fields',
-  type_alias: 'Type Aliases',
-  concept: 'Concepts',
-  dts_node: 'Device Tree Nodes',
-  dts_label: 'Device Tree Labels',
-};
-
-/** 符号种类图标 / Codicon names per symbol kind. */
-const KIND_ICONS: Record<SymbolKind, string> = {
-  function: 'symbol-function',
-  method: 'symbol-method',
-  class: 'symbol-class',
-  struct: 'symbol-struct',
-  union: 'symbol-struct',
-  enum: 'symbol-enum',
-  enumerator: 'symbol-enum-member',
-  namespace: 'symbol-namespace',
-  macro: 'symbol-constant',
-  variable: 'symbol-variable',
-  field: 'symbol-field',
-  type_alias: 'symbol-interface',
-  concept: 'symbol-interface',
-  dts_node: 'symbol-struct',
-  dts_label: 'symbol-constant',
-};
 
 /**
  * 侧边栏符号树 Provider。
