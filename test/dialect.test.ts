@@ -92,6 +92,46 @@ describe('maskTransparentMarkers', () => {
     expect(maskTransparentMarkers(source, kernel)).toBe(source);
   });
 
+  it('keeps masking after a block comment opened on a directive line', () => {
+    const source = [
+      '#define MLX4_MAX_100M_UNITS_VAL 255 /*',
+      "\t\t * work around: can't set values",
+      '\t\t */',
+      'struct S { int x; } __packed;',
+      'static int __init foo(void) { return 0; }',
+      'struct V v __initmv;',
+    ].join('\n');
+    const masked = maskTransparentMarkers(source, kernel);
+    expect(masked).toHaveLength(source.length);
+    expect(masked).not.toContain('__packed');
+    expect(masked).not.toContain('__init');
+    expect(masked).not.toContain('__initmv');
+    expect(masked.split('\n')[3]?.trim()).toBe(
+      `struct S { int x; } ${' '.repeat('__packed'.length)};`,
+    );
+    expect(masked.split('\n')[4]?.trim()).toBe(
+      `static int ${' '.repeat('__init'.length)} foo(void) { return 0; }`,
+    );
+  });
+
+  it('does not let an apostrophe in an unquoted directive swallow the rest', () => {
+    const source = ["#error can't use this", 'static int __init foo(void);'].join('\n');
+    const masked = maskTransparentMarkers(source, kernel);
+    expect(masked).not.toContain('__init');
+    expect(masked.split('\n')[1]?.trim()).toBe(
+      `static int ${' '.repeat('__init'.length)} foo(void);`,
+    );
+  });
+
+  it('resumes inline code after a block comment that started inside a directive', () => {
+    const source = ['#define X 1 /* comment', '*/ struct S { int x; } __packed;'].join('\n');
+    const masked = maskTransparentMarkers(source, kernel);
+    expect(masked).not.toContain('__packed');
+    expect(masked.split('\n')[1]?.trim()).toBe(
+      `*/ struct S { int x; } ${' '.repeat('__packed'.length)};`,
+    );
+  });
+
   it('matches whole words only and masks a lone function-like name by itself', () => {
     const masked = maskTransparentMarkers(
       '__initialize ____cacheline_aligned __aligned',

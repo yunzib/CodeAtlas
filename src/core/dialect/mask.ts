@@ -383,21 +383,68 @@ function atLineStart(text: string, index: number): boolean {
  * @returns 指令最后一行的行尾位置 / Line-break index after the last continued line.
  */
 function afterDirective(text: string, hash: number): number {
-  for (let index = hash; ; ) {
-    const end = lineEnd(text, index);
-    if (end >= text.length) {
-      return end;
+  let index = hash;
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (code === CHAR_BACKSLASH) {
+      // GCC 接受反斜杠与换行之间的空白 / GCC allows blanks between backslash and newline.
+      let next = index + 1;
+      while (next < text.length && isHorizontalSpace(text.charCodeAt(next))) {
+        next++;
+      }
+      if (text.charCodeAt(next) === CHAR_LF) {
+        index = next + 1;
+        continue;
+      }
+      if (text.charCodeAt(next) === CHAR_CR && text.charCodeAt(next + 1) === CHAR_LF) {
+        index = next + 2;
+        continue;
+      }
+      index++;
+      continue;
     }
-    // GCC 接受反斜杠与换行之间的空白，这里保持一致。
-    let backslash = end - 1;
-    while (backslash > index && isHorizontalSpace(text.charCodeAt(backslash))) {
-      backslash--;
+    if (code === CHAR_DQUOTE) {
+      index = afterQuoted(text, index);
+      continue;
     }
-    if (text.charCodeAt(backslash) !== CHAR_BACKSLASH) {
-      return end;
+    if (code === CHAR_SQUOTE) {
+      // 指令里的撇号（如 `#error can't ...`）通常没有配对引号；
+      // 只有同一行内闭合时才按字符字面量跳过。
+      // Only same-line character literals are skipped inside directives.
+      const close = afterQuoted(text, index);
+      if (close <= lineEnd(text, index)) {
+        index = close;
+        continue;
+      }
+      index++;
+      continue;
     }
-    index = text.charCodeAt(end) === CHAR_CR ? end + 2 : end + 1;
+    if (code === CHAR_SLASH) {
+      const next = text.charCodeAt(index + 1);
+      if (next === CHAR_SLASH) {
+        return lineEnd(text, index);
+      }
+      if (next === CHAR_STAR) {
+        const close = afterBlockComment(text, index);
+        const newline = text.indexOf('\n', index + 2);
+        // 同一行内闭合：指令继续；跨行闭合说明指令在注释内的第一个换行处
+        // 已结束，剩余文本从注释末尾按普通代码继续扫描。
+        // An inline comment keeps the directive alive; a multi-line one ends it.
+        if (newline < 0 || close <= newline) {
+          index = close;
+          continue;
+        }
+        return close;
+      }
+      index++;
+      continue;
+    }
+    if (code === CHAR_LF || code === CHAR_CR) {
+      return index;
+    }
+    index++;
   }
+  return index;
 }
 
 /**

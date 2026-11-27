@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.30）
+## 当前状态（0.1.31）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -24,7 +24,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外扫描根）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：22 个测试文件、177 个测试；`acceptance:stage1..5` 全绿。
+- 测试基线：22 个测试文件、180 个测试；`acceptance:stage1..5` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -149,7 +149,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 隔离：默认 `dialect: auto`，只有文件被判定为内核/U-Boot 源码树才遮罩；其他 C/C++ 原样解析，C++ 里叫 `__init` 的成员不受影响。
 - 探测：从文件所在目录向上找同时含 `include/linux/kernel.h` + `include/linux/init.h`（内核）或 `include/command.h` + `include/asm-generic/global_data.h`（U-Boot）的目录；只判断文件是否存在。识别到树根后按路径前缀缓存，同一棵树内不再 stat。
 - 预筛：文本不含 `__`（且不含用户追加的词）时直接跳过探测；因此预设词表里的词必须全部含 `__`，新增条目时不要破坏这一点。
-- 遮罩器：整词匹配；跳过注释、字符串、原始字符串和预处理指令（含反斜杠续行），`#define __init …` 仍是可跳转的宏；带参数的宏（`call` 类）连同其后配对括号一起遮。
+- 遮罩器：整词匹配；跳过注释、字符串、原始字符串和预处理指令（含反斜杠续行），`#define __init …` 仍是可跳转的宏；带参数的宏（`call` 类）连同其后配对括号一起遮。0.1.31 起，指令行内开始、跨行结束的块注释按注释处理，不会因注释正文里的撇号让后续宏漏遮。
 - 位置：输出与输入等长，行列完全不变；`SyntaxService` 读取标识符文本时仍用原文。
 - 通用兜底（对所有文件生效，必须保持很窄）：`qualified_identifier` 的 `::` 为 MISSING 时丢弃假作用域；类型标识符紧贴括号声明符的声明按宏调用跳过；没有返回类型且名字是普通标识符的函数定义跳过；复合字面量里的类型不入库；声明类型位置的结构体定义要下钻。
 - 词表维护：不收录类型名（如 `__aligned_u64`）和会声明符号的宏（如 `DEFINE_MUTEX`）；能正常解析、只是产出假符号的语句（`SYSCALL_DEFINE*`、`DEVICE_ATTR_*`）交给提取器兜底，不进词表。
@@ -271,3 +271,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.28 新增引用与调用关系（Shift+F12 按需引用、file-local 文本搜索限定、上下文窗口命令）与 dts/dtsi 支持（标签/节点跳转、语义高亮、折叠）；测试基线 21/170。
 - 2026-11-27：0.1.29 新增调用层级（CallHierarchyProvider）：入边按调用者分组、出边解析被调用者；测试基线 22/175。
 - 2026-11-27：0.1.30 新库不再创建未使用的 `idx_symbols_qualified`（实测 173 MB，无 WHERE/ORDER BY 使用）；老库不 DROP、schema 保持 10；测试基线 22/177。
+- 2026-11-27：0.1.31 修复遮罩器跨行指令注释（`#define … /*` 后的撇号导致后续宏漏遮），`__initmv` 加入内核词表；测试基线 22/180。

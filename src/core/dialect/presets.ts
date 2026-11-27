@@ -27,6 +27,7 @@ const KERNEL_ATTRIBUTE_MACROS = [
   '__init',
   '__initdata',
   '__initconst',
+  '__initmv',
   '__exit',
   '__exitdata',
   '__init_or_module',

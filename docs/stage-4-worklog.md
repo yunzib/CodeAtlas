@@ -953,3 +953,24 @@ npm run package
 - `npm run check`：22 个测试文件、177 个测试通过；`acceptance:stage1` 全绿。
 - 新库/重建库预计少约 173 MB，写入少维护一棵 B 树；读延迟不变（本就没有查询使用）。
 - 延迟复测（LIMIT 500，真实 `toFtsQuery` 路径）：`i2c_*` 97/116 ms、`of_property_*` 24/82 ms、`clk_pre*` 35/41 ms、`regmap_*` 25/36 ms（p50/p95）；`flags` 55/68 ms。
+
+## 30. 0.1.31：修复遮罩器跨行指令注释
+
+### 30.1 问题（全量库复验）
+
+- 3.6 抽样复验发现全量库仍有 `EXPORT_SYMBOL*` 非宏 86、`module_init` 等非宏 30、`__packed` 变量 7、`__initmv` 作用域 170、`__attribute__` 变量 4。
+- 定点复现（当前代码）：`kernel/drivers/fsi/fsi-core.c` 的 9 个 `EXPORT_SYMBOL_GPL` 被记成函数；`kernel/include/linux/mlx4/device.h` 的 23 处 `__packed` 遮罩后仍剩 22 处；`arch/alpha/kernel/sys_alcor.c` 的 `__initmv` 字段作用域错误。
+- 根因：`mask.ts` 的 `afterDirective` 只跳到指令行行尾。`#define X 255 /*` 在指令行内开启跨行块注释，注释正文被当代码；下一行 `can't` 的撇号触发 `afterQuoted`，扫描器一路找下一个 `'`，中间的 `__packed` / `__user` 全部漏遮。`__user` 漏遮造成 fsi-core 解析错误，错误恢复把后续 `EXPORT_SYMBOL_GPL(...)` 当成函数声明。
+
+### 30.2 实现
+
+- `afterDirective` 改为逐字符扫描：处理字符串、`//` 行注释、`/* */` 块注释与反斜杠续行。
+  - 块注释在同一行闭合：指令继续；
+  - 跨行闭合：指令在注释内的第一个换行处已结束，返回注释末尾，让主循环按普通代码继续扫描，避免把 `*/` 之后的行内代码一起吞掉。
+- `KERNEL_ATTRIBUTE_MACROS` 增加 `__initmv`（alpha 机器向量属性；`arch/alpha` 的 3 个文件、170 个字段）。
+- `test/dialect.test.ts` 新增 3 条用例：指令行内跨行注释后继续遮罩；跨行注释结束后恢复行内代码扫描；`#error can't …` 这类无配对撇号不吞掉后续代码。
+
+### 30.3 验证
+
+- `npm run check`：22 个测试文件、180 个测试通过；`acceptance:stage1` 全绿。
+- z: 盘在修复后断开，无法对 fsi-core / mlx4 定点复测；需在 SDK 实机重跑全量（约 38 分钟），复验计数与 29.4% 解析错误率。
