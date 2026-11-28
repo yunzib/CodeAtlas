@@ -50,6 +50,14 @@ export interface ScanOptions {
   maxFiles?: number;
   /** 进度回调，按时间节流 / Progress callback, time-throttled. */
   onProgress?: (progress: ScanProgress) => void;
+  /**
+   * 扫描不完整时回调一次，例如目录不可读、达到深度/文件数上限。
+   * Called once when the scan is incomplete, e.g. unreadable directories or limits.
+   *
+   * 调用方据此跳过“删除扫描列表中不存在的索引记录”，避免临时错误误删索引。
+   * Callers use this to skip pruning records absent from an incomplete scan.
+   */
+  onIncomplete?: (reason: string) => void;
   /** 返回 true 时尽快停止扫描 / Return true to stop scanning soon. */
   shouldStop?: () => boolean;
   /** 最大目录深度，默认 64；防止 junction/符号链接环 / Maximum depth. */
@@ -69,6 +77,8 @@ const PROGRESS_INTERVAL_MS = 200;
 interface ScanState {
   directories: number;
   lastProgressAt: number;
+  /** 是否已报告扫描不完整 / Whether an incomplete scan was already reported. */
+  incomplete: boolean;
 }
 
 /**
@@ -86,7 +96,15 @@ export async function scanFolders(folders: string[], options: ScanOptions): Prom
   const seen = new Set<string>();
   const files: ScannedFile[] = [];
   const matchers = options.excludePatterns.map(compileGlob);
-  const state: ScanState = { directories: 0, lastProgressAt: 0 };
+  const state: ScanState = { directories: 0, lastProgressAt: 0, incomplete: false };
+
+  const markIncomplete = (reason: string): void => {
+    if (state.incomplete) {
+      return;
+    }
+    state.incomplete = true;
+    options.onIncomplete?.(reason);
+  };
 
   const report = (currentPath: string, force = false): void => {
     if (!options.onProgress) {
@@ -105,11 +123,15 @@ export async function scanFolders(folders: string[], options: ScanOptions): Prom
   };
 
   for (const folder of folders) {
-    if (options.shouldStop?.() || (options.maxFiles !== undefined && files.length >= options.maxFiles)) {
+    if (options.shouldStop?.()) {
+      break;
+    }
+    if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
+      markIncomplete(`maximum file count ${options.maxFiles} reached`);
       break;
     }
     const root = path.resolve(folder);
-    await walk(root, root, options, matchers, seen, files, 0, state, report);
+    await walk(root, root, options, matchers, seen, files, 0, state, report, markIncomplete);
     report(root, true);
   }
 
@@ -201,20 +223,29 @@ async function walk(
   depth: number,
   state: ScanState,
   report: (currentPath: string, force?: boolean) => void,
+  markIncomplete: (reason: string) => void,
 ): Promise<void> {
   if (options.shouldStop?.()) {
     return;
   }
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_SCAN_DEPTH;
-  if (depth > maxDepth || (options.maxFiles !== undefined && out.length >= options.maxFiles)) {
+  if (depth > maxDepth) {
+    markIncomplete(`maximum scan depth ${maxDepth} reached at ${current}`);
+    return;
+  }
+  if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+    markIncomplete(`maximum file count ${options.maxFiles} reached`);
     return;
   }
 
   let entries: import('node:fs').Dirent[];
   try {
     entries = await fs.readdir(current, { withFileTypes: true });
-  } catch {
-    // 权限不足或目录在扫描期间被删除时跳过：单个目录失败不应让整次索引失败。
+  } catch (error) {
+    // 权限不足/网络错误时跳过并标记不完整；目录被删除（ENOENT）是正常竞态。
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      markIncomplete(`cannot read directory ${current}`);
+    }
     return;
   }
   state.directories++;
@@ -224,7 +255,11 @@ async function walk(
   // SMB 上逐个等待 stat 会让扫描时间随文件数线性放大。
   const fileEntries: string[] = [];
   for (const entry of entries) {
-    if (options.shouldStop?.() || (options.maxFiles !== undefined && out.length >= options.maxFiles)) {
+    if (options.shouldStop?.()) {
+      return;
+    }
+    if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+      markIncomplete(`maximum file count ${options.maxFiles} reached`);
       return;
     }
     const absolute = path.join(current, entry.name);
@@ -237,7 +272,18 @@ async function walk(
 
     if (entry.isDirectory()) {
       if (!isExcluded(`${relative}/`, matchers)) {
-        await walk(absolute, root, options, matchers, seen, out, depth + 1, state, report);
+        await walk(
+          absolute,
+          root,
+          options,
+          matchers,
+          seen,
+          out,
+          depth + 1,
+          state,
+          report,
+          markIncomplete,
+        );
       }
       continue;
     }
@@ -249,7 +295,11 @@ async function walk(
   }
 
   for (let index = 0; index < fileEntries.length; index += STAT_CONCURRENCY) {
-    if (options.shouldStop?.() || (options.maxFiles !== undefined && out.length >= options.maxFiles)) {
+    if (options.shouldStop?.()) {
+      return;
+    }
+    if (options.maxFiles !== undefined && out.length >= options.maxFiles) {
+      markIncomplete(`maximum file count ${options.maxFiles} reached`);
       return;
     }
     const batch = fileEntries.slice(index, index + STAT_CONCURRENCY);

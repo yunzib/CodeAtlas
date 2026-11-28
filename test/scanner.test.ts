@@ -36,14 +36,17 @@ afterAll(async () => {
 
 describe('scanFolders', () => {
   it('returns supported sources, applies exclusions, and skips large files', async () => {
+    const incomplete: string[] = [];
     const files = await scanFolders([workspace], {
       // 裸目录名应按任意层级目录处理，例如 SDK 的 buildroot/prebuilts。
       excludePatterns: ['**/build/**', 'buildroot'],
       maxFileSizeBytes: 200,
+      onIncomplete: (reason) => incomplete.push(reason),
     });
     const names = files.map((file) => path.basename(file.path)).sort();
 
     expect(names).toEqual(['a.cpp', 'b.hpp']);
+    expect(incomplete).toEqual([]);
   });
 });
 
@@ -71,21 +74,39 @@ describe('scan progress and cancellation', () => {
     expect(files).toEqual([]);
   });
 
-  it('does not descend past maxDepth', async () => {
+  it('does not descend past maxDepth and reports an incomplete scan', async () => {
     const deepRoot = await createTempDir('codeatlas-scan-depth-');
     await fs.mkdir(path.join(deepRoot, 'a', 'b', 'c'), { recursive: true });
     await fs.writeFile(path.join(deepRoot, 'root.cpp'), 'int root;\n');
     await fs.writeFile(path.join(deepRoot, 'a', 'b', 'c', 'deep.cpp'), 'int deep;\n');
+    const incomplete: string[] = [];
     try {
       const files = await scanFolders([deepRoot], {
         excludePatterns: [],
         maxFileSizeBytes: 1000,
         maxDepth: 1,
+        onIncomplete: (reason) => incomplete.push(reason),
       });
       expect(files.map((file) => path.basename(file.path))).toEqual(['root.cpp']);
+      expect(incomplete).toHaveLength(1);
+      expect(incomplete[0]).toMatch(/depth/i);
     } finally {
       await fs.rm(deepRoot, { recursive: true, force: true });
     }
+  });
+
+  it('reports incomplete when maxFiles is reached', async () => {
+    const incomplete: string[] = [];
+    const files = await scanFolders([workspace], {
+      excludePatterns: [],
+      maxFileSizeBytes: 1000,
+      maxFiles: 1,
+      onIncomplete: (reason) => incomplete.push(reason),
+    });
+
+    expect(files).toHaveLength(1);
+    expect(incomplete).toHaveLength(1);
+    expect(incomplete[0]).toMatch(/file count/i);
   });
 });
 

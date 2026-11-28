@@ -58,6 +58,9 @@ const rpc = serveWorkerRpc({
       syntax = new SyntaxService(service.createSyntaxParser());
       resolveReady();
     } catch (error) {
+      // 初始化失败时释放已创建的 Parser/Store，避免缓存目录冲突后残留资源。
+      await service?.dispose().catch(() => undefined);
+      service = undefined;
       // 让已经排队的请求快速失败，而不是永远等待一个不会完成的初始化。
       rejectReady(error instanceof Error ? error : new Error(String(error)));
       throw error;

@@ -68,6 +68,7 @@ export class IndexWorkerClient {
     { resolve: (value: unknown) => void; reject: (error: Error) => void }
   >();
   private readonly eventListeners = new Set<(event: string, data: unknown) => void>();
+  private readonly exitListeners = new Set<(code: number) => void>();
   private nextId = 1;
   private disposed = false;
 
@@ -103,8 +104,13 @@ export class IndexWorkerClient {
       this.rejectAll(error);
     });
     this.worker.on('exit', (code) => {
-      if (!this.disposed && code !== 0) {
-        this.rejectAll(new Error(`Index worker exited with code ${code}`));
+      if (this.disposed) {
+        return;
+      }
+      // 非预期退出（包括 code 0）都要拒绝挂起请求，并通知宿主重启。
+      this.rejectAll(new Error(`Index worker exited with code ${code}`));
+      for (const listener of this.exitListeners) {
+        listener(code);
       }
     });
   }
@@ -143,6 +149,22 @@ export class IndexWorkerClient {
   }
 
   /**
+   * 订阅 Worker 退出事件。
+   * Subscribe to unexpected worker exits.
+   *
+   * 主动 `dispose()` 不会触发；退出码包含 0，宿主应视作需要重建 Worker。
+   * Intentional dispose does not fire; code 0 is included because the host
+   * still needs to rebuild the worker.
+   *
+   * @param listener 收到退出码时调用 / Called with the exit code.
+   * @returns 用于取消订阅的句柄 / Handle used to unsubscribe.
+   */
+  onExit(listener: (code: number) => void): { dispose: () => void } {
+    this.exitListeners.add(listener);
+    return { dispose: () => this.exitListeners.delete(listener) };
+  }
+
+  /**
    * 终止 Worker。
    * Terminate the worker.
    *
@@ -155,6 +177,7 @@ export class IndexWorkerClient {
     }
     this.disposed = true;
     this.rejectAll(new Error('Index worker disposed'));
+    this.exitListeners.clear();
     void this.worker.terminate();
   }
 

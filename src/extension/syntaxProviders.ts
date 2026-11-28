@@ -29,6 +29,11 @@ import {
 } from '../core/directives';
 import { memberCompletionAt, visibleLocalsAt } from '../core/locals';
 import {
+  inlineCode,
+  safeMarkdownCodeBlock,
+  sanitizeMarkdownText,
+} from '../core/markdown';
+import {
   importCompletionAt,
   moduleScopeAt,
   parseImportedModules,
@@ -97,6 +102,43 @@ const MAX_SYNTAX_LENGTH = 2 * 1024 * 1024;
 /** 悬停与补全的候选上限 / Candidate caps for hover and completion. */
 const HOVER_LIMIT = 5;
 const COMPLETION_LIMIT = 100;
+
+/**
+ * 创建不执行命令、不加载 HTML 的 MarkdownString。
+ * Create a MarkdownString that cannot run commands or render HTML.
+ *
+ * 源码注释可能包含图片/链接；内容先经过 Markdown 降噪，并显式关闭
+ * `supportHtml` 与 `isTrusted`。
+ * Source comments may contain images/links; content is neutralized first and
+ * both `supportHtml` and `isTrusted` are explicitly disabled.
+ *
+ * @param value 可选 Markdown 文本 / Optional Markdown text.
+ * @returns 安全的 MarkdownString / Safe MarkdownString.
+ */
+function safeMarkdown(value?: string): vscode.MarkdownString {
+  const markdown = new vscode.MarkdownString(
+    value ? sanitizeMarkdownText(value) : undefined,
+  );
+  markdown.supportHtml = false;
+  markdown.isTrusted = false;
+  return markdown;
+}
+
+/**
+ * 追加源码派生的代码块，围栏长度随内容自适应。
+ * Append a source-derived code block with a content-safe fence length.
+ *
+ * @param markdown 目标 MarkdownString / Target MarkdownString.
+ * @param value 代码内容 / Code content.
+ * @param language 语言标识 / Language identifier.
+ */
+function appendSafeCodeBlock(
+  markdown: vscode.MarkdownString,
+  value: string,
+  language: string,
+): void {
+  markdown.appendMarkdown(safeMarkdownCodeBlock(value, language));
+}
 
 /**
  * 补全来源分组。
@@ -301,7 +343,7 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
       if (!feature) {
         return undefined;
       }
-      const markdown = new vscode.MarkdownString(`**${feature.title}**\n\n${feature.detail}`);
+      const markdown = safeMarkdown(`**${feature.title}**\n\n${feature.detail}`);
       return new vscode.Hover(
         markdown,
         new vscode.Range(
@@ -313,20 +355,20 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
       );
     }
 
-    const markdown = new vscode.MarkdownString();
+    const markdown = safeMarkdown();
     for (const record of records) {
       // DTS 是行级符号，不适用 C/C++ 声明解析。
       const info =
         record.kind === 'dts_node' || record.kind === 'dts_label'
           ? undefined
           : await this.reader.read(record);
-      markdown.appendMarkdown(`**${record.kind}** \`${record.qualifiedName}\`\n\n`);
+      markdown.appendMarkdown(`**${record.kind}** ${inlineCode(record.qualifiedName)}\n\n`);
       const declaration = info?.text ?? record.signature;
       if (declaration) {
-        markdown.appendCodeblock(clampText(declaration, 1200), 'cpp');
+        appendSafeCodeBlock(markdown, clampText(declaration, 1200), 'cpp');
       }
       if (info?.docComment) {
-        markdown.appendMarkdown(`${info.docComment}\n\n`);
+        markdown.appendMarkdown(`${sanitizeMarkdownText(info.docComment)}\n\n`);
       }
       const documented = info
         ? info.parameters.filter(
@@ -337,7 +379,7 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
         markdown.appendMarkdown('**Parameters**\n\n');
         for (const parameter of documented) {
           markdown.appendMarkdown(
-            `- \`${parameter.name}\` — ${info!.parameterDocs[parameter.name]}\n`,
+            `- ${inlineCode(parameter.name)} — ${sanitizeMarkdownText(info!.parameterDocs[parameter.name]!)}\n`,
           );
         }
         markdown.appendMarkdown('\n');
@@ -346,10 +388,11 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
         markdown.appendMarkdown('_Macro declaration; not expanded._\n\n');
       }
       const relative = vscode.workspace.asRelativePath(vscode.Uri.parse(record.uri));
-      const condition = record.conditional
-        ? ` _(conditional: \`${record.conditionalExpr}\`)_`
-        : '';
-      markdown.appendMarkdown(`${relative}:${record.line + 1}${condition}\n\n`);
+      markdown.appendText(`${relative}:${record.line + 1}`);
+      if (record.conditional) {
+        markdown.appendMarkdown(` _(conditional: ${inlineCode(record.conditionalExpr)})_`);
+      }
+      markdown.appendMarkdown('\n\n');
     }
     return new vscode.Hover(markdown, wordRange);
   }
@@ -370,10 +413,10 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
     line: number,
     headerUnit: boolean,
   ): Promise<vscode.Hover> {
-    const markdown = new vscode.MarkdownString();
-    markdown.appendMarkdown(
-      `**${headerUnit ? 'import header unit' : '#include'}** \`${directive.name}\`\n\n`,
-    );
+    const markdown = safeMarkdown();
+    markdown.appendMarkdown(`**${headerUnit ? 'import header unit' : '#include'}** `);
+    markdown.appendText(directive.name);
+    markdown.appendMarkdown('\n\n');
     const resolution = await this.controller.resolveIncludeInfo(
       document,
       directive.name,
@@ -390,7 +433,7 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
         vscode.Uri.parse(resolution.location.uri),
         false,
       );
-      markdown.appendCodeblock(relative, 'text');
+      appendSafeCodeBlock(markdown, relative, 'text');
       markdown.appendMarkdown(`Indexed: ${resolution.indexed ? 'yes' : 'no'}\n\n`);
     }
     return new vscode.Hover(
@@ -413,14 +456,17 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
     directive: { name: string; kind: 'import' | 'module'; start: number; end: number },
     line: number,
   ): Promise<vscode.Hover> {
-    const markdown = new vscode.MarkdownString();
+    const markdown = safeMarkdown();
     markdown.appendMarkdown(
-      `**${directive.kind === 'module' ? 'module' : 'import module'}** \`${directive.name}\`\n\n`,
+      `**${directive.kind === 'module' ? 'module' : 'import module'}** `,
     );
+    markdown.appendText(directive.name);
+    markdown.appendMarkdown('\n\n');
     const info = await this.controller.getModuleInfo(directive.name);
     if (info.files.length > 0) {
       markdown.appendMarkdown(`Indexed files: ${info.files.length}\n\n`);
-      markdown.appendCodeblock(
+      appendSafeCodeBlock(
+        markdown,
         vscode.workspace.asRelativePath(vscode.Uri.parse(info.files[0]!.uri), false),
         'text',
       );
@@ -434,7 +480,8 @@ class CodeAtlasHoverProvider implements vscode.HoverProvider {
       if (!resolution || !resolution.found || !resolution.location) {
         markdown.appendMarkdown('_Module is not indexed or mapped._');
       } else {
-        markdown.appendCodeblock(
+        appendSafeCodeBlock(
+          markdown,
           vscode.workspace.asRelativePath(
             vscode.Uri.parse(resolution.location.uri),
             false,
@@ -527,12 +574,12 @@ class CodeAtlasSignatureHelpProvider implements vscode.SignatureHelpProvider {
         : parseParameterList(declaration, record.name).parameters;
       const signature = new vscode.SignatureInformation(
         label,
-        info?.docComment ? new vscode.MarkdownString(info.docComment) : undefined,
+        info?.docComment ? safeMarkdown(info.docComment) : undefined,
       );
       signature.parameters = parameters.map((parameter) => {
         const documentation =
           parameter.name && info?.parameterDocs[parameter.name]
-            ? info.parameterDocs[parameter.name]
+            ? safeMarkdown(info.parameterDocs[parameter.name])
             : undefined;
         return new vscode.ParameterInformation(parameter.label, documentation);
       });
@@ -681,7 +728,7 @@ class CodeAtlasCompletionProvider implements vscode.CompletionItemProvider {
     const items = scored.map(({ module }, index) => {
       const item = new vscode.CompletionItem(module.name, vscode.CompletionItemKind.Module);
       item.detail = `module · ${module.files} file${module.files === 1 ? '' : 's'}`;
-      item.documentation = new vscode.MarkdownString(`Imported module \`${module.name}\`.`);
+      item.documentation = safeMarkdown(`Imported module ${inlineCode(module.name)}.`);
       item.filterText = module.name;
       item.insertText = module.name;
       item.range = range;
@@ -793,8 +840,8 @@ class CodeAtlasCompletionProvider implements vscode.CompletionItemProvider {
     for (const { local } of locals) {
       const item = new vscode.CompletionItem(local.name, vscode.CompletionItemKind.Variable);
       item.detail = `${local.kind} · ${local.typeText || 'auto'}`;
-      item.documentation = new vscode.MarkdownString(
-        `\`${local.typeText || 'auto'} ${local.name}\``,
+      item.documentation = safeMarkdown(
+        inlineCode(`${local.typeText || 'auto'} ${local.name}`),
       );
       item.filterText = local.name;
       item.range = range;
@@ -1228,8 +1275,10 @@ function toCompletionItem(
   const item = new vscode.CompletionItem(record.name, toCompletionItemKind(record.kind));
   const detail = record.signature || record.qualifiedName;
   item.detail = detailPrefix ? `${detailPrefix} · ${detail}` : detail;
-  item.documentation = new vscode.MarkdownString(
-    `**${record.kind}** \`${record.qualifiedName}\`\n\n${record.conditional ? `conditional: \`${record.conditionalExpr}\`` : ''}`,
+  item.documentation = safeMarkdown(
+    `**${record.kind}** ${inlineCode(record.qualifiedName)}\n\n${
+      record.conditional ? `conditional: ${inlineCode(record.conditionalExpr)}` : ''
+    }`,
   );
   item.filterText = record.name;
   // 组号 + 组内序号，保持同一来源的候选顺序。

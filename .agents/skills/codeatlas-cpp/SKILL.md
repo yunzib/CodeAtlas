@@ -16,6 +16,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
 - 全量索引：扫描 → 增量判定（mtime/size）→ 批量解析/写库；默认启用解析 Worker 池 `parseWorkersThread=1`。
+- 索引 Worker 非预期退出：按 1/2/3 秒退避自动重启；60 秒内超过 3 次停止并提示重载窗口。
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
 - 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。新库不建 `idx_symbols_qualified`（无查询使用）；老库保留该索引，不 DROP、不迁移。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
@@ -80,8 +81,8 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 ## 索引流水线
 
 1. `scanner.ts` 扫描工作区与 `scan:true` 的 include 根，应用 `exclude`、大小上限、符号链接跳过与去重；`scan:false` 的根只参与解析。
-2. 扫描成功后把文件列表写入 `<cacheDir>/scan-manifest.json`；`Scan Only` 到此为止，不改符号索引。
-3. `indexer.ts` 读取已有文件记录，按 size/mtime 跳过未变化文件；`Scan + Index` 删除已不存在的文件。
+2. 扫描成功后把文件列表写入 `<cacheDir>/scan-manifest.json`；`Scan Only` 到此为止，不改符号索引。目录不可读或达到深度/文件数上限时标记 `partial`。
+3. `indexer.ts` 读取已有文件记录，按 size/mtime 跳过未变化文件；只有完整扫描的 `Scan + Index` 才删除已不存在的文件，partial 扫描跳过清理。
 4. 变化文件按批次送入解析：
    - 有 `parseWorkerPath`：`parsePool` 并发解析，每个 Worker 同时一个文件；
    - 无解析池（测试/嵌入）：批量预读，最多 8 文件 / 16 MB，单线程解析；
@@ -94,7 +95,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 
 - `Index Existing Files` 优先读扫描清单，缺失时回退 `files` 表；**强制重解析**清单内文件，不遍历目录、不删除清单外记录。
 - `Scan + Index Current File` 复用 `indexFile()`：读取当前磁盘内容、解析并补齐模块对端，不触发工作区扫描。
-- 清单是缓存：扫描失败不覆盖旧清单；用户停止时写入带 `partial` 标记的已发现文件清单，供 `Index Existing Files` 继续。清单过期时新增/删除文件不会自动发现。
+- 清单是缓存：扫描失败不覆盖旧清单；用户停止、目录不可读或达到深度/文件数上限时写入带 `partial` 标记的清单，供 `Index Existing Files` 继续；partial 清单不会触发缺失记录清理。清单过期时新增/删除文件不会自动发现。
 
 模块对端按**模块名**配对，不按文件名；文件名不同也支持。无工作区时从已索引文件推断项目根。
 
@@ -184,7 +185,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 未闭合调用：`src/core/callContext.ts` 的 `findCallContextAt(text, offset)` 用文本扫描兜底 `foo(` / `foo(a, `，跳过控制语句、字符串与注释；只有 AST 没有调用点时使用。
 - 声明文本：`src/core/declaration.ts` 从有界行窗口提取声明起点/终点、参数（含默认值、函数指针名）、`//`/`/** */` 文档注释与 Doxygen `@param`；宏按反斜杠续行，不做展开。函数体/类型体在 `{` 处截断，变量大括号初始化保留到 `;`。
 - 文件读取：`src/extension/declarationReader.ts` 用 `openTextDocument` + `lineAt` 只读符号行前后 20/80 行，按 URI+version 缓存 128 条；dirty 文档直接返回 undefined（索引行号可能过期）。
-- Hover：先用 `kindsForCursor` 与 `qualifierBeforeCursor` 收敛候选，按位置去重后最多 5 个；优先展示完整声明、文档注释和 `@param` 列表，失败回退 `record.signature`；宏只显示声明。`#include`/header unit/`import`/`module` 在普通标识符查询前处理，指令类型带行内 `start/end`。
+- Hover：先用 `kindsForCursor` 与 `qualifierBeforeCursor` 收敛候选，按位置去重后最多 5 个；优先展示完整声明、文档注释和 `@param` 列表，失败回退 `record.signature`；宏只显示声明。`#include`/header unit/`import`/`module` 在普通标识符查询前处理，指令类型带行内 `start/end`。源码注释经 `sanitizeMarkdownText()` 降噪，`MarkdownString` 显式关闭 `supportHtml`/`isTrusted`，代码块围栏按内容加长。
 - include/import Hover：`resolveIncludeInfo` 调 `resolveIncludeTarget(..., {indexMissing:false,scanFallback:false})`；`resolveModuleInfo` 调 `resolveModule(..., {indexMissing:false})` 并检查 store 索引状态；都不触发后台补索引。
 - Signature Help：`SyntaxController` 注册 `(`/`,` 触发；有 AST 调用点用 `calls`，否则用 `findCallContextAt`；`findDefinitions(..., ['function','method'])` 最多 3 个候选；展示参数、文档注释与 `@param`，`activeParameter` 由实参位置夹紧。不做重载决议/类型推导；宏、构造、函数指针不显示。
 - 语义高亮开关：`codeatlas.syntax.semanticHighlighting`（默认 true）；关闭时 Provider 返回空 token，配置变化通过 `onDidChangeSemanticTokens` 刷新，不影响诊断/Hover/补全。
@@ -227,7 +228,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - `resolveDepth`：F12 include 闭包深度，默认 2，夹紧到 0–3；0 关闭兜底；具名 `import` 为模块源额外加一层。
 - `exclude`：工作区内 glob，扫描时剪枝；缩小工作区范围用它。
 - `defines`：只做条件分支排序，不做活跃分支判断。
-- `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。
+- `cacheDir`：只配置目录，默认 `<workspace>/.vscode/cache/codeatlas/`；相对第一个工作区根目录解析，绝对路径按扩展宿主机器解析。首次使用无标记目录时不能已有 `index.db`/`scan-manifest.json` 等同名缓存文件，插件写入 `.codeatlas-cache` 归属标记；存在同名文件且无标记、或 `index.db` 不是 CodeAtlas 库时拒绝启动并保留原文件。
 - `parseWorkersThread`：默认 1；按 `floor(CPU/2)` 与内存一半夹紧；每 Worker 约 80–150 MB，4 GB 机器建议保持 1。
 - `diagnostics.enabled` / `maxPerFile` / `rules` / `severity`：L1+L2 总开关、每文件上限（1–500）、逐规则开关与严重级别；修改只重跑可见文档，不触发 reindex/Worker 重启。
 - `syntax.semanticHighlighting`：语义 token 开关，默认 true；关闭只影响 Semantic Tokens，不影响诊断/Hover/Signature Help/补全，无需重启 Worker。
@@ -352,3 +353,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.35 工作区诊断：Store 汇总未解析 import/重复模块接口，`workspaceDiagnostics` RPC + `CodeAtlas: Show Workspace Diagnostics` Output/QuickPick 跳转，健康度显示计数；规则严重级别可配置；不做未解析 include 聚合、错误行分布、Quick Fix 与 L3 lint；测试基线 24/201；不升 schema。
 - 2026-11-27：0.1.36 提示与签名：`SyntaxSnapshot.calls` 调用点/实参范围，未闭合调用文本兜底；`declaration.ts` 完整声明/参数/文档注释解析 + `DeclarationReader` 按需读取；Hover 展示完整声明/文档/宏声明与 include/import 路径/索引状态；Signature Help 最多 3 个候选；`codeatlas.syntax.semanticHighlighting` 开关；新增 acceptance:stage7；不升 schema、不做 Inlay Hints。
 - 2026-11-27：0.1.37 核心补全：局部/参数、`obj.`/`ptr->` 轻量成员、import 模块名、include 路径、关键字与可选片段、来源分组、有限模糊匹配；`listMembers`/`includeCompletion` Worker RPC；`codeatlas.completion.snippets` 默认 false；不做自动 import/include 编辑、clangd 去重与宏参数补全；新增 acceptance:stage8；不升 schema、测试基线 27/225。
+- 2026-11-28：0.1.38 安全加固：cacheDir 归属标记 + 只读探测、partial 扫描跳过缺失清理、sql.js 原子落盘、Worker 崩溃自动重启、源码注释 Markdown 降噪；新增 markdown/rpc/ownership 测试。

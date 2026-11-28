@@ -2059,6 +2059,7 @@ export class IndexerService {
     );
 
     let scanned: ScannedFile[];
+    let scanIncomplete = false;
     try {
       const roots = await this.fullIndexRoots(store);
       if (roots.length === 0) {
@@ -2079,6 +2080,10 @@ export class IndexerService {
         excludePatterns: this.config.exclude,
         maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
         shouldStop: () => this.stopped || runId !== this.runId,
+        onIncomplete: (reason) => {
+          scanIncomplete = true;
+          this.options.onLog?.(`scan only incomplete: ${reason}`);
+        },
         onProgress: (progress) => {
           // 停止后可能还有迟到的进度回调；不能让它把状态栏切回 Scanning。
           if (this.stopped || runId !== this.runId) {
@@ -2120,13 +2125,16 @@ export class IndexerService {
     }
     // 停止时也保存已发现的文件，便于随后用 Index Existing Files 继续；
     // 0 个文件不写，避免用空清单覆盖上一次有效结果。
-    const manifestSaved = await this.saveScanManifest(scanned, cancelled);
+    const manifestSaved = await this.saveScanManifest(scanned, cancelled || scanIncomplete);
     if (cancelled) {
       this.options.onLog?.(
         `scan only stopped: saved ${scanned.length} files as partial manifest` +
           (manifestSaved ? '' : ' (save failed)'),
       );
       return;
+    }
+    if (scanIncomplete) {
+      this.options.onLog?.('scan only incomplete: manifest saved as partial');
     }
     const duration = scanMs >= 1000 ? `${(scanMs / 1000).toFixed(1)} s` : `${scanMs} ms`;
     this.emit(
@@ -2138,6 +2146,7 @@ export class IndexerService {
         symbols: stats.symbols,
         message:
           `Scan only: ${scanned.length} files in ${duration}` +
+          (scanIncomplete ? '; scan incomplete' : '') +
           (manifestSaved ? '' : '; file list could not be saved'),
       },
       true,
@@ -2246,7 +2255,7 @@ export class IndexerService {
       return;
     }
     const origin = options.origin ?? 'scan';
-    const removeMissing = options.removeMissing ?? origin === 'scan';
+    const wantRemoveMissing = options.removeMissing ?? origin === 'scan';
     // 全量扫描会重新发现文件；旧的对端/模块映射可能已过期。
     this.rootScans.clear();
     this.moduleMaps.clear();
@@ -2277,6 +2286,7 @@ export class IndexerService {
 
     let scanned: ScannedFile[];
     let scanMs = 0;
+    let scanIncomplete = false;
     if (preScanned) {
       // 仅索引已有文件：不遍历目录，也不删除清单之外的旧记录。
       scanned = preScanned;
@@ -2317,6 +2327,10 @@ export class IndexerService {
           excludePatterns: this.config.exclude,
           maxFileSizeBytes: this.config.maxFileSizeKB * 1024,
           shouldStop: () => this.stopped || runId !== this.runId,
+          onIncomplete: (reason) => {
+            scanIncomplete = true;
+            this.options.onLog?.(`scan incomplete: ${reason}`);
+          },
           onProgress: (progress) => {
             // 扫描阶段用已发现文件数作为 totalFiles，状态栏从 Scanning 变成 Scanning N。
             // 停止后迟到的回调直接丢弃，避免状态栏重新显示 Scanning。
@@ -2369,9 +2383,12 @@ export class IndexerService {
         }
         return;
       }
-      this.options.onLog?.(`scan finished: ${scanMs} ms, ${scanned.length} files`);
+      this.options.onLog?.(
+        `scan finished: ${scanMs} ms, ${scanned.length} files` +
+          (scanIncomplete ? ' (incomplete)' : ''),
+      );
       // 清单写入失败只影响“仅索引已有文件”的回退，不影响本次索引。
-      await this.saveScanManifest(scanned);
+      await this.saveScanManifest(scanned, scanIncomplete);
     }
 
     if (this.stopped || runId !== this.runId) {
@@ -2380,6 +2397,12 @@ export class IndexerService {
 
     const existing = new Map(store.listFiles().map((file) => [file.uri, file]));
     const scannedUris = new Set(scanned.map((file) => canonicalFileUri(file.path)));
+
+    // 扫描不完整时保留未出现的旧记录：临时权限/网络错误不能触发全局清理。
+    const removeMissing = wantRemoveMissing && !scanIncomplete;
+    if (wantRemoveMissing && scanIncomplete) {
+      this.options.onLog?.('scan incomplete: skipping removal of unseen index records');
+    }
 
     // 删除已不存在的文件，避免跳转到已被删除的路径。
     // 已有文件列表可能来自较早的扫描，不能据此删除索引记录。
@@ -2642,10 +2665,11 @@ export class IndexerService {
     await this.flush().catch(() => undefined);
     const finalStats = store.stats();
     const saveNote = this.saveFailed ? '; cache directory is not writable, index kept in memory' : '';
+    const scanNote = scanIncomplete ? '; scan incomplete, stale records kept' : '';
     const sourceLabel = origin === 'existing' ? 'existing file list' : `scan ${scanMs} ms`;
     const summary = stoppedEarly
       ? `Full index stopped after ${processed}/${total} files (indexed ${indexed})`
-      : `Ready in ${Date.now() - scanStarted} ms (${sourceLabel}, indexed ${indexed})${lastError ? `; ${lastError}` : ''}${saveNote}`;
+      : `Ready in ${Date.now() - scanStarted} ms (${sourceLabel}, indexed ${indexed})${lastError ? `; ${lastError}` : ''}${saveNote}${scanNote}`;
     this.emit(
       {
         phase: 'ready',

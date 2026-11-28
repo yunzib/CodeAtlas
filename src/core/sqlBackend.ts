@@ -15,6 +15,9 @@
 import type { Database as SqlJsDatabase } from 'fts5-sql-bundle';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
+/** CodeAtlas 数据库 meta 中的存储类型值 / Store-kind meta value. */
+export const STORE_KIND = 'codeatlas-index';
+
 /** SQL 查询返回的通用行 / Generic row returned by the backend. */
 export type SqlRow = Record<string, unknown>;
 
@@ -269,6 +272,58 @@ export function createNodeSqliteBackend(dbPath: string | undefined): SqlBackend 
       return undefined;
     }
     return new NodeSqliteBackend(db);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 只读探测数据库是否由 CodeAtlas 创建。
+ * Read-only probe for CodeAtlas ownership metadata.
+ *
+ * 用 node:sqlite 的 `readOnly` 连接查询 `meta`，不打开写连接，也不会切换
+ * journal 模式。运行时没有 node:sqlite、强制 sqljs 或探测失败时返回
+ * undefined，由调用方改用 sql.js 只读加载后再判断。
+ * Uses a read-only node:sqlite connection and never opens a writable one.
+ * Returns undefined when unavailable, so the caller can inspect via sql.js.
+ *
+ * @param dbPath 数据库路径 / Database path.
+ * @returns 已确认归属时为 true/false；无法探测时为 undefined / Ownership or unavailable.
+ */
+export function probeNodeSqliteOwnership(dbPath: string): boolean | undefined {
+  if (process.env.CODEATLAS_SQL_BACKEND === 'sqljs') {
+    return undefined;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const sqlite = require('node:sqlite') as typeof import('node:sqlite');
+    const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const meta = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+        .all() as Array<{ name?: string }>;
+      if (meta.length === 0) {
+        return false;
+      }
+      const rows = db
+        .prepare(
+          "SELECT key, value FROM meta WHERE key IN ('store_kind', 'schema_version', 'grammar_version', 'created_at')",
+        )
+        .all() as Array<{ key?: string; value?: string }>;
+      const values = new Map(
+        rows.map((row) => [String(row.key ?? ''), String(row.value ?? '')]),
+      );
+      if (values.get('store_kind') === STORE_KIND) {
+        return true;
+      }
+      return (
+        values.has('schema_version') &&
+        values.has('grammar_version') &&
+        values.has('created_at')
+      );
+    } finally {
+      db.close();
+    }
   } catch {
     return undefined;
   }

@@ -26,6 +26,7 @@ CodeAtlas C++ 把 C/C++ 代码库变成一张无需构建的全局地图：不�
 - 扫描与索引可分开控制：`Scan Only` 只更新文件清单，`Index Existing Files` 不扫描目录直接重索引，`Scan + Index Current File` 只处理当前文件。
 - 全量索引采用有界读取：无解析 Worker 池时批量预读最多 8 个文件 / 16 MB；有解析池时每个 Worker 同时读取一个文件。索引落盘间隔 60 秒，结束强制落盘。
 - 全量索引可启用解析 Worker 池（`parseWorkersThread`，默认 1）：解析并行、SQLite 单写库；超过机器一半 CPU/内存会自动夹紧，结束后释放。
+- 索引 Worker 非预期退出时按 1/2/3 秒退避自动重启；60 秒内超过 3 次停止重试并提示重载窗口，避免崩溃循环。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
 - SQLite + FTS5 持久化索引：优先使用 Node 内置 `node:sqlite`（磁盘库、WAL），旧 Node 自动回退 sql.js；支持前缀搜索、大小写与驼峰/下划线片段匹配。
 - 全局符号搜索（`Go to Symbol in Workspace`）与精确同名的定义跳转；Ctrl/Cmd+T 会优先当前文件与光标附近。
@@ -43,7 +44,7 @@ CodeAtlas C++ 把 C/C++ 代码库变成一张无需构建的全局地图：不�
 - Device Tree：`dts`/`dtsi` 进入索引，`label:` 与 `&label` 支持定义跳转，节点名、标签、属性、引用、注释与字符串有语义高亮，节点块可折叠。
 - 补全：当前文档的局部变量/参数、`obj.`/`ptr->` 成员、`import` 模块名、include 路径、关键字与少量可选片段；按来源分组排序，支持有限模糊匹配。`import foo;` 后的模块导出补全保留。
 - Signature Help：在函数调用参数列表中显示参数名、类型与 `@param` 说明；输入 `(` 或 `,` 触发，最多展示 3 个索引候选，不做重载决议。
-- Hover 增强：优先读取声明文件展示完整签名、文档注释与参数说明；宏只显示声明不展开；`#include` / header unit / `import` / `module` 目标显示解析路径与索引状态。
+- Hover 增强：优先读取声明文件展示完整签名、文档注释与参数说明；宏只显示声明不展开；`#include` / header unit / `import` / `module` 目标显示解析路径与索引状态。源码注释中的图片/链接会降噪，Markdown 关闭 HTML 与命令链接，远程图片不会自动加载。
 - 语义高亮开关：`codeatlas.syntax.semanticHighlighting=false` 可关闭 CodeAtlas Semantic Tokens，避免与 clangd 重叠。
 - Webview 全局搜索：输入即查询、按种类/模块/目录过滤、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关、错误提示；键盘选择、Enter 跳转、Ctrl/Cmd+Click 侧开。
 - 目录内文本搜索：`CodeAtlas: Search Text in Folder` 或 Explorer 右键文件夹，按关键字扫描 C/C++/DTS 文件内容；支持大小写、整词、上下文、取消与结果跳转，不依赖符号索引。
@@ -93,7 +94,8 @@ VS Code 不允许扩展把侧边栏视图直接声明到右侧 Secondary Side Ba
 | `Scan + Index Current File` | 重新读取并索引当前编辑器中的 C/C++ 文件及其模块对端 | 否 | 是 |
 
 - `Scan Only` 把清单写入索引目录的 `scan-manifest.json`，不会删除或修改现有符号；扫描失败时保留旧清单，用户停止时则把已发现文件保存为“不完整清单”，可随后用 `Index Existing Files` 继续索引这部分文件。
-- `Index Existing Files` 不发现新增/删除文件：新增文件需要先 `Scan Only`（或 `Scan + Index`），删除记录由 `Scan + Index` 清理。
+- 目录不可读、达到扫描深度/文件数上限时，本次扫描标记为不完整并写入 `partial` 清单；`Scan + Index` 会跳过“删除扫描列表中不存在的记录”，避免临时权限/网络错误误删索引。完整扫描才执行缺失清理。
+- `Index Existing Files` 不发现新增/删除文件：新增文件需要先 `Scan Only`（或 `Scan + Index`），删除记录由完整的 `Scan + Index` 清理。
 - 四种模式都支持运行中 `Stop`；`Index Existing Files` 与 `Scan + Index Current File` 会显示索引进度。
 - 对应命令：`CodeAtlas: Reindex Workspace`、`CodeAtlas: Scan Workspace (No Index)`、`CodeAtlas: Index Existing Files`、`CodeAtlas: Scan + Index Current File`。
 
@@ -218,7 +220,7 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
 - `modules`：模块名到模块源文件的映射，主要用于工具链的 `std` / `std.compat`。相对路径按工作区根解析（多根时取第一个存在的文件）；映射文件即使在工作区外，全量清理也不会删除。
 - `resolveDepth`：F12 兜底的 include 闭包深度，默认 `2`（0–3）；`0` 关闭。含具名 `import` 的文档会为模块源额外加一层。
 - `defines` / `maxFileSizeKB`：覆盖对应 VS Code 设置。
-- `cacheDir`：索引库**目录**（不是 `index.db` 文件路径）。相对路径按第一个工作区根目录解析，绝对路径直接使用；为空/缺省保持 `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，为后续拆分多个库文件预留。修改后 Worker 会自动重启并使用新目录，新目录从打开文件/手动全量索引开始填充。
+- `cacheDir`：索引库**目录**（不是 `index.db` 文件路径）。相对路径按第一个工作区根目录解析，绝对路径直接使用；为空/缺省保持 `<workspace>/.vscode/cache/codeatlas/`。目录内当前使用 `index.db`，为后续拆分多个库文件预留。首次使用无标记目录时，目录中不能已有 `index.db` / `scan-manifest.json` 等同名缓存文件（建议使用空目录，`.gitkeep` 等无关文件不影响）：插件会写入 `.codeatlas-cache` 归属标记；之后才会重建 `index.db`。存在同名文件且无标记、或 `index.db` 不是 CodeAtlas 库时会拒绝启动并保留原文件，避免误删/覆盖。修改后 Worker 会自动重启并使用新目录，新目录从打开文件/手动全量索引开始填充。
 - `parseWorkersThread`：全量索引使用的解析 Worker 数，默认 `1`。超过当前机器一半 CPU 或一半可用内存时自动压到上限；每个 Worker 同时只处理一个文件，SQLite 仍只有一个写库线程。全量索引结束后解析池会释放，避免空闲内存占用。
 - 文件变化会自动重读并触发全量重建索引。
 - 配置文件目前按第一个工作区根目录读取；多根工作区用 `exclude` 缩小工作区范围，用 `include`/`includePaths` 加入外部根。
@@ -309,7 +311,7 @@ L1 语法错误在输入时实时刷新；L2 索引规则只在打开/保存后�
     "cacheDir": "C:/Users/me/codeatlas-cache"
   }
   ```
-  `cacheDir` 只接受目录；相对路径按第一个工作区根目录解析，绝对路径按**扩展宿主所在机器**解析。Remote-SSH/WSL 中的绝对路径是远端路径，不是客户端本地路径。
+  `cacheDir` 只接受目录；相对路径按第一个工作区根目录解析，绝对路径按**扩展宿主所在机器**解析。Remote-SSH/WSL 中的绝对路径是远端路径，不是客户端本地路径。首次使用自定义目录时请不要预置 `index.db`/`scan-manifest.json` 等同名文件（建议使用空目录）；插件会写入 `.codeatlas-cache` 标记。若存在同名文件且没有标记，或 `index.db` 不是 CodeAtlas 库，会拒绝启动并保留文件，不会把它当旧索引删除。
 - **文件监听**：SMB/CIFS 的 inotify/文件事件可能不完整，保存后不一定触发增量索引；不可用时手动执行 `Start full index`（未变化文件会按 mtime/size 跳过）。
 - **扫描耗时**：扫描阶段显示 `Scanning 已发现文件数`；SMB 上仍会遍历目录并 `stat` 源文件，大目录建议用 `exclude` 跳过，Stop 可在扫描阶段停止。
 - **只读共享**：默认缓存目录不可写时，索引仍会在内存中工作，但每次保存失败都会弹出“索引目录没有写入权限”的警告（弹窗未关闭时只写 Output）；关闭窗口后内存索引丢失。请把 `cacheDir` 指到本地可写目录。
@@ -397,7 +399,7 @@ media/        扩展图标 `icon.png` / `icon.svg` 与 Activity Bar 单色 `code
 - 工作区外 `includePaths` 的增量文件变化不会触发现成 watcher，需要重新索引。
 - 补全不做自动 `import` / 自动补 `#include` 的 `additionalTextEdits`，也不做 clangd 等 Provider 的跨来源去重；宏参数补全与完整类型推导不在补全范围内。
 - Signature Help 只处理已索引的函数/方法，按索引排序展示最多 3 个候选；不做重载决议、类型推导、宏展开。`obj.method()` 无法确定接收者类型时只按方法名查找；输入中的未闭合调用由文本扫描兜底，控制语句与字符串/注释内的括号会被排除。
-- Hover 的完整声明和文档注释按需读取声明文件；文档未保存（dirty）或读取失败时回退到索引中的首行签名。宏只显示 `#define` 与续行，不展开；文档注释按文本关联，不解析 C++ 语义。
+- Hover 的完整声明和文档注释按需读取声明文件；文档未保存（dirty）或读取失败时回退到索引中的首行签名。宏只显示 `#define` 与续行，不展开；文档注释按文本关联，不解析 C++ 语义。注释中的图片/链接会降噪为文本或行内代码，`MarkdownString` 显式关闭 HTML 与命令链接，避免远程资源加载。
 - include/import Hover 使用只读解析，不触发后台补索引或工作区文件名扫描；因此引号 include 如果只能靠 F12 的工作区扫描找到，Hover 会显示“未找到”。模块 Hover 只显示索引文件或 `modules` 映射路径，不读取 BMI/`.pcm`。
 - `codeatlas.syntax.semanticHighlighting=false` 只关闭 CodeAtlas 的 Semantic Tokens；编辑器自带语法高亮、诊断、Hover 和补全不受影响。
 - 诊断只做语法与索引一致性，不是编译诊断；L1 来自 Tree-sitter ERROR/MISSING，消息通用，可能对新语法误报。
@@ -420,11 +422,11 @@ media/        扩展图标 `icon.png` / `icon.svg` 与 Activity Bar 单色 `code
 - Webview 搜索的过滤、分组、Load More、键盘与错误提示尚未在真实 VS Code 窗口中做人工 UI 验收；当前自动化只覆盖 Worker 的查询/过滤/分页契约。
 - 目录文本搜索是字面量、单行、UTF-8 的按需扫描：不解析 `.gitignore`/`search.exclude`、不支持正则或跨行、不搜 `.txt/.md` 等非 C/C++/DTS 文件；2 万文件/1000 条命中后截断。独立 Worker 只读取文件，不修改索引。
 - 索引 schema 10：提取语义或 `file_local` / `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
-- 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。
+- 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。sql.js 落盘先写 `index.db.tmp`，再用 rename 原子替换旧库，不再先删除目标文件。
 - `parseWorkersThread` 只加速全量索引的解析阶段；SQLite 写库仍是单线程。每个解析 Worker 约 80–150 MB（大生成头文件更高），4 GB 内存建议保持默认 `1`。
-- 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。
+- 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。Worker 崩溃会自动重启；60 秒内连续 4 次退出会停止重试并提示重载窗口。
 - 符号树最多展示 5000 个文件、每文件 5000 个符号；尚无虚拟化分页。
-- 索引默认存于工作区 `.vscode/cache/codeatlas/`，可用项目配置 `cacheDir` 改到其他目录；只接受目录，误填 `.db` 文件会回退默认目录。schema 升级后首次打开会重建索引。
+- 索引默认存于工作区 `.vscode/cache/codeatlas/`，可用项目配置 `cacheDir` 改到其他目录；只接受目录，误填 `.db` 文件会回退默认目录。schema 升级后首次打开只重建带 `.codeatlas-cache` 标记的旧库；无标记且不是 CodeAtlas 库的 `index.db` 会保留并报错。
 - `cacheDir` 与项目配置一样只读取第一个工作区根目录；修改后 Worker 自动重启，旧目录中的索引不会迁移。
 - 回退 sql.js 时整库运行在 WASM 内存中，索引库越大，稳定内存越高；优先 `node:sqlite` 可避免这一限制。
 

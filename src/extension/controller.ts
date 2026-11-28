@@ -52,6 +52,12 @@ import { StatusBar } from './status';
  */
 const DEFINITION_LIMIT = 100;
 
+/** Worker 自动重启的时间窗口 / Time window for automatic worker restarts. */
+const WORKER_CRASH_WINDOW_MS = 60_000;
+
+/** 时间窗口内允许的自动重启次数 / Allowed automatic restarts per window. */
+const WORKER_CRASH_LIMIT = 3;
+
 /** 搜索面板分页请求 / Paged search request from the search panel. */
 export interface SearchPageRequest {
   /** 用户输入 / User query. */
@@ -89,6 +95,9 @@ export class IndexController implements vscode.Disposable {
   private watcher: vscode.FileSystemWatcher | undefined;
   private configWatcher: vscode.FileSystemWatcher | undefined;
   private clientEvents: { dispose(): void } | undefined;
+  private clientExit: { dispose(): void } | undefined;
+  private workerRestartTimer: NodeJS.Timeout | undefined;
+  private readonly workerCrashTimes: number[] = [];
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly statusBar = new StatusBar('codeatlas.fullIndexMenu');
@@ -140,7 +149,14 @@ export class IndexController implements vscode.Disposable {
    * The worker also starts without a workspace so single-file syntax features work.
    */
   start(): void {
-    if (this.disposed || this.client) {
+    if (this.disposed) {
+      return;
+    }
+    if (this.workerRestartTimer) {
+      clearTimeout(this.workerRestartTimer);
+      this.workerRestartTimer = undefined;
+    }
+    if (this.client) {
       return;
     }
     if (!isIndexEnabled()) {
@@ -167,6 +183,8 @@ export class IndexController implements vscode.Disposable {
     this.output.appendLine(`[CodeAtlas] index directory: ${cacheDir}`);
     const client = new IndexWorkerClient(workerPath);
     this.client = client;
+    this.clientExit?.dispose();
+    this.clientExit = client.onExit((code) => this.handleWorkerExit(client, code));
     this.clientEvents = client.onEvent((event, data) => {
       if (event === 'status') {
         this.updateStatus(data as IndexStatus);
@@ -224,6 +242,16 @@ export class IndexController implements vscode.Disposable {
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         this.output.appendLine(`[CodeAtlas] init failed: ${message}`);
+        // 初始化失败（例如缓存归属冲突）时释放 Worker，下一次命令/配置变化可重试。
+        if (this.client === client) {
+          this.clientEvents?.dispose();
+          this.clientEvents = undefined;
+          this.clientExit?.dispose();
+          this.clientExit = undefined;
+          client.dispose();
+          this.client = undefined;
+          this.cacheDir = undefined;
+        }
         this.updateStatus({
           phase: 'error',
           totalFiles: 0,
@@ -1016,12 +1044,19 @@ export class IndexController implements vscode.Disposable {
       return;
     }
     this.disposed = true;
+    if (this.workerRestartTimer) {
+      clearTimeout(this.workerRestartTimer);
+      this.workerRestartTimer = undefined;
+    }
+    this.workerCrashTimes.length = 0;
     for (const timer of this.timers.values()) {
       clearTimeout(timer);
     }
     this.timers.clear();
     this.clientEvents?.dispose();
     this.clientEvents = undefined;
+    this.clientExit?.dispose();
+    this.clientExit = undefined;
     this.watcher?.dispose();
     this.watcher = undefined;
     this.configWatcher?.dispose();
@@ -1134,6 +1169,8 @@ export class IndexController implements vscode.Disposable {
   private async reloadProjectConfig(): Promise<void> {
     const client = this.client;
     if (!client) {
+      // 上次 init 失败后没有活动 Worker；配置变化是重试的时机。
+      this.start();
       return;
     }
 
@@ -1147,6 +1184,8 @@ export class IndexController implements vscode.Disposable {
       );
       this.clientEvents?.dispose();
       this.clientEvents = undefined;
+      this.clientExit?.dispose();
+      this.clientExit = undefined;
       await client.request('flush').catch(() => undefined);
       client.dispose();
       this.client = undefined;
@@ -1164,6 +1203,71 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
+   * Worker 非预期退出后的自动重启。
+   * Restart the worker after an unexpected exit.
+   *
+   * 60 秒内最多自动重启 3 次；超过后停止重试并提示重载窗口，避免崩溃循环
+   * 持续占用 CPU。重启复用现有文件监听，索引目录会重新计算。
+   * At most three restarts per 60 seconds; beyond that the host asks the user
+   * to reload instead of looping. Existing watchers are reused.
+   *
+   * @param client 退出的客户端 / Client that exited.
+   * @param code 退出码 / Exit code.
+   */
+  private handleWorkerExit(client: IndexWorkerClient, code: number): void {
+    if (this.disposed || this.client !== client) {
+      return;
+    }
+    this.output.appendLine(`[CodeAtlas] index worker exited unexpectedly with code ${code}`);
+    this.clientEvents?.dispose();
+    this.clientEvents = undefined;
+    this.clientExit?.dispose();
+    this.clientExit = undefined;
+    client.dispose();
+    this.client = undefined;
+    this.cacheDir = undefined;
+
+    const now = Date.now();
+    const recent = this.workerCrashTimes.filter((at) => now - at < WORKER_CRASH_WINDOW_MS);
+    recent.push(now);
+    this.workerCrashTimes.length = 0;
+    this.workerCrashTimes.push(...recent);
+
+    if (recent.length > WORKER_CRASH_LIMIT) {
+      this.updateStatus({
+        ...this.status,
+        phase: 'error',
+        message: `Index worker exited with code ${code}; automatic restart stopped.`,
+      });
+      void vscode.window
+        .showWarningMessage(
+          `CodeAtlas: 索引 Worker 连续退出（code ${code}），已停止自动重启。`,
+          'Reload Window',
+        )
+        .then((action) => {
+          if (action === 'Reload Window') {
+            void vscode.commands.executeCommand('workbench.action.reloadWindow');
+          }
+        });
+      return;
+    }
+
+    const delay = 1000 * recent.length;
+    this.updateStatus({
+      ...this.status,
+      phase: 'error',
+      message: `Index worker exited with code ${code}; restarting in ${delay} ms.`,
+    });
+    if (this.workerRestartTimer) {
+      clearTimeout(this.workerRestartTimer);
+    }
+    this.workerRestartTimer = setTimeout(() => {
+      this.workerRestartTimer = undefined;
+      this.start();
+    }, delay);
+  }
+
+  /**
    * 停止索引并释放 Worker。
    * Stop indexing and release the worker.
    *
@@ -1171,8 +1275,15 @@ export class IndexController implements vscode.Disposable {
    * The status bar stays visible in the disabled state to explain why.
    */
   private stop(): void {
+    if (this.workerRestartTimer) {
+      clearTimeout(this.workerRestartTimer);
+      this.workerRestartTimer = undefined;
+    }
+    this.workerCrashTimes.length = 0;
     this.clientEvents?.dispose();
     this.clientEvents = undefined;
+    this.clientExit?.dispose();
+    this.clientExit = undefined;
     this.watcher?.dispose();
     this.watcher = undefined;
     this.configWatcher?.dispose();

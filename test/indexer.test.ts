@@ -518,6 +518,54 @@ describe('IndexerService workspace diagnostics', () => {
   });
 });
 
+describe('IndexerService partial scans', () => {
+  it('keeps indexed files that an incomplete scan did not reach', async () => {
+    const ws = await createTempDir('codeatlas-partial-scan-');
+    let deepDir = ws;
+    // 超过扫描器默认 64 层，触发 partial，而不是只靠 mock。
+    for (let depth = 0; depth < 70; depth++) {
+      deepDir = path.join(deepDir, 'd');
+    }
+    const deepFile = path.join(deepDir, 'deep.cpp');
+    await fs.mkdir(deepDir, { recursive: true });
+    await fs.writeFile(deepFile, 'int deep_symbol() { return 1; }\n');
+    await fs.writeFile(path.join(ws, 'top.cpp'), 'int top_symbol() { return 2; }\n');
+
+    const partialStatuses: IndexStatus[] = [];
+    const service = new IndexerService({
+      folders: [ws],
+      cacheDir: path.join(ws, '.cache'),
+      wasmDir,
+      config: {
+        exclude: [],
+        maxFileSizeKB: 1024,
+        includePaths: [],
+        defines: [],
+        maxCandidates: 100,
+        parseWorkersThread: 1,
+      },
+      onStatus: (status) => partialStatuses.push(status),
+    });
+    try {
+      await service.init();
+      await service.indexFile(deepFile);
+      expect(service.stats().files).toBe(1);
+      expect(service.search({ query: 'deep_symbol', limit: 5 })[0]?.name).toBe('deep_symbol');
+
+      await service.startFullIndex(true);
+
+      // 深目录文件在 partial 扫描中未出现，但旧索引记录必须保留。
+      expect(service.stats().files).toBe(2);
+      expect(service.search({ query: 'deep_symbol', limit: 5 })[0]?.name).toBe('deep_symbol');
+      expect(service.search({ query: 'top_symbol', limit: 5 })[0]?.name).toBe('top_symbol');
+      expect(partialStatuses.at(-1)?.message).toContain('scan incomplete');
+    } finally {
+      await service.dispose();
+      await fs.rm(ws, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('IndexerService include completion', () => {
   it('lists bounded directories and source/header files without escaping roots', async () => {
     const ws = await createTempDir('codeatlas-include-completion-');

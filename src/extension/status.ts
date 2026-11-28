@@ -119,6 +119,8 @@ export class StatusBar implements vscode.Disposable {
     this.lastTooltipKey = tooltipKey;
 
     const tooltip = new vscode.MarkdownString();
+    tooltip.supportHtml = false;
+    tooltip.isTrusted = false;
     tooltip.appendMarkdown(`**CodeAtlas C++**\n\n`);
     tooltip.appendMarkdown(`Status: ${status.phase}\n\n`);
     tooltip.appendMarkdown(`Files: ${status.indexedFiles}/${status.totalFiles}\n\n`);
@@ -130,9 +132,8 @@ export class StatusBar implements vscode.Disposable {
       tooltip.appendMarkdown(`\n\nClick to start a full index.`);
     }
     if (status.message) {
-      // message 可能包含文件名与错误信息，MarkdownString 默认不转义，
-      // 这里只用于本扩展生成的文本，不拼接外部 HTML。
-      tooltip.appendMarkdown(`\n\n${status.message}`);
+      // 错误信息可能包含文件名或外部错误文本，用 appendText 避免被解释为 Markdown。
+      tooltip.appendText(`\n\n${status.message}`);
     }
     this.item.tooltip = tooltip;
   }

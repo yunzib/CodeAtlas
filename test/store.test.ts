@@ -793,6 +793,7 @@ describe('SqliteStore persistence', () => {
       });
       first.upsertFile(makeMeta(uri, symbols), symbols);
       await first.save();
+      await expect(fs.stat(`${dbPath}.tmp`)).rejects.toThrow();
       first.close();
 
       const reopened = await SqliteStore.open({
@@ -834,6 +835,167 @@ describe('SqliteStore persistence', () => {
       expect(upgraded.stats()).toEqual({ files: 0, symbols: 0 });
       upgraded.close();
     } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('SqliteStore cache ownership', () => {
+  const markerName = '.codeatlas-cache';
+
+  /** 临时库打开参数 / Options for a file-backed store. */
+  const fileOptions = (dbPath: string) => ({
+    dbPath,
+    wasmPath: sqliteWasm,
+    schemaVersion: 1,
+    grammarVersion: 'test-grammar',
+  });
+
+  /** 创建一个与 CodeAtlas 无关的 SQLite 库 / Create a non-CodeAtlas SQLite database. */
+  async function makeUnrelatedDatabase(dbPath: string): Promise<void> {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('CREATE TABLE notes (text TEXT NOT NULL)');
+      db.prepare('INSERT INTO notes(text) VALUES (?)').run('keep me');
+    } finally {
+      db.close();
+    }
+  }
+
+  it('creates an ownership marker for a new cache directory', async () => {
+    const directory = await createTempDir('codeatlas-store-marker-');
+    const dbPath = path.join(directory, 'index.db');
+    try {
+      const fresh = await SqliteStore.open(fileOptions(dbPath));
+      fresh.close();
+      expect((await fs.stat(path.join(directory, markerName))).isFile()).toBe(true);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to delete an unrelated index.db without a marker', async () => {
+    for (const backend of ['node', 'sqljs'] as const) {
+      const directory = await createTempDir(`codeatlas-store-unrelated-${backend}-`);
+      const dbPath = path.join(directory, 'index.db');
+      const previous = process.env.CODEATLAS_SQL_BACKEND;
+      if (backend === 'sqljs') {
+        process.env.CODEATLAS_SQL_BACKEND = 'sqljs';
+      }
+      try {
+        await makeUnrelatedDatabase(dbPath);
+        await expect(SqliteStore.open(fileOptions(dbPath))).rejects.toThrow(
+          /not a CodeAtlas index/i,
+        );
+
+        const { DatabaseSync } = await import('node:sqlite');
+        const check = new DatabaseSync(dbPath);
+        try {
+          const rows = check.prepare('SELECT text FROM notes').all() as Array<{ text?: string }>;
+          expect(rows[0]?.text).toBe('keep me');
+          const journal = check.prepare('PRAGMA journal_mode').get() as {
+            journal_mode?: string;
+          };
+          expect(String(journal.journal_mode).toLowerCase()).toBe('delete');
+        } finally {
+          check.close();
+        }
+        await expect(fs.stat(path.join(directory, markerName))).rejects.toThrow();
+      } finally {
+        if (previous === undefined) {
+          delete process.env.CODEATLAS_SQL_BACKEND;
+        } else {
+          process.env.CODEATLAS_SQL_BACKEND = previous;
+        }
+        await fs.rm(directory, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('refuses a cache directory with a conflicting manifest', async () => {
+    const directory = await createTempDir('codeatlas-store-conflict-');
+    const dbPath = path.join(directory, 'index.db');
+    const manifest = path.join(directory, 'scan-manifest.json');
+    try {
+      await fs.writeFile(manifest, '{"v":1,"t":1,"f":[]}', 'utf8');
+      await expect(SqliteStore.open(fileOptions(dbPath))).rejects.toThrow(/already contains/i);
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"v":1,"t":1,"f":[]}');
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('allows unrelated files such as .gitkeep in an unmarked directory', async () => {
+    const directory = await createTempDir('codeatlas-store-gitkeep-');
+    const dbPath = path.join(directory, 'index.db');
+    const gitkeep = path.join(directory, '.gitkeep');
+    try {
+      await fs.writeFile(gitkeep, '', 'utf8');
+      const fresh = await SqliteStore.open(fileOptions(dbPath));
+      fresh.close();
+      expect(await fs.readFile(gitkeep, 'utf8')).toBe('');
+      expect((await fs.stat(path.join(directory, markerName))).isFile()).toBe(true);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to overwrite a file that is not a SQLite database', async () => {
+    const directory = await createTempDir('codeatlas-store-invalid-');
+    const dbPath = path.join(directory, 'index.db');
+    try {
+      await fs.writeFile(dbPath, 'important data', 'utf8');
+      await expect(SqliteStore.open(fileOptions(dbPath))).rejects.toThrow(
+        /not a CodeAtlas index/i,
+      );
+      expect(await fs.readFile(dbPath, 'utf8')).toBe('important data');
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('recognizes a legacy CodeAtlas database and recreates the marker', async () => {
+    const directory = await createTempDir('codeatlas-store-legacy-marker-');
+    const dbPath = path.join(directory, 'index.db');
+    const marker = path.join(directory, markerName);
+    try {
+      const first = await SqliteStore.open(fileOptions(dbPath));
+      first.close();
+      await fs.rm(marker, { force: true });
+
+      const reopened = await SqliteStore.open(fileOptions(dbPath));
+      expect(reopened.stats()).toEqual({ files: 0, symbols: 0 });
+      reopened.close();
+      expect((await fs.stat(marker)).isFile()).toBe(true);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the marker across sql.js save and reopen', async () => {
+    const directory = await createTempDir('codeatlas-store-sqljs-marker-');
+    const dbPath = path.join(directory, 'index.db');
+    const previous = process.env.CODEATLAS_SQL_BACKEND;
+    process.env.CODEATLAS_SQL_BACKEND = 'sqljs';
+    try {
+      const first = await SqliteStore.open(fileOptions(dbPath));
+      const uri = 'file:///sqljs-marker.cpp';
+      const symbols = [makeSymbol({ uri, name: 'sqljs_marker', qualifiedName: 'sqljs_marker' })];
+      first.upsertFile(makeMeta(uri, symbols), symbols);
+      await first.save();
+      first.close();
+      expect((await fs.stat(path.join(directory, markerName))).isFile()).toBe(true);
+
+      const reopened = await SqliteStore.open(fileOptions(dbPath));
+      expect(reopened.stats()).toEqual({ files: 1, symbols: 1 });
+      reopened.close();
+    } finally {
+      if (previous === undefined) {
+        delete process.env.CODEATLAS_SQL_BACKEND;
+      } else {
+        process.env.CODEATLAS_SQL_BACKEND = previous;
+      }
       await fs.rm(directory, { recursive: true, force: true });
     }
   });

@@ -14,7 +14,13 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { Database } from 'fts5-sql-bundle';
 import { MODULE_INTERFACE_EXTENSIONS } from './modules';
-import { createNodeSqliteBackend, SqlBackend, SqlJsBackend } from './sqlBackend';
+import {
+  createNodeSqliteBackend,
+  probeNodeSqliteOwnership,
+  SqlBackend,
+  SqlJsBackend,
+  STORE_KIND,
+} from './sqlBackend';
 import type {
   DuplicateModuleInterface,
   ExtractedSymbol,
@@ -87,12 +93,157 @@ function moduleInterfaceParams(): string[] {
   return MODULE_INTERFACE_EXTENSIONS.map((extension) => `%${extension}`);
 }
 
+/** 缓存目录归属标记文件名 / Cache-directory ownership marker file name. */
+const CACHE_MARKER_NAME = '.codeatlas-cache';
+
+/** 归属标记内容，供用户人工识别 / Marker content for manual identification. */
+const CACHE_MARKER_CONTENT = 'codeatlas-index-cache-v1\n';
+
 /**
- * 删除数据库主文件与 WAL/SHM 附属文件。
- * Remove the main database file and its WAL/SHM sidecars.
+ * 缓存目录中由 CodeAtlas 写入的文件名。
+ * File names written by CodeAtlas in the cache directory.
+ *
+ * 无归属标记时，这些名字已存在就拒绝使用，避免覆盖无关文件；其他名字
+ * （例如 `.gitkeep`）不会与本插件冲突。
+ * Without a marker, any of these names blocks use so unrelated files are
+ * never overwritten; other names such as `.gitkeep` are harmless.
+ */
+const CACHE_FILE_NAMES = new Set([
+  CACHE_MARKER_NAME,
+  'index.db',
+  'index.db-wal',
+  'index.db-shm',
+  'index.db-journal',
+  'index.db.tmp',
+  'scan-manifest.json',
+  'scan-manifest.json.tmp',
+]);
+
+/**
+ * 缓存目录归属标记路径。
+ * Path of the cache-directory ownership marker.
+ *
+ * @param dbPath 索引库路径 / Index database path.
+ * @returns 同目录下的标记路径 / Marker path in the same directory.
+ */
+function cacheMarkerPath(dbPath: string): string {
+  return path.join(path.dirname(dbPath), CACHE_MARKER_NAME);
+}
+
+/**
+ * 缓存目录是否带有 CodeAtlas 归属标记。
+ * Whether the cache directory carries the CodeAtlas ownership marker.
+ *
+ * @param dbPath 索引库路径 / Index database path.
+ * @returns 标记存在且为文件时为 true / True when the marker is an existing file.
+ */
+async function hasCacheMarker(dbPath: string): Promise<boolean> {
+  try {
+    return (await fs.stat(cacheMarkerPath(dbPath))).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 尽力写入缓存目录归属标记；已有标记时不覆盖。
+ * Best-effort marker creation; an existing marker is never overwritten.
+ *
+ * 目录不可写时不在这里报错：后续数据库落盘会给出真实错误，而数据库自身的
+ * meta 仍可在下次启动时证明归属。
+ * Write failures are left to the later database operation; database metadata
+ * can still prove ownership on the next start.
+ *
+ * @param dbPath 索引库路径 / Index database path.
+ */
+async function ensureCacheMarker(dbPath: string | undefined): Promise<void> {
+  if (!dbPath) {
+    return;
+  }
+  try {
+    await fs.writeFile(cacheMarkerPath(dbPath), CACHE_MARKER_CONTENT, {
+      encoding: 'utf8',
+      flag: 'wx',
+    });
+  } catch {
+    // EEXIST 表示已有标记；其他错误由后续数据库操作暴露。
+  }
+}
+
+/**
+ * 生成缓存冲突错误。
+ * Build a cache-conflict error that is safe to show to the user.
+ *
+ * @param dbPath 冲突的索引库路径 / Conflicting database path.
+ * @param detail 冲突原因 / Conflict reason.
+ * @returns 带处理建议的错误 / Error with recovery guidance.
+ */
+function cacheConflict(dbPath: string, detail: string): Error {
+  return new Error(
+    `Refusing to use cache database "${dbPath}": ${detail}. ` +
+      'Move the existing file away or configure a dedicated, empty codeatlas cacheDir.',
+  );
+}
+
+/**
+ * 检查缓存目录是否可安全使用。
+ * Check whether the cache directory can be used safely.
+ *
+ * 无归属标记且 `index.db` 不存在时，目录中不能已有 CodeAtlas 会写入的
+ * 同名文件（如 `scan-manifest.json`），否则可能覆盖无关文件。已有
+ * `index.db` 时先放行，由 SqliteStore 校验数据库 meta 后决定补标记还是拒绝。
+ * Without a marker and without index.db, no CodeAtlas target filenames may
+ * exist so unrelated files are never overwritten. When an existing index.db
+ * is present, ownership is verified by SqliteStore.
+ *
+ * @param dbPath 索引库路径 / Index database path.
+ * @returns 数据库文件是否已存在 / Whether the database file already exists.
+ * @throws 目录非空且无归属标记时 / When the directory is non-empty and unmarked.
+ */
+async function inspectCacheDirectory(dbPath: string): Promise<boolean> {
+  let existed = false;
+  let symbolicLink = false;
+  try {
+    const stat = await fs.lstat(dbPath);
+    symbolicLink = stat.isSymbolicLink();
+    existed = stat.isFile();
+  } catch {
+    existed = false;
+  }
+  if (symbolicLink) {
+    throw cacheConflict(dbPath, 'the cache database must not be a symbolic link');
+  }
+  if (await hasCacheMarker(dbPath)) {
+    return existed;
+  }
+  if (existed) {
+    return true;
+  }
+
+  let entries: string[];
+  try {
+    entries = await fs.readdir(path.dirname(dbPath));
+  } catch {
+    // 目录不可读或 cacheDir 本身是文件；后续打开会给出真实错误。
+    return false;
+  }
+  const conflicts = entries.filter((entry) => CACHE_FILE_NAMES.has(entry.toLowerCase()));
+  if (conflicts.length > 0) {
+    throw cacheConflict(
+      dbPath,
+      `the cache directory already contains ${conflicts.join(', ')} and has no CodeAtlas marker`,
+    );
+  }
+  await ensureCacheMarker(dbPath);
+  return false;
+}
+
+/**
+ * 删除数据库主文件与 journal/WAL/SHM 附属文件。
+ * Remove the main database file and its journal/WAL/SHM sidecars.
  */
 async function removeDatabaseFiles(dbPath: string): Promise<void> {
-  for (const suffix of ['', '-wal', '-shm']) {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
     await fs.rm(`${dbPath}${suffix}`, { force: true }).catch(() => undefined);
   }
 }
@@ -125,37 +276,78 @@ export class SqliteStore {
    * Open or create the index database, rebuilding an empty one on version mismatch.
    *
    * 优先使用 Node 内置 node:sqlite（磁盘库）；不可用时回退 sql.js。
-   * 版本不符时直接丢弃旧库，让下一次全量索引重建，避免易错的迁移代码。
+   * 版本不符时只重建确认属于 CodeAtlas 的旧库；无归属标记且 meta 不匹配的
+   * `index.db` 会被保留并报错，避免误删同名数据库。
    * Prefers Node's built-in node:sqlite; falls back to sql.js on older runtimes.
+   * Only owned databases are rebuilt; an unmarked, non-CodeAtlas index.db is kept.
    *
    * @param options WASM 路径、版本与可选的落盘路径 / WASM path, versions, optional file path.
    * @returns 已完成 schema 初始化的存储实例 / Store with an initialized schema.
-   * @throws 当可用的 SQLite 后端无法初始化时抛出 / If no backend can initialize.
+   * @throws 当可用后端无法初始化，或缓存目录/数据库归属冲突时 / On backend or ownership conflicts.
    */
   static async open(options: StoreOpenOptions): Promise<SqliteStore> {
+    let existed = false;
+    let skipNodeBackend = false;
     if (options.dbPath) {
       // node:sqlite 直接打开文件，目录必须已存在；sql.js 回退也会在 save 时创建。
       await fs.mkdir(path.dirname(options.dbPath), { recursive: true }).catch(() => undefined);
+      existed = await inspectCacheDirectory(options.dbPath);
+
+      // 无标记的旧库先用只读连接确认归属，避免 node:sqlite 打开无关库时
+      // 切换 WAL 或 checkpoint。探测不可用时跳过 node 后端，由 sql.js 只读判断。
+      if (existed && !(await hasCacheMarker(options.dbPath))) {
+        const owned = probeNodeSqliteOwnership(options.dbPath);
+        if (owned === false) {
+          throw cacheConflict(
+            options.dbPath,
+            'it is not a CodeAtlas index and the cache directory has no marker',
+          );
+        }
+        if (owned === true) {
+          await ensureCacheMarker(options.dbPath);
+        } else {
+          skipNodeBackend = true;
+        }
+      }
     }
 
-    const nodeBackend = createNodeSqliteBackend(options.dbPath);
+    const nodeBackend = skipNodeBackend ? undefined : createNodeSqliteBackend(options.dbPath);
     if (nodeBackend) {
       const store = new SqliteStore(nodeBackend, options.dbPath, options.schemaVersion, options.grammarVersion);
-      if (store.isCompatible() || !options.dbPath) {
-        // 兼容库或纯内存测试库：初始化仅做 CREATE IF NOT EXISTS。
-        return store.initialize();
+      if (!options.dbPath || !existed) {
+        // 新库或纯内存测试库：初始化仅做 CREATE IF NOT EXISTS。
+        const initialized = store.initialize();
+        await ensureCacheMarker(options.dbPath);
+        return initialized;
       }
-      // 版本不匹配：关闭、清理主库与 WAL/SHM，再建空库。
+      // 已有库必须先确认归属，连兼容库也不例外；否则可能写坏同名数据库。
+      if (!(await hasCacheMarker(options.dbPath)) && !store.hasOwnMetadata()) {
+        nodeBackend.close();
+        throw cacheConflict(
+          options.dbPath,
+          'it is not a CodeAtlas index and the cache directory has no marker',
+        );
+      }
+      await ensureCacheMarker(options.dbPath);
+      if (store.isCompatible()) {
+        const initialized = store.initialize();
+        return initialized;
+      }
+      // 版本不匹配：确认归属后清理主库与 journal/WAL/SHM，再建空库。
       nodeBackend.close();
       await removeDatabaseFiles(options.dbPath);
+      existed = false;
       const freshBackend = createNodeSqliteBackend(options.dbPath);
       if (freshBackend) {
-        return new SqliteStore(
+        const freshStore = new SqliteStore(
           freshBackend,
           options.dbPath,
           options.schemaVersion,
           options.grammarVersion,
-        ).initialize();
+        );
+        const initialized = freshStore.initialize();
+        await ensureCacheMarker(options.dbPath);
+        return initialized;
       }
       // FTS5 探测失败等极端情况：继续回退 sql.js。
     }
@@ -184,20 +376,37 @@ export class SqliteStore {
       options.schemaVersion,
       options.grammarVersion,
     );
-    if (loaded && !store.isCompatible()) {
-      db.close();
-      if (options.dbPath) {
-        await removeDatabaseFiles(options.dbPath);
+    if (existed && options.dbPath) {
+      // 已有库必须先确认归属；未加载成功（损坏/非 SQLite）也不例外。
+      if (!(await hasCacheMarker(options.dbPath)) && !store.hasOwnMetadata()) {
+        db.close();
+        throw cacheConflict(
+          options.dbPath,
+          'it is not a CodeAtlas index and the cache directory has no marker',
+        );
       }
+      await ensureCacheMarker(options.dbPath);
+      if (loaded && store.isCompatible()) {
+        const initialized = store.initialize();
+        return initialized;
+      }
+      // 版本不符或文件损坏：只清理确认归属的库。
+      db.close();
+      await removeDatabaseFiles(options.dbPath);
       const fresh = new SQL.Database();
-      return new SqliteStore(
+      const freshStore = new SqliteStore(
         new SqlJsBackend(fresh),
         options.dbPath,
         options.schemaVersion,
         options.grammarVersion,
-      ).initialize();
+      );
+      const initialized = freshStore.initialize();
+      await ensureCacheMarker(options.dbPath);
+      return initialized;
     }
-    return store.initialize();
+    const initialized = store.initialize();
+    await ensureCacheMarker(options.dbPath);
+    return initialized;
   }
 
   /** 是否需要重建 / Whether this database matches the current schema and grammar. */
@@ -210,6 +419,35 @@ export class SqliteStore {
       return (
         this.readMeta('schema_version') === String(this.schemaVersion) &&
         this.readMeta('grammar_version') === this.grammarVersion
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 数据库是否由 CodeAtlas 创建。
+   * Whether this database carries CodeAtlas ownership metadata.
+   *
+   * 旧版库没有 store_kind，但一定有 schema_version/grammar_version/created_at；
+   * 三者齐全才视为旧版 CodeAtlas 库，避免误删同名的其他数据库。
+   * Legacy stores lack store_kind but always have the three legacy keys.
+   *
+   * @returns 归属明确时为 true / True when ownership is clear.
+   */
+  private hasOwnMetadata(): boolean {
+    try {
+      const meta = this.queryAll("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'");
+      if (meta.length === 0) {
+        return false;
+      }
+      if (this.readMeta('store_kind') === STORE_KIND) {
+        return true;
+      }
+      return (
+        this.readMeta('schema_version') !== null &&
+        this.readMeta('grammar_version') !== null &&
+        this.readMeta('created_at') !== null
       );
     } catch {
       return false;
@@ -315,6 +553,7 @@ export class SqliteStore {
       END;
     `);
 
+    this.writeMeta('store_kind', STORE_KIND);
     this.writeMeta('schema_version', String(this.schemaVersion));
     this.writeMeta('grammar_version', this.grammarVersion);
     this.writeMeta('created_at', String(Date.now()));
@@ -1273,8 +1512,10 @@ export class SqliteStore {
    * Persist the database.
    *
    * node:sqlite 提交即落盘，只做 WAL checkpoint；sql.js 需要整库导出，
-   * 先写临时文件再 rename，避免崩溃留下半截数据库。
-   * node:sqlite only checkpoints WAL; sql.js exports the whole database atomically.
+   * 先写临时文件，再用 rename 覆盖旧库。rename 在 POSIX 与 Windows 上都
+   * 替换目标文件，崩溃时不会出现“旧库已删、新库未就位”的窗口。
+   * node:sqlite only checkpoints WAL; sql.js writes a temporary file and renames
+   * it over the old database so a crash never leaves the target missing.
    */
   async save(): Promise<void> {
     if (!this.dbPath) {
@@ -1291,9 +1532,13 @@ export class SqliteStore {
     }
     const temporary = `${this.dbPath}.tmp`;
     // export() 已经返回 Uint8Array；再 Buffer.from(data) 会复制整库，直接写入即可。
-    await fs.writeFile(temporary, data);
-    await fs.rm(this.dbPath, { force: true });
-    await fs.rename(temporary, this.dbPath);
+    try {
+      await fs.writeFile(temporary, data);
+      await fs.rename(temporary, this.dbPath);
+    } catch (error) {
+      await fs.rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   /**
