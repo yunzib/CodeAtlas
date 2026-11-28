@@ -143,6 +143,9 @@ const INCREMENTAL_SAVE_DELAY_MS = 2000;
  */
 const FULL_INDEX_SAVE_INTERVAL_MS = 60_000;
 
+/** 单文件解析+写库超过该阈值时写 Output / Log files slower than this threshold. */
+const SLOW_FILE_LOG_MS = 1000;
+
 /** 模块实现扩展名；C 文件不支持模块，不参与 / Module implementation extensions. */
 const MODULE_IMPLEMENTATION_PATTERN = /\.(cpp|cc|cxx|c\+\+)$/i;
 
@@ -2562,9 +2565,11 @@ export class IndexerService {
       if (parsePool) {
         const parses = await Promise.all(
           batch.map(async (item) => {
+            const startedAt = Date.now();
             try {
               return {
                 item,
+                startedAt,
                 parsed: await parsePool.parse({
                   path: item.file.path,
                   mtimeMs: item.file.mtimeMs,
@@ -2572,7 +2577,7 @@ export class IndexerService {
                 }),
               };
             } catch (error) {
-              return { item, error };
+              return { item, startedAt, error };
             }
           }),
         );
@@ -2616,6 +2621,12 @@ export class IndexerService {
               }`;
             }
           }
+          const elapsedMs = Date.now() - entry.startedAt;
+          if (elapsedMs >= SLOW_FILE_LOG_MS) {
+            this.options.onLog?.(
+              `slow file: ${entry.item.file.path} ${elapsedMs} ms (${entry.item.file.size} bytes)`,
+            );
+          }
           emitIndexing();
           await maybeFlush();
         }
@@ -2644,6 +2655,7 @@ export class IndexerService {
           return;
         }
         processed++;
+        const startedAt = Date.now();
         if (!('buffer' in read) || !read.buffer) {
           const message = read.error instanceof Error ? read.error.message : String(read.error);
           lastError = `${path.basename(read.item.file.path)}: ${message}`;
@@ -2661,6 +2673,12 @@ export class IndexerService {
               error instanceof Error ? error.message : String(error)
             }`;
           }
+        }
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs >= SLOW_FILE_LOG_MS) {
+          this.options.onLog?.(
+            `slow file: ${read.item.file.path} ${elapsedMs} ms (${read.item.file.size} bytes)`,
+          );
         }
         emitIndexing();
         await maybeFlush();
@@ -2725,16 +2743,58 @@ export class IndexerService {
       this.parseWorkers = 0;
     }
 
-    // 合并 FTS 段并落盘；全量索引完成后只做一次。
-    store.optimize();
+    // 收尾阶段单独上报，避免最后几个文件之后长时间没有状态反馈。
+    const finalizeStarted = Date.now();
+    this.emit(
+      {
+        phase: 'finalizing',
+        totalFiles: total,
+        processedFiles: processed,
+        indexedFiles: dbFiles,
+        symbols: dbSymbols,
+        message: stoppedEarly
+          ? 'Saving partial index…'
+          : 'Finalizing FTS merge and saving index…',
+      },
+      true,
+    );
+
+    // 有界合并 FTS 段；用户停止时不额外做维护，直接保存已有结果。
+    const ftsStarted = Date.now();
+    if (!stoppedEarly) {
+      store.optimize();
+    }
+    const ftsMs = Date.now() - ftsStarted;
+
+    // 落盘是 sql.js 模式下唯一必须整库导出的步骤，单独计时。
+    const saveStarted = Date.now();
     await this.flush().catch(() => undefined);
+    const saveMs = Date.now() - saveStarted;
+
+    const statsStarted = Date.now();
     const finalStats = store.stats();
+    const statsMs = Date.now() - statsStarted;
+    if (!stoppedEarly) {
+      this.options.onLog?.(
+        `finalize: ${Date.now() - finalizeStarted} ms (fts ${ftsMs} ms, ` +
+          `save ${saveMs} ms, stats ${statsMs} ms)`,
+      );
+    }
+
+    const totalMs = Date.now() - scanStarted;
     const saveNote = this.saveFailed ? '; cache directory is not writable, index kept in memory' : '';
     const scanNote = scanIncomplete ? '; scan incomplete, stale records kept' : '';
     const sourceLabel = origin === 'existing' ? 'existing file list' : `scan ${scanMs} ms`;
+    const resultNote = `${finalStats.files} files, ${finalStats.symbols} symbols`;
     const summary = stoppedEarly
-      ? `Full index stopped after ${processed}/${total} files (indexed ${indexed})`
-      : `Ready in ${Date.now() - scanStarted} ms (${sourceLabel}, indexed ${indexed})${lastError ? `; ${lastError}` : ''}${saveNote}${scanNote}`;
+      ? `Full index stopped after ${processed}/${total} files (indexed ${indexed}; ${resultNote})`
+      : `Ready in ${totalMs} ms (${sourceLabel}, indexed ${indexed}; ${resultNote})${lastError ? `; ${lastError}` : ''}${saveNote}${scanNote}`;
+    this.options.onLog?.(
+      `index ${stoppedEarly ? 'stopped' : 'finished'}: ${processed}/${total} processed, ` +
+        `${indexed} indexed, ${resultNote}, ${totalMs} ms` +
+        (lastError ? `; last error: ${lastError}` : '') +
+        (saveNote || scanNote ? `${saveNote}${scanNote}` : ''),
+    );
     this.emit(
       {
         phase: 'ready',

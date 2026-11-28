@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.39）
+## 当前状态（0.1.40）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -91,7 +91,7 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
    - 解析前经 `DialectResolver` 判断是否需要透明宏遮罩；索引主线程、解析 Worker、语法提示三条路径共用同一规则；
    - 写库始终由索引 Worker 顺序执行，SQLite 只有一个写者。
 5. 解析结果经 `writeExtraction()` 写文件、符号、include、module 与 FTS 表。
-6. 每 60 秒落盘一次，结束强制落盘并合并 FTS；全量索引结束释放解析池。
+6. 每 60 秒落盘一次；结束进入 `finalizing`：有界 FTS `merge`（256 页，不再全量 `optimize`）→ 强制落盘 → 统计，Output 记录 `finalize: fts/save/stats`。全量索引结束释放解析池，慢于 1 秒的单文件写 `slow file` 日志。
 
 模式边界：
 
@@ -366,3 +366,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.37 核心补全：局部/参数、`obj.`/`ptr->` 轻量成员、import 模块名、include 路径、关键字与可选片段、来源分组、有限模糊匹配；`listMembers`/`includeCompletion` Worker RPC；`codeatlas.completion.snippets` 默认 false；不做自动 import/include 编辑、clangd 去重与宏参数补全；新增 acceptance:stage8；不升 schema、测试基线 27/225。
 - 2026-11-28：0.1.38 安全加固：cacheDir 归属标记 + 只读探测、partial 扫描跳过缺失清理、sql.js 原子落盘、Worker 崩溃自动重启、源码注释 Markdown 降噪；新增 markdown/rpc/ownership 测试。
 - 2026-11-28：0.1.39 侧边栏与搜索性能：`Symbols` 改为当前文件按种类分页（100/页，`Load more`），`Modules` 独立保留 imports/exports 并分页；新增 `symbolKindCounts`/`symbolsByFilePage`/`fileRecord`/`moduleStructure`/`moduleExportsPage` RPC 与 `listModules` offset。符号搜索改为 Search/Enter 触发，状态显示耗时并拆分 RPC `queue/work`；文本搜索显示目录遍历与 scan/read/queue 耗时；Explorer 增加 `Search Symbols in Folder`。`requestTimed()` 只在诊断请求上启用；不升 schema；测试基线 29/246。
+- 2026-11-28：0.1.40 修复大索引收尾停顿：`Store.optimize()` 从 FTS5 全量 `optimize` 改为有界 `merge`（256 页）+ `PRAGMA optimize`；新增 `finalizing` 状态、`finalize: fts/save/stats` 与 `index finished` Output 日志、单文件 >1s `slow file` 日志；最终状态增加文件/符号数。全量 500k 符号基准：sql.js optimize 361 ms → 约 2 ms，node:sqlite 321 ms → 约 1 ms。不升 schema。

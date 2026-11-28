@@ -70,7 +70,10 @@ export class StatusBar implements vscode.Disposable {
    * @param status Worker 推送的状态快照 / Status snapshot pushed by the worker.
    */
   update(status: IndexStatus): void {
-    const running = status.phase === 'scanning' || status.phase === 'indexing';
+    const running =
+      status.phase === 'scanning' ||
+      status.phase === 'indexing' ||
+      status.phase === 'finalizing';
     const icon =
       running
         ? '$(sync~spin)'
@@ -87,13 +90,15 @@ export class StatusBar implements vscode.Disposable {
     }
 
     if (running) {
-      // 扫描阶段显示已发现文件数；索引进度显示 processed/total。
+      // 扫描阶段显示已发现文件数；索引阶段显示 processed/total；收尾阶段单独提示。
       const progress =
         status.phase === 'scanning'
           ? status.totalFiles > 0
             ? `Scanning ${status.totalFiles}`
             : 'Scanning'
-          : `${status.processedFiles}/${status.totalFiles}`;
+          : status.phase === 'finalizing'
+            ? 'Finalizing'
+            : `${status.processedFiles}/${status.totalFiles}`;
       if (progress !== this.lastProgressText) {
         this.progressItem.text = progress;
         this.lastProgressText = progress;

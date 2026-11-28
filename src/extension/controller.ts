@@ -444,7 +444,10 @@ export class IndexController implements vscode.Disposable {
    * Status-bar menu for scan/index modes; only Stop while a run is active.
    */
   async fullIndexMenu(): Promise<void> {
-    const running = this.status.phase === 'scanning' || this.status.phase === 'indexing';
+    const running =
+      this.status.phase === 'scanning' ||
+      this.status.phase === 'indexing' ||
+      this.status.phase === 'finalizing';
     type MenuAction = 'start' | 'scan' | 'existing' | 'current' | 'stop';
     const items: Array<{ label: string; description: string; action: MenuAction }> = running
       ? [

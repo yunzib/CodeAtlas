@@ -1666,17 +1666,20 @@ export class SqliteStore {
   }
 
   /**
-   * 合并 FTS 倒排索引并更新查询统计。
-   * Merge FTS segments and refresh query-planner statistics.
+   * 有界合并 FTS 段并更新查询统计。
+   * Bounded FTS segment merge plus query-planner statistics.
    *
-   * 全量索引结束后调用一次：FTS5 默认按批写入会留下大量小段，
-   * 合并后数据库体积和前缀查询延迟都会下降。增量索引期间不调用，
-   * 避免每次保存都付出重建代价。
-   * Called once after a full index; skipped for incremental saves.
+   * 不再使用全量 `optimize`：它要求一次重写整个倒排索引，在数万文件、
+   * 数百万符号的 SDK 上会在最后一个文件之后长时间阻塞 Worker，看起来像
+   * “卡在最后几个文件”。`merge` 只处理有限页，配合 FTS5 默认 automerge
+   * 已足够控制段数量；剩余整理留给后续全量索引。
+   * Full `optimize` rewrites the whole index and can look like a hang after the
+   * last file; bounded `merge` plus FTS5 automerge keeps maintenance predictable.
    */
   optimize(): void {
     try {
-      this.db.run("INSERT INTO symbols_fts(symbols_fts) VALUES ('optimize')");
+      // FTS5 的 merge 命令最多处理 N 页；256 页在 Worker 内是可接受的短停顿。
+      this.db.run("INSERT INTO symbols_fts(symbols_fts, rank) VALUES ('merge', 256)");
       this.db.run('PRAGMA optimize');
     } catch {
       // 优化失败不影响索引可用性；下次全量索引会再次尝试。

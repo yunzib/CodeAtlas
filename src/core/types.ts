@@ -340,7 +340,14 @@ export interface IndexConfig {
 }
 
 /** 索引阶段 / Indexing phases exposed to the status bar. */
-export type IndexPhase = 'idle' | 'scanning' | 'indexing' | 'ready' | 'error' | 'disabled';
+export type IndexPhase =
+  | 'idle'
+  | 'scanning'
+  | 'indexing'
+  | 'finalizing'
+  | 'ready'
+  | 'error'
+  | 'disabled';
 
 /**
  * 索引状态事件，由 Worker 推送给状态栏。

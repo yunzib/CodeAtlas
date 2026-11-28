@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "A build-free C/C++ code atlas for any tree: global search, jump, hover hints, completion, and diagnostics.",
-  "version": "0.1.39",
+  "version": "0.1.40",
   "publisher": "codeatlas",
   "icon": "media/icon.png",
   "license": "MIT",

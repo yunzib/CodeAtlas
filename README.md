@@ -5,7 +5,7 @@
 </div>
 
 <p align="center">
-<img alt="release" src="https://img.shields.io/badge/release-v0.1.39-brightgreen" />
+<img alt="release" src="https://img.shields.io/badge/release-v0.1.40-brightgreen" />
 <img alt="vscode" src="https://img.shields.io/badge/vscode-%5E1.96-blue" />
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue" />
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Remote-lightgrey" />
@@ -22,9 +22,9 @@ CodeAtlas C++ 把 C/C++ 代码库变成一张无需构建的全局地图：不�
 - 打开 C/C++ 文件时增量索引该文件；默认不再启动全量扫描。
 - 打开模块文件时按模块名自动补齐对端：`modules/x.cppm` ↔ `src/x.cpp`，即使文件名不同或不在同一目录。
 - 没有工作区目录时，从打开的文件向上查找 `.git/.hg/.svn/.vscode` 或 `modules/`+`src/` 布局推断项目根，模块对端同样可用。
-- 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。扫描阶段相邻计数显示 `Scanning 已发现文件数`，索引阶段显示 `已处理/总数`；Stop 在扫描阶段也生效，结束后计数自动隐藏。
+- 状态栏可启动/停止全量索引：点击状态栏图标，选择开始或停止。扫描阶段相邻计数显示 `Scanning 已发现文件数`，索引阶段显示 `已处理/总数`，最后收尾显示 `Finalizing`；Stop 在扫描阶段也生效，结束后计数自动隐藏。
 - 扫描与索引可分开控制：`Scan Only` 只更新文件清单，`Index Existing Files` 不扫描目录直接重索引，`Scan + Index Current File` 只处理当前文件。
-- 全量索引采用有界读取：无解析 Worker 池时批量预读最多 8 个文件 / 16 MB；有解析池时每个 Worker 同时读取一个文件。索引落盘间隔 60 秒，结束强制落盘。
+- 全量索引采用有界读取：无解析 Worker 池时批量预读最多 8 个文件 / 16 MB；有解析池时每个 Worker 同时读取一个文件。索引落盘间隔 60 秒，结束强制落盘；FTS 收尾使用有界 `merge`，不再全量重写倒排索引。完成后 Output 打印 `index finished`、文件/符号数、总耗时与 `fts/save/stats` 拆分，慢于 1 秒的单文件也会记录。
 - 全量索引可启用解析 Worker 池（`parseWorkersThread`，默认 1）：解析并行、SQLite 单写库；超过机器一半 CPU/内存会自动夹紧，结束后释放。
 - 索引 Worker 非预期退出时按 1/2/3 秒退避自动重启；60 秒内超过 3 次停止重试并提示重载窗口，避免崩溃循环。
 - Tree-sitter 语法级提取函数、类、结构体、枚举、宏、类型别名、变量与 C++20 Modules 信息。
@@ -472,6 +472,7 @@ media/        扩展图标 `icon.png` / `icon.svg` 与 Activity Bar 单色 `code
 - 索引 schema 10：提取语义或 `file_local` / `file_includes` 变更会触发一次重建；`Show Index Health` 可查看解析错误文件。
 - 存储优先 `node:sqlite`（Node 24 仍标记 experimental），旧 Node 自动回退 sql.js；node:sqlite 使用 WAL，缓存目录会出现 `index.db-wal`/`index.db-shm`，保存/关闭时 checkpoint。sql.js 落盘先写 `index.db.tmp`，再用 rename 原子替换旧库，不再先删除目标文件。
 - `parseWorkersThread` 只加速全量索引的解析阶段；SQLite 写库仍是单线程。每个解析 Worker 约 80–150 MB（大生成头文件更高），4 GB 内存建议保持默认 `1`。
+- 全量索引最后不再执行 FTS5 全量 `optimize`（O(索引大小)，大 SDK 上会长时间阻塞 Worker），改为有界 `merge` + `PRAGMA optimize`。sql.js 回退模式的最终整库 `export()`/写文件仍可能占用数秒，状态栏会显示 `Finalizing`，Output 会记录 `fts/save/stats` 耗时。
 - 关闭 `codeatlas.index.enabled` 会同时停止语法 Worker，语法提示不可用。Worker 崩溃会自动重启；60 秒内连续 4 次退出会停止重试并提示重载窗口。
 - 侧边栏当前文件视图按种类分页：首次只查计数，展开分类加载 100 条，`Load more` 继续；模块列表与模块 exports 同样每页 100 条。VS Code TreeView 没有滚动位置 API，因此是显式分页而不是滚动到底自动加载；已加载页缓存在扩展宿主内，切换文件/保存/索引完成时失效。
 - 索引默认存于工作区 `.vscode/cache/codeatlas/`，可用项目配置 `cacheDir` 改到其他目录；只接受目录，误填 `.db` 文件会回退默认目录。schema 升级后首次打开只重建带 `.codeatlas-cache` 标记的旧库；无标记且不是 CodeAtlas 库的 `index.db` 会保留并报错。
