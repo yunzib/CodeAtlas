@@ -12,6 +12,7 @@
 import * as vscode from 'vscode';
 import { SOURCE_GLOB } from './core/constants';
 import { containsLocation, isSameLocation, selectDefinitionCandidates } from './core/definitions';
+import type { SymbolKind } from './core/types';
 import { canonicalFileUri } from './core/uri';
 import { createProjectConfig } from './extension/config';
 import { registerSymbolContext } from './extension/contextView';
@@ -76,12 +77,27 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('codeatlas.findReferences', () => findReferences()),
     vscode.commands.registerCommand('codeatlas.openSearch', () => searchPanel.show()),
     vscode.commands.registerCommand(
+      'codeatlas.searchSymbolsInFolder',
+      (folderUri?: vscode.Uri) => searchPanel.show(folderUri),
+    ),
+    vscode.commands.registerCommand(
       'codeatlas.searchTextInFolder',
       (folderUri?: vscode.Uri) => textSearchPanel.show(folderUri),
     ),
     vscode.commands.registerCommand('codeatlas.createProjectConfig', () => createProjectConfig()),
     vscode.commands.registerCommand('codeatlas.fullIndexMenu', () => controller?.fullIndexMenu()),
     vscode.commands.registerCommand('codeatlas.refreshSymbols', () => symbolTree.refresh()),
+    vscode.commands.registerCommand(
+      'codeatlas.symbolTree.loadMoreSymbols',
+      (uriKey: string, kind: SymbolKind) => symbolTree.loadMoreSymbols(uriKey, kind),
+    ),
+    vscode.commands.registerCommand('codeatlas.symbolTree.loadMoreModules', () =>
+      symbolTree.loadMoreModules(),
+    ),
+    vscode.commands.registerCommand(
+      'codeatlas.symbolTree.loadMoreModuleExports',
+      (moduleName: string) => symbolTree.loadMoreModuleExports(moduleName),
+    ),
     vscode.commands.registerCommand('codeatlas.moveToRightSide', async () => {
       try {
         // 先聚焦视图，再调用 VS Code 的“移动视图”命令；用户在目标列表选择 Secondary Side Bar。
@@ -115,11 +131,6 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     ),
     vscode.window.registerTreeDataProvider('codeatlas.symbols', symbolTree),
-    controller.onDidChangeStatus((status) => {
-      if (status.phase === 'ready') {
-        symbolTree.refresh();
-      }
-    }),
   );
 
   registerProviders(context, controller);

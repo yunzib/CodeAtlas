@@ -431,6 +431,32 @@ export interface SearchPage {
   hasMore: boolean;
 }
 
+/** 单个文件的符号种类计数 / Symbol-kind count for one file. */
+export interface SymbolKindCount {
+  /** 符号种类 / Symbol kind. */
+  kind: SymbolKind;
+  /** 该种类的符号总数 / Total symbols of this kind. */
+  count: number;
+}
+
+/** 符号分页结果 / Paged symbol result. */
+export interface SymbolPage {
+  /** 当前页符号 / Symbols in this page. */
+  items: SymbolRecord[];
+  /** 是否还有下一页 / Whether another page is available. */
+  hasMore: boolean;
+}
+
+/** 模块结构摘要，不包含文件与导出明细 / Module structure summary without files or exports. */
+export interface ModuleStructure {
+  /** 模块名 / Module name. */
+  name: string;
+  /** 这些文件 import 的模块 / Modules imported by the module's files. */
+  imports: string[];
+  /** 导出符号总数 / Total exported symbols. */
+  exportCount: number;
+}
+
 /** 搜索面板的模块筛选项 / Module facet for the search panel. */
 export interface ModuleSummary {
   /** 模块名 / Module name. */

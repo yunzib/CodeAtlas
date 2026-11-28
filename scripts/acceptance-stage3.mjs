@@ -208,7 +208,7 @@ int selected(void) { return 0; }
   assert(definitions[0].line === 3, `unexpected first definition line: ${definitions[0].line}`);
   assert(definitions[1].conditionScore < 0, 'negative branch should rank lower');
 
-  // 模拟 Webview 输入即查询：连续请求，测量 Worker 往返。
+  // 模拟 Webview 连续 Search：测量 Worker 往返。
   const samples = [];
   for (let index = 0; index < 5; index++) {
     const started = process.hrtime.bigint();

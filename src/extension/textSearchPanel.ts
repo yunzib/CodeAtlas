@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import * as vscode from 'vscode';
-import { IndexWorkerClient } from '../core/rpc';
+import { IndexWorkerClient, type RpcTiming } from '../core/rpc';
 import {
   TEXT_SEARCH_MAX_QUERY_LENGTH,
   type TextSearchMatch,
@@ -166,9 +166,13 @@ export class TextSearchPanel implements vscode.Disposable {
     void this.panel?.webview.postMessage({
       type: 'progress',
       requestId: active.requestId,
+      phase: progress.phase === 'scanning' ? 'scanning' : 'searching',
+      directories: Number(progress.directories ?? 0),
+      filesFound: Number(progress.filesFound ?? 0),
       filesScanned: Number(progress.filesScanned ?? 0),
       matches: Number(progress.matches ?? 0),
       currentPath: String(progress.currentPath ?? ''),
+      elapsedMs: Number(progress.elapsedMs ?? 0),
     });
   }
 
@@ -313,13 +317,20 @@ export class TextSearchPanel implements vscode.Disposable {
       return;
     }
     if (!query.trim()) {
-      await this.postResults(requestId, {
-        items: [],
-        truncated: false,
-        cancelled: false,
-        filesScanned: 0,
-        filesSkipped: 0,
-      });
+      await this.postResults(
+        requestId,
+        {
+          items: [],
+          truncated: false,
+          cancelled: false,
+          filesScanned: 0,
+          filesSkipped: 0,
+          directoriesScanned: 0,
+          scanMs: 0,
+          searchMs: 0,
+        },
+        { queueMs: 0, workMs: 0, totalMs: 0 },
+      );
       return;
     }
 
@@ -333,7 +344,7 @@ export class TextSearchPanel implements vscode.Disposable {
 
     const config = readIndexConfig();
     try {
-      const result = await this.ensureClient().request<TextSearchResult>('textSearch', {
+      const measured = await this.ensureClient().requestTimed<TextSearchResult>('textSearch', {
         searchId,
         root,
         query,
@@ -346,7 +357,7 @@ export class TextSearchPanel implements vscode.Disposable {
         return;
       }
       this.active = undefined;
-      await this.postResults(requestId, result);
+      await this.postResults(requestId, measured.value, measured.timing);
     } catch (error) {
       if (this.active?.searchId !== searchId) {
         return;
@@ -362,7 +373,11 @@ export class TextSearchPanel implements vscode.Disposable {
   }
 
   /** 发送结果 / Send results to the webview. */
-  private async postResults(requestId: number, result: TextSearchResult): Promise<void> {
+  private async postResults(
+    requestId: number,
+    result: TextSearchResult,
+    timing: RpcTiming,
+  ): Promise<void> {
     await this.panel?.webview.postMessage({
       type: 'results',
       requestId,
@@ -371,6 +386,12 @@ export class TextSearchPanel implements vscode.Disposable {
       cancelled: result.cancelled,
       filesScanned: result.filesScanned,
       filesSkipped: result.filesSkipped,
+      directoriesScanned: result.directoriesScanned,
+      scanMs: result.scanMs,
+      searchMs: result.searchMs,
+      elapsedMs: timing.totalMs,
+      queueMs: timing.queueMs,
+      workerMs: timing.workMs,
     });
   }
 
@@ -575,6 +596,13 @@ function renderTextSearchHtml(webview: vscode.Webview, nonce: string): string {
     status.className = isError ? 'status error' : 'status';
   }
 
+  function formatMs(value) {
+    const ms = Number(value);
+    if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+    if (ms >= 1000) return (ms / 1000).toFixed(ms >= 10_000 ? 0 : 1) + ' s';
+    return (ms < 10 ? ms.toFixed(1) : String(Math.round(ms))) + ' ms';
+  }
+
   function setSearching(value) {
     searching = value;
     searchButton.disabled = value;
@@ -743,8 +771,19 @@ function renderTextSearchHtml(webview: vscode.Webview, nonce: string): string {
     }
     if (message.type === 'progress') {
       if (message.requestId !== latestRequest) return;
-      count.textContent = String(message.matches || 0);
-      setStatus('Scanning ' + Number(message.filesScanned || 0) + ' files · ' + Number(message.matches || 0) + ' matches');
+      const directories = Number(message.directories || 0);
+      const filesFound = Number(message.filesFound || 0);
+      const filesScanned = Number(message.filesScanned || 0);
+      const matches = Number(message.matches || 0);
+      const elapsed = formatMs(message.elapsedMs);
+      if (message.phase === 'scanning') {
+        count.textContent = '';
+        setStatus('Scanning ' + directories + ' dirs · ' + filesFound + ' files found · ' + elapsed);
+      } else {
+        count.textContent = String(matches);
+        setStatus('Scanned ' + directories + ' dirs · ' + filesFound + ' files · ' +
+          filesScanned + ' read · ' + matches + ' matches · ' + elapsed);
+      }
       return;
     }
     if (message.type === 'error') {
@@ -758,13 +797,21 @@ function renderTextSearchHtml(webview: vscode.Webview, nonce: string): string {
     items = Array.isArray(message.items) ? message.items : [];
     selected = items.length > 0 ? 0 : -1;
     setSearching(false);
+    const totalMs = Number(message.elapsedMs || 0);
+    const scanMs = Number(message.scanMs || 0);
+    const searchMs = Number(message.searchMs || 0);
+    const queueMs = Number(message.queueMs || 0);
+    const timing = totalMs > 0
+      ? ' · ' + formatMs(totalMs) + ' total (scan ' + formatMs(scanMs) +
+        ', read ' + formatMs(searchMs) + ', queue ' + formatMs(queueMs) + ')'
+      : '';
     if (message.cancelled) {
-      setStatus('Search cancelled.');
+      setStatus('Search cancelled' + timing);
     } else if (message.truncated) {
-      setStatus('Showing the first ' + items.length + ' matches; refine the keyword.');
+      setStatus('Showing the first ' + items.length + ' matches; refine the keyword' + timing);
     } else {
       setStatus(items.length + ' matches in ' + Number(message.filesScanned || 0) + ' files' +
-        (message.filesSkipped ? ' · ' + message.filesSkipped + ' skipped' : ''));
+        (message.filesSkipped ? ' · ' + message.filesSkipped + ' skipped' : '') + timing);
     }
     count.textContent = String(items.length);
     results.innerHTML = '';

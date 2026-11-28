@@ -50,10 +50,14 @@ import type {
   IncludeCompletionEntry,
   ModuleInfo,
   ModuleResolution,
+  ModuleStructure,
   ModuleSummary,
   SearchOptions,
   SearchPage,
   SourceLocation,
+  SymbolKind,
+  SymbolKindCount,
+  SymbolPage,
   SymbolRecord,
   WorkspaceDiagnosticsReport,
 } from './types';
@@ -571,10 +575,11 @@ export class IndexerService {
    * List indexed modules with file counts.
    *
    * @param limit 最大模块数 / Maximum number of modules.
+   * @param offset 偏移 / Offset.
    * @returns 模块摘要 / Module summaries.
    */
-  listModules(limit = 500): ModuleSummary[] {
-    return this.store?.listModules(limit) ?? [];
+  listModules(limit = 500, offset = 0): ModuleSummary[] {
+    return this.store?.listModules(limit, offset) ?? [];
   }
 
   /**
@@ -702,6 +707,39 @@ export class IndexerService {
    */
   getSymbolsByFile(uri: string, limit = 5000): SymbolRecord[] {
     return this.store?.getSymbolsByFile(uri, limit) ?? [];
+  }
+
+  /**
+   * 当前文件按种类聚合的符号数。
+   * Symbol counts grouped by kind for one file.
+   *
+   * @param uri 文件 URI / File URI.
+   * @returns 按种类计数 / Counts per kind.
+   */
+  getSymbolKindCounts(uri: string): SymbolKindCount[] {
+    return this.store?.getSymbolKindCounts(uri) ?? [];
+  }
+
+  /**
+   * 当前文件某一类符号的分页查询。
+   * Paged symbols of one kind for one file.
+   *
+   * @param uri 文件 URI / File URI.
+   * @param kind 符号种类 / Symbol kind.
+   * @param offset 偏移 / Offset.
+   * @param limit 本页数量 / Page size.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  getSymbolsByFilePage(
+    uri: string,
+    kind: SymbolKind,
+    offset = 0,
+    limit = 100,
+  ): SymbolPage {
+    return this.store?.getSymbolsByFilePage(uri, kind, offset, limit) ?? {
+      items: [],
+      hasMore: false,
+    };
   }
 
   /**
@@ -976,6 +1014,33 @@ export class IndexerService {
    */
   getModuleInfo(name: string): ModuleInfo {
     return this.store?.getModuleInfo(name) ?? { name, files: [], imports: [], exports: [] };
+  }
+
+  /**
+   * 读取模块结构摘要。
+   * Read a module structure summary.
+   *
+   * @param name 模块名 / Module name.
+   * @returns imports 与导出总数 / Imports and export count.
+   */
+  getModuleStructure(name: string): ModuleStructure {
+    return this.store?.getModuleStructure(name) ?? { name, imports: [], exportCount: 0 };
+  }
+
+  /**
+   * 分页读取模块导出符号。
+   * Read exported symbols of one module page by page.
+   *
+   * @param name 模块名 / Module name.
+   * @param offset 偏移 / Offset.
+   * @param limit 本页数量 / Page size.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  getModuleExportsPage(name: string, offset = 0, limit = 100): SymbolPage {
+    return this.store?.getModuleExportsPage(name, offset, limit) ?? {
+      items: [],
+      hasMore: false,
+    };
   }
 
   /**

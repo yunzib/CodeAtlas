@@ -15,7 +15,7 @@ import * as vscode from 'vscode';
 import { SOURCE_GLOB } from '../core/constants';
 import type { DiagnosticIssue, DiagnosticsRequest } from '../core/diagnostics/types';
 import type { IncomingCall, OutgoingCall } from '../core/calls';
-import { IndexWorkerClient } from '../core/rpc';
+import { IndexWorkerClient, type RpcTiming } from '../core/rpc';
 import { isSupportedSourceFile } from '../core/scanner';
 import { emptySyntaxSnapshot, SyntaxSnapshot } from '../core/syntax';
 import { canonicalFileUri } from '../core/uri';
@@ -30,11 +30,14 @@ import type {
   IncludeCompletionEntry,
   ModuleInfo,
   ModuleResolution,
+  ModuleStructure,
   ModuleSummary,
   SearchOptions,
   SearchPage,
   SourceLocation,
   SymbolKind,
+  SymbolKindCount,
+  SymbolPage,
   SymbolRecord,
   WorkspaceDiagnosticsReport,
 } from '../core/types';
@@ -80,6 +83,14 @@ export interface SearchPageRequest {
   currentUri?: vscode.Uri;
   /** 当前光标行 / Current cursor line. */
   currentLine?: number;
+}
+
+/** 带耗时拆解的搜索页 / Search page with timing breakdown. */
+export interface SearchPageMeasurement {
+  /** 当前页 / Current page. */
+  page: SearchPage;
+  /** Worker 排队与执行耗时 / Queue and execution timing. */
+  timing: RpcTiming;
 }
 
 /**
@@ -532,14 +543,30 @@ export class IndexController implements vscode.Disposable {
    * @returns 当前页与是否还有下一页 / Current page and whether more remain.
    */
   async searchPage(request: SearchPageRequest): Promise<SearchPage> {
+    return (await this.searchPageMeasured(request)).page;
+  }
+
+  /**
+   * 分页搜索并返回排队/执行耗时。
+   * Paged search with queue and execution timing.
+   *
+   * 搜索面板用耗时区分“Worker 正忙导致排队”与“SQL/FTS 本身慢”，避免在
+   * 没有数据时凭感觉调 FTS 查询。
+   * The panel uses timing to distinguish worker queueing from slow FTS/SQL.
+   *
+   * @param request 查询、过滤与分页参数 / Query, filters, and paging options.
+   * @returns 当前页与耗时拆解 / Current page and timing breakdown.
+   */
+  async searchPageMeasured(request: SearchPageRequest): Promise<SearchPageMeasurement> {
     const empty: SearchPage = { items: [], hasMore: false };
+    const emptyTiming: RpcTiming = { queueMs: 0, workMs: 0, totalMs: 0 };
     if (!this.client || request.query.trim().length === 0) {
-      return empty;
+      return { page: empty, timing: emptyTiming };
     }
     const max = maxCandidates();
     const offset = Math.max(0, Math.floor(request.offset ?? 0));
     if (offset >= max) {
-      return empty;
+      return { page: empty, timing: emptyTiming };
     }
     const limit = Math.max(1, Math.min(Math.floor(request.limit ?? 200), max - offset));
     const options: SearchOptions = {
@@ -559,8 +586,23 @@ export class IndexController implements vscode.Disposable {
         options.currentLine = request.currentLine;
       }
     }
-    const page = await this.client.request<SearchPage>('searchPage', options);
-    return offset + page.items.length >= max ? { items: page.items, hasMore: false } : page;
+    const measured = await this.client.requestTimed<SearchPage>('searchPage', options);
+    if (measured.timing.totalMs >= 500) {
+      this.output.appendLine(
+        `[CodeAtlas] slow search "${request.query.slice(0, 80)}" ` +
+          `total=${Math.round(measured.timing.totalMs)}ms ` +
+          `queue=${Math.round(measured.timing.queueMs)}ms ` +
+          `worker=${Math.round(measured.timing.workMs)}ms`,
+      );
+    }
+    const page = measured.value;
+    return {
+      page:
+        offset + page.items.length >= max
+          ? { items: page.items, hasMore: false }
+          : page,
+      timing: measured.timing,
+    };
   }
 
   /**
@@ -568,13 +610,14 @@ export class IndexController implements vscode.Disposable {
    * List indexed modules for the search panel filter.
    *
    * @param limit 最大模块数 / Maximum number of modules.
+   * @param offset 偏移 / Offset.
    * @returns 模块摘要 / Module summaries.
    */
-  async listModules(limit = 500): Promise<ModuleSummary[]> {
+  async listModules(limit = 500, offset = 0): Promise<ModuleSummary[]> {
     if (!this.client) {
       return [];
     }
-    return this.client.request<ModuleSummary[]>('listModules', { limit });
+    return this.client.request<ModuleSummary[]>('listModules', { limit, offset });
   }
 
   /**
@@ -845,6 +888,65 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
+   * 读取单个文件索引记录。
+   * Read one indexed file record.
+   *
+   * @param uri 文件 URI / File URI.
+   * @returns 记录；未索引或 Worker 未启动时为 undefined / Record, or undefined.
+   */
+  async getFileRecord(uri: vscode.Uri): Promise<FileRecord | undefined> {
+    if (!this.client) {
+      return undefined;
+    }
+    return this.client.request<FileRecord | undefined>('fileRecord', {
+      uri: canonicalFileUri(uri.fsPath),
+    });
+  }
+
+  /**
+   * 当前文件按种类聚合的符号数。
+   * Symbol counts grouped by kind for one file.
+   *
+   * @param uri 文件 URI / File URI.
+   * @returns 按种类计数；Worker 未启动时为空数组 / Counts, or [].
+   */
+  async getSymbolKindCounts(uri: vscode.Uri): Promise<SymbolKindCount[]> {
+    if (!this.client) {
+      return [];
+    }
+    return this.client.request<SymbolKindCount[]>('symbolKindCounts', {
+      uri: canonicalFileUri(uri.fsPath),
+    });
+  }
+
+  /**
+   * 当前文件某一类符号的分页查询。
+   * Paged symbols of one kind for one file.
+   *
+   * @param uri 文件 URI / File URI.
+   * @param kind 符号种类 / Symbol kind.
+   * @param offset 偏移 / Offset.
+   * @param limit 本页数量 / Page size.
+   * @returns 当前页；Worker 未启动时为空 / Page, or empty.
+   */
+  async getSymbolsByFilePage(
+    uri: vscode.Uri,
+    kind: SymbolKind,
+    offset = 0,
+    limit = 100,
+  ): Promise<SymbolPage> {
+    if (!this.client) {
+      return { items: [], hasMore: false };
+    }
+    return this.client.request<SymbolPage>('symbolsByFilePage', {
+      uri: canonicalFileUri(uri.fsPath),
+      kind,
+      offset,
+      limit,
+    });
+  }
+
+  /**
    * 查询模块导出符号。
    * Query exported symbols of modules.
    *
@@ -870,6 +972,40 @@ export class IndexController implements vscode.Disposable {
       return { name, files: [], imports: [], exports: [] };
     }
     return this.client.request<ModuleInfo>('moduleInfo', { name });
+  }
+
+  /**
+   * 读取模块结构摘要。
+   * Read a module structure summary.
+   *
+   * @param name 模块名 / Module name.
+   * @returns imports 与导出总数 / Imports and export count.
+   */
+  async getModuleStructure(name: string): Promise<ModuleStructure> {
+    if (!this.client) {
+      return { name, imports: [], exportCount: 0 };
+    }
+    return this.client.request<ModuleStructure>('moduleStructure', { name });
+  }
+
+  /**
+   * 分页读取模块导出符号。
+   * Read exported symbols of one module page by page.
+   *
+   * @param name 模块名 / Module name.
+   * @param offset 偏移 / Offset.
+   * @param limit 本页数量 / Page size.
+   * @returns 当前页 / Current page.
+   */
+  async getModuleExportsPage(
+    name: string,
+    offset = 0,
+    limit = 100,
+  ): Promise<SymbolPage> {
+    if (!this.client) {
+      return { items: [], hasMore: false };
+    }
+    return this.client.request<SymbolPage>('moduleExportsPage', { name, offset, limit });
   }
 
   /**

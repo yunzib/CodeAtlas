@@ -20,7 +20,13 @@ import {
   type DiagnosticIndexView,
 } from '../core/diagnostics/types';
 import { canonicalFileUri } from '../core/uri';
-import type { IndexerInitOptions, IndexConfig, IndexStatus, SearchOptions } from '../core/types';
+import type {
+  IndexerInitOptions,
+  IndexConfig,
+  IndexStatus,
+  SearchOptions,
+  SymbolKind,
+} from '../core/types';
 
 /** 诊断请求的最大文本长度；与扩展层 MAX_SYNTAX_LENGTH 保持一致 / Diagnostic text cap. */
 const MAX_DIAGNOSTIC_TEXT = 2 * 1024 * 1024;
@@ -79,8 +85,13 @@ const rpc = serveWorkerRpc({
 
   async listModules(params: unknown) {
     await ready;
-    const { limit } = (params ?? {}) as { limit?: number };
-    return service?.listModules(typeof limit === 'number' ? limit : 500) ?? [];
+    const { limit, offset } = (params ?? {}) as { limit?: number; offset?: number };
+    return (
+      service?.listModules(
+        typeof limit === 'number' ? limit : 500,
+        typeof offset === 'number' ? offset : 0,
+      ) ?? []
+    );
   },
 
   async definitions(params: unknown) {
@@ -164,6 +175,45 @@ const rpc = serveWorkerRpc({
     return service?.getSymbolsByFile(uri, limit) ?? [];
   },
 
+  async symbolKindCounts(params: unknown) {
+    await ready;
+    const { uri } = params as { uri?: unknown };
+    if (typeof uri !== 'string') {
+      return [];
+    }
+    return service?.getSymbolKindCounts(uri) ?? [];
+  },
+
+  async symbolsByFilePage(params: unknown) {
+    await ready;
+    const { uri, kind, offset, limit } = (params ?? {}) as {
+      uri?: unknown;
+      kind?: unknown;
+      offset?: unknown;
+      limit?: unknown;
+    };
+    if (typeof uri !== 'string' || typeof kind !== 'string') {
+      return { items: [], hasMore: false };
+    }
+    return (
+      service?.getSymbolsByFilePage(
+        uri,
+        kind as SymbolKind,
+        typeof offset === 'number' ? offset : 0,
+        typeof limit === 'number' ? limit : 100,
+      ) ?? { items: [], hasMore: false }
+    );
+  },
+
+  async fileRecord(params: unknown) {
+    await ready;
+    const { uri } = params as { uri?: unknown };
+    if (typeof uri !== 'string') {
+      return undefined;
+    }
+    return service?.getFileRecord(uri);
+  },
+
   async members(params: unknown) {
     await ready;
     const { scope, limit } = (params ?? {}) as { scope?: string; limit?: number };
@@ -209,6 +259,34 @@ const rpc = serveWorkerRpc({
     await ready;
     const { name } = params as { name: string };
     return service?.getModuleInfo(name) ?? { name, files: [], imports: [], exports: [] };
+  },
+
+  async moduleStructure(params: unknown) {
+    await ready;
+    const { name } = params as { name?: unknown };
+    if (typeof name !== 'string') {
+      return { name: '', imports: [], exportCount: 0 };
+    }
+    return service?.getModuleStructure(name) ?? { name, imports: [], exportCount: 0 };
+  },
+
+  async moduleExportsPage(params: unknown) {
+    await ready;
+    const { name, offset, limit } = (params ?? {}) as {
+      name?: unknown;
+      offset?: unknown;
+      limit?: unknown;
+    };
+    if (typeof name !== 'string') {
+      return { items: [], hasMore: false };
+    }
+    return (
+      service?.getModuleExportsPage(
+        name,
+        typeof offset === 'number' ? offset : 0,
+        typeof limit === 'number' ? limit : 100,
+      ) ?? { items: [], hasMore: false }
+    );
   },
 
   async resolveInclude(params: unknown) {

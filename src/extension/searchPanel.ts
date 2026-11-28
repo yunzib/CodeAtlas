@@ -1,10 +1,10 @@
 /**
- * @file Webview 全局搜索：输入即查询、过滤、分组与分页。
- * Webview global search with instant queries, filters, grouping, and paging.
+ * @file Webview 全局搜索：显式查询、过滤、分组与分页。
+ * Webview global search with explicit queries, filters, grouping, and paging.
  *
  * 职责 / Responsibilities:
  * - 创建/复用一个 Webview 面板，承载搜索输入、过滤与结果列表。
- * - 把输入防抖后发给 IndexController，由 Worker 做 FTS5 粗筛、过滤与分页。
+ * - 用户按 Search/Enter 才发给 IndexController，由 Worker 做 FTS5 粗筛、过滤与分页。
  * - 在 Webview 内做展示层分组/高亮与键盘导航，避免主线程重复渲染。
  *
  * 边界 / Boundaries:
@@ -76,6 +76,16 @@ export class SearchPanel implements vscode.Disposable {
    * 用户刚才所在的文件与行号，否则“当前文件优先”会时有时无。
    */
   private editorContext: { uri: vscode.Uri; line: number } | undefined;
+  /**
+   * 从资源管理器右键带入的目录过滤。
+   * Folder path filter supplied by the Explorer context menu.
+   *
+   * `undefined` 表示没有新的目录请求；空串表示工作区根（清除过滤）。
+   * `undefined` means no new folder request; "" means workspace root (clear filter).
+   */
+  private folderRequest: string | undefined;
+  /** Webview 是否已完成首轮脚本初始化 / Whether the webview finished its first script run. */
+  private webviewReady = false;
 
   /**
    * 创建搜索面板控制器。
@@ -96,12 +106,21 @@ export class SearchPanel implements vscode.Disposable {
     );
   }
 
-  /** 打开或聚焦搜索面板 / Open or focus the search panel. */
-  show(): void {
+  /**
+   * 打开或聚焦搜索面板。
+   * Open or focus the search panel.
+   *
+   * @param folderUri 资源管理器右键的目录；命令面板打开时省略 / Folder from Explorer; omitted from the palette.
+   */
+  show(folderUri?: vscode.Uri): void {
+    if (folderUri) {
+      this.folderRequest = folderPrefix(folderUri);
+    }
     this.updateEditorContext(vscode.window.activeTextEditor);
     if (this.panel) {
       this.panel.reveal(vscode.ViewColumn.Beside);
       void this.sendFacets();
+      void this.sendFolderRequest();
       return;
     }
 
@@ -116,12 +135,14 @@ export class SearchPanel implements vscode.Disposable {
       },
     );
     this.panel = panel;
+    this.webviewReady = false;
 
     const nonce = randomBytes(16).toString('base64');
     panel.webview.html = renderSearchHtml(panel.webview, nonce);
     panel.onDidDispose(
       () => {
         this.panel = undefined;
+        this.webviewReady = false;
       },
       null,
       this.disposables,
@@ -140,6 +161,8 @@ export class SearchPanel implements vscode.Disposable {
   dispose(): void {
     this.panel?.dispose();
     this.panel = undefined;
+    this.webviewReady = false;
+    this.folderRequest = undefined;
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
@@ -155,6 +178,15 @@ export class SearchPanel implements vscode.Disposable {
       uri: editor.document.uri,
       line: editor.selection.active.line,
     };
+  }
+
+  /** 把目录过滤请求发给 Webview / Send the folder-filter request to the webview. */
+  private async sendFolderRequest(): Promise<void> {
+    if (!this.panel || !this.webviewReady || this.folderRequest === undefined) {
+      return;
+    }
+    await this.panel.webview.postMessage({ type: 'folder', path: this.folderRequest });
+    this.folderRequest = undefined;
   }
 
   /** 把模块列表发给 Webview / Send module facets to the webview. */
@@ -188,7 +220,9 @@ export class SearchPanel implements vscode.Disposable {
     };
 
     if (data.type === 'ready') {
+      this.webviewReady = true;
       await this.sendFacets();
+      await this.sendFolderRequest();
       return;
     }
 
@@ -211,6 +245,9 @@ export class SearchPanel implements vscode.Disposable {
           hasMore: false,
           offset: 0,
           append: false,
+          elapsedMs: 0,
+          queueMs: 0,
+          workerMs: 0,
         });
         return;
       }
@@ -228,15 +265,18 @@ export class SearchPanel implements vscode.Disposable {
         currentLine: useContext ? this.editorContext?.line : undefined,
       };
       try {
-        const page = await this.controller.searchPage(request);
+        const measured = await this.controller.searchPageMeasured(request);
         await this.panel?.webview.postMessage({
           type: 'results',
           requestId,
           query,
-          results: page.items.map(toDto),
-          hasMore: page.hasMore,
+          results: measured.page.items.map(toDto),
+          hasMore: measured.page.hasMore,
           offset,
           append: offset > 0,
+          elapsedMs: measured.timing.totalMs,
+          queueMs: measured.timing.queueMs,
+          workerMs: measured.timing.workMs,
         });
       } catch (error) {
         await this.panel?.webview.postMessage({
@@ -268,6 +308,22 @@ export class SearchPanel implements vscode.Disposable {
       }
     }
   }
+}
+
+/**
+ * 把资源管理器目录转换为搜索路径前缀。
+ * Convert an Explorer folder to a search path prefix.
+ *
+ * 工作区根返回空串（不限制路径）；工作区外的目录保留绝对路径，Store 支持
+ * 绝对前缀比较。
+ * Workspace root yields ""; outside folders keep their absolute path.
+ *
+ * @param uri 目录 URI / Folder URI.
+ * @returns `/` 分隔的路径前缀 / Slash-separated path prefix.
+ */
+function folderPrefix(uri: vscode.Uri): string {
+  const relative = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
+  return relative === '.' ? '' : relative;
 }
 
 /** 解析并收紧 Webview 过滤条件 / Validate and clamp webview filters. */
@@ -375,6 +431,17 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     outline: none;
   }
   .search-bar input:focus { border-color: var(--vscode-focusBorder); }
+  .search-bar button {
+    padding: 6px 14px;
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+    border: 0;
+    border-radius: 3px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .search-bar button:hover { background: var(--vscode-button-hoverBackground); }
+  .search-bar button:disabled { opacity: .55; cursor: default; }
   .count { font-size: 12px; opacity: .7; min-width: 36px; text-align: right; }
   .filters {
     display: flex;
@@ -397,10 +464,11 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
   .filters input[type="text"] { width: 180px; }
   .filters label { display: inline-flex; gap: 4px; align-items: center; opacity: .85; }
   .filters .spacer { flex: 1; }
-  .status { display: none; padding: 8px 12px; font-size: 12px; }
+  .status { display: block; padding: 7px 12px; font-size: 12px; opacity: .75; }
+  .status:empty { display: none; }
   .status.error {
-    display: block;
     color: var(--vscode-errorForeground);
+    opacity: 1;
     background: var(--vscode-inputValidation-errorBackground, transparent);
   }
   .group { margin-top: 2px; }
@@ -464,7 +532,8 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
 </head>
 <body>
   <div class="search-bar">
-    <input id="query" type="text" placeholder="Search C/C++ symbols (Ctrl/Cmd+Enter to open aside)" autofocus />
+    <input id="query" type="text" placeholder="Search C/C++ symbols (Enter to search)" autofocus />
+    <button id="search" type="button">Search</button>
     <span id="count" class="count"></span>
   </div>
   <div class="filters">
@@ -484,7 +553,7 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
   <div id="status" class="status"></div>
   <div id="results"></div>
   <div id="footer" class="footer"></div>
-  <div class="hint"><kbd>↑</kbd>/<kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 跳转 · <kbd>Ctrl/Cmd+Click</kbd> 侧开</div>
+  <div class="hint"><kbd>↑</kbd>/<kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 搜索/跳转 · <kbd>Ctrl/Cmd+Click</kbd> 侧开</div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const KIND_LABELS = ${kindLabels};
@@ -496,11 +565,13 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
   const preferFile = document.getElementById('prefer-file');
   const preferScope = document.getElementById('prefer-scope');
   const groupSelect = document.getElementById('group');
+  const searchButton = document.getElementById('search');
   const status = document.getElementById('status');
   const results = document.getElementById('results');
   const footer = document.getElementById('footer');
   let latestRequest = 0;
-  let debounceTimer = 0;
+  let lastSearchKey = '';
+  let searching = false;
   let items = [];
   let visibleItems = [];
   let selected = -1;
@@ -544,6 +615,37 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     if (kindSelect.value !== '*') filters.kind = kindSelect.value;
     if (moduleSelect.value !== '*') filters.module = moduleSelect.value;
     return filters;
+  }
+
+  function currentSearchKey() {
+    return input.value.trim() + '\\n' + JSON.stringify(currentFilters());
+  }
+
+  function formatMs(value) {
+    const ms = Number(value);
+    if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+    return (ms < 10 ? ms.toFixed(1) : String(Math.round(ms))) + ' ms';
+  }
+
+  function setStatus(text, isError) {
+    status.textContent = text || '';
+    status.className = isError ? 'status error' : 'status';
+  }
+
+  function setSearching(value) {
+    searching = value;
+    searchButton.disabled = value;
+    searchButton.textContent = value ? 'Searching…' : 'Search';
+    input.setAttribute('aria-busy', value ? 'true' : 'false');
+  }
+
+  function markDirty() {
+    if (searching) {
+      // 让旧请求的响应失效；Worker 仍会跑完，但不会覆盖当前输入。
+      latestRequest += 1;
+      setSearching(false);
+    }
+    setStatus(input.value.trim() ? 'Query changed — press Search or Enter.' : 'Type to search indexed symbols.');
   }
 
   function groupKey(item) {
@@ -642,25 +744,32 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
   }
 
   function searchNow() {
-    clearTimeout(debounceTimer);
-    const requestId = ++latestRequest;
-    items = [];
-    visibleItems = [];
-    selected = -1;
-    hasMore = false;
-    postSearch(requestId, 0);
-  }
-
-  function scheduleSearch() {
-    const requestId = ++latestRequest;
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
+    if (searching && currentSearchKey() === lastSearchKey) {
+      return;
+    }
+    const query = input.value.trim();
+    if (!query) {
+      latestRequest += 1;
       items = [];
       visibleItems = [];
       selected = -1;
       hasMore = false;
-      postSearch(requestId, 0);
-    }, 120);
+      setSearching(false);
+      setStatus('Type to search indexed symbols.');
+      render();
+      return;
+    }
+    const requestId = ++latestRequest;
+    lastSearchKey = currentSearchKey();
+    items = [];
+    visibleItems = [];
+    selected = -1;
+    hasMore = false;
+    setStatus('Searching…');
+    setSearching(true);
+    results.innerHTML = '';
+    footer.innerHTML = '';
+    postSearch(requestId, 0);
   }
 
   function appendResults(message) {
@@ -702,12 +811,13 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
     }
   }
 
-  input.addEventListener('input', scheduleSearch);
-  pathInput.addEventListener('input', scheduleSearch);
-  kindSelect.addEventListener('change', searchNow);
-  moduleSelect.addEventListener('change', searchNow);
-  preferFile.addEventListener('change', searchNow);
-  preferScope.addEventListener('change', searchNow);
+  input.addEventListener('input', markDirty);
+  pathInput.addEventListener('input', markDirty);
+  kindSelect.addEventListener('change', markDirty);
+  moduleSelect.addEventListener('change', markDirty);
+  preferFile.addEventListener('change', markDirty);
+  preferScope.addEventListener('change', markDirty);
+  searchButton.addEventListener('click', searchNow);
   groupSelect.addEventListener('change', () => {
     selected = visibleItems.length > 0 ? 0 : -1;
     render();
@@ -724,7 +834,11 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
       render();
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      open(selected, event.ctrlKey || event.metaKey);
+      if (currentSearchKey() === lastSearchKey && visibleItems.length > 0) {
+        open(selected, event.ctrlKey || event.metaKey);
+      } else {
+        searchNow();
+      }
     }
   });
 
@@ -737,6 +851,7 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
   footer.addEventListener('click', (event) => {
     if (!event.target.closest('#load-more')) return;
     const requestId = ++latestRequest;
+    setStatus('Loading more…');
     postSearch(requestId, items.length);
   });
 
@@ -758,20 +873,39 @@ function renderSearchHtml(webview: vscode.Webview, nonce: string): string {
       if (message && message.type === 'facets') applyFacets(message.modules);
       return;
     }
+    if (message.type === 'folder') {
+      pathInput.value = typeof message.path === 'string' ? message.path : '';
+      markDirty();
+      input.focus();
+      setStatus(pathInput.value
+        ? 'Folder filter: ' + pathInput.value + '. Type a query and press Search.'
+        : 'Type a query and press Search.');
+      return;
+    }
     if (message.type === 'error') {
       if (message.requestId !== latestRequest) return;
-      status.textContent = message.message || 'Search failed';
-      status.className = 'status error';
+      setSearching(false);
+      setStatus(message.message || 'Search failed', true);
       return;
     }
     if (message.type !== 'results') return;
     if (message.requestId !== latestRequest) return;
-    status.textContent = '';
-    status.className = 'status';
+    setSearching(false);
     mergeResultModules(message.results);
     appendResults(message);
+    const totalMs = Number(message.elapsedMs || 0);
+    const queueMs = Number(message.queueMs || 0);
+    const workerMs = Number(message.workerMs || 0);
+    const timing = totalMs > 0
+      ? ' · ' + formatMs(totalMs) + ' total (queue ' + formatMs(queueMs) + ', worker ' + formatMs(workerMs) + ')'
+      : '';
+    const countText = items.length === 0
+      ? 'No symbols'
+      : String(items.length) + (hasMore ? '+' : '') + ' result' + (items.length === 1 ? '' : 's');
+    setStatus(countText + timing);
   });
 
+  setStatus('Type a query, then press Search or Enter.');
   vscode.postMessage({ type: 'ready' });
   render();
 </script>

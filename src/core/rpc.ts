@@ -24,6 +24,16 @@ export interface RpcRequest {
   id: number;
   method: string;
   params?: unknown;
+  /**
+   * 是否请求 Worker 回传执行耗时。
+   * Whether the worker should return execution timing.
+   *
+   * 高频语法请求不开启，避免每条响应多带一个对象。
+   * High-frequency syntax requests leave this off to keep responses small.
+   */
+  timed?: boolean;
+  /** 发送时刻（epoch ms），由主线程填写 / Send timestamp filled by the host. */
+  sentAt?: number;
 }
 
 /**
@@ -38,6 +48,33 @@ export interface RpcResponse {
   id: number;
   result?: unknown;
   error?: { message: string; stack?: string };
+  /** 仅在 `timed` 请求上返回 / Present only for timed requests. */
+  timing?: { queueMs: number; workMs: number };
+}
+
+/**
+ * 请求耗时拆解。
+ * Request timing breakdown.
+ *
+ * `queueMs` 是主线程发送到 Worker 开始执行之间的等待，`workMs` 是
+ * handler 本身（含 SQL/扫描）的耗时；两者都高时才是真的查询慢。
+ * `queueMs` is host-to-handler wait; `workMs` is handler time including SQL.
+ */
+export interface RpcTiming {
+  /** Worker 事件循环排队时间 / Time waiting in the worker event loop. */
+  queueMs: number;
+  /** Handler 执行时间 / Handler execution time. */
+  workMs: number;
+  /** 主线程观察到的总往返时间 / Total round-trip observed by the host. */
+  totalMs: number;
+}
+
+/** 带耗时的 RPC 结果 / RPC result with timing. */
+export interface RpcResult<T> {
+  /** Worker 返回的业务结果 / Handler result. */
+  value: T;
+  /** 耗时拆解 / Timing breakdown. */
+  timing: RpcTiming;
 }
 
 /**
@@ -65,7 +102,11 @@ export class IndexWorkerClient {
   private readonly worker: Worker;
   private readonly pending = new Map<
     number,
-    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      sentAt: number;
+    }
   >();
   private readonly eventListeners = new Set<(event: string, data: unknown) => void>();
   private readonly exitListeners = new Set<(code: number) => void>();
@@ -91,7 +132,13 @@ export class IndexWorkerClient {
         if (message.error) {
           pending.reject(new Error(message.error.message));
         } else {
-          pending.resolve(message.result);
+          const totalMs = Math.max(0, Date.now() - pending.sentAt);
+          const queueMs = Math.max(0, Number(message.timing?.queueMs ?? 0));
+          const workMs = Math.max(0, Number(message.timing?.workMs ?? 0));
+          pending.resolve({
+            value: message.result,
+            timing: { queueMs, workMs, totalMs },
+          });
         }
       } else if (message.kind === 'event') {
         for (const listener of this.eventListeners) {
@@ -124,14 +171,51 @@ export class IndexWorkerClient {
    * @returns Worker 返回的结果 / The handler result.
    * @throws 当 Worker 返回错误、崩溃或客户端已释放时 reject / On worker error or disposal.
    */
-  request<T>(method: string, params?: unknown): Promise<T> {
+  async request<T>(method: string, params?: unknown): Promise<T> {
+    return (await this.sendRequest<T>(method, params, false)).value;
+  }
+
+  /**
+   * 发送请求并返回 Worker 侧排队/执行耗时。
+   * Send a request and return queue/execution timing from the worker.
+   *
+   * 只有搜索、文本搜索这类需要诊断长尾的操作使用；普通请求仍走 `request()`。
+   * Used by search operations that need latency diagnosis; normal calls use `request()`.
+   *
+   * @param method Worker 端注册的方法名 / Handler name registered in the worker.
+   * @param params 可结构化克隆的参数 / Structured-cloneable parameters.
+   * @returns 结果与耗时拆解 / Result and timing breakdown.
+   * @throws 当 Worker 返回错误、崩溃或客户端已释放时 reject / On worker error or disposal.
+   */
+  requestTimed<T>(method: string, params?: unknown): Promise<RpcResult<T>> {
+    return this.sendRequest<T>(method, params, true);
+  }
+
+  /** 发送请求并选择是否让 Worker 计时 / Send a request with optional worker timing. */
+  private sendRequest<T>(
+    method: string,
+    params: unknown,
+    timed: boolean,
+  ): Promise<RpcResult<T>> {
     if (this.disposed) {
       return Promise.reject(new Error('Index worker is disposed'));
     }
     const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
-      const message: RpcRequest = { kind: 'request', id, method, params };
+    const sentAt = Date.now();
+    return new Promise<RpcResult<T>>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        sentAt,
+      });
+      const message: RpcRequest = {
+        kind: 'request',
+        id,
+        method,
+        params,
+        timed,
+        sentAt,
+      };
       this.worker.postMessage(message);
     });
   }
@@ -223,6 +307,7 @@ export function serveWorkerRpc(handlers: RpcHandlers): WorkerRpcServer {
       return;
     }
     void (async () => {
+      const receivedAt = Date.now();
       try {
         const handler = handlers[message.method];
         if (!handler) {
@@ -230,6 +315,12 @@ export function serveWorkerRpc(handlers: RpcHandlers): WorkerRpcServer {
         }
         const result = await handler(message.params);
         const response: RpcResponse = { kind: 'response', id: message.id, result };
+        if (message.timed) {
+          response.timing = {
+            queueMs: Math.max(0, receivedAt - Number(message.sentAt ?? receivedAt)),
+            workMs: Math.max(0, Date.now() - receivedAt),
+          };
+        }
         port.postMessage(response);
       } catch (error) {
         const response: RpcResponse = {
@@ -240,6 +331,12 @@ export function serveWorkerRpc(handlers: RpcHandlers): WorkerRpcServer {
             stack: error instanceof Error ? error.stack : undefined,
           },
         };
+        if (message.timed) {
+          response.timing = {
+            queueMs: Math.max(0, receivedAt - Number(message.sentAt ?? receivedAt)),
+            workMs: Math.max(0, Date.now() - receivedAt),
+          };
+        }
         port.postMessage(response);
       }
     })();

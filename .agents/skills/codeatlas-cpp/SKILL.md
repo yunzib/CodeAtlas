@@ -11,18 +11,20 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.37）
+## 当前状态（0.1.39）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
+- 扫描白名单：`.c/.cc/.cpp/.cxx/.c++`、`.h/.hh/.hpp/.hxx/.h++`、`.ipp/.inl/.tcc/.tpp`、`.ixx/.cppm/.ccm/.cxxm/.mpp`、`.dts/.dtsi`；不含 `.s/.S` 汇编与二进制/镜像/压缩包。默认排除 `.git/.svn/.hg` 任意层级、`node_modules/build/out/dist/cmake-build-*/bazel-*/.cache/.vscode/.vs/.idea`。`Scan + Index`/`Scan Only` 应用 `exclude`，单文件与增量索引只检查扩展名；完整规则见 README 2.2.1。
 - 全量索引：扫描 → 增量判定（mtime/size）→ 批量解析/写库；默认启用解析 Worker 池 `parseWorkersThread=1`。
 - 索引 Worker 非预期退出：按 1/2/3 秒退避自动重启；60 秒内超过 3 次停止并提示重载窗口。
 - 扫描清单：`scan-manifest.json` 缓存在索引目录，供“仅索引已有文件”跳过目录遍历。
 - 存储：schema 10；优先 `node:sqlite`（磁盘库/WAL），不可用时回退 sql.js；FTS5 搜索。新库不建 `idx_symbols_qualified`（无查询使用）；老库保留该索引，不 DROP、不迁移。
 - 导航：精确同名定义跳转、`#include` / `import` / `module` 跳转、模块对端、file-local、include 亲和度、局部变量优先、成员类型收窄、同子树亲和；Shift+F12 按需引用（调用与取地址）。
 - 标准库：`include` 条目可用 `{ path, scan:false }` 只解析不扫描；F12 索引未命中时走 include/import 闭包兜底（默认 2 层，模块 import +1）；`modules` 映射 `std`/`std.compat` 到工具链模块源。
-- 搜索：Webview 支持种类/模块/目录过滤（SQL 内完成）、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关；Ctrl/Cmd+T 传活动编辑器上下文；引用 includer 按路径稳定排序；侧边栏补上 dts 种类。
-- 目录文本搜索：`CodeAtlas: Search Text in Folder` 使用独立 `textSearchWorker`，按字面量扫描 C/C++/DTS 内容，支持大小写/整词、上下文、取消与结果跳转；不读 SQLite，索引关闭时可用。
+- 搜索：Webview 支持种类/模块/目录过滤（SQL 内完成）、按种类/模块/目录分组、每页 200 条 Load More、当前文件/当前作用域优先开关；Ctrl/Cmd+T 传活动编辑器上下文；引用 includer 按路径稳定排序。输入/过滤变化不自动查询，Search 或 Enter 才发请求；状态显示总耗时并拆分 `queue`/`worker`，慢查询写 Output。Explorer 右键文件夹可 `CodeAtlas: Search Symbols in Folder` 带入路径过滤。
+- 侧边栏：`Symbols` 只显示当前文件，按种类分组；先查 `GROUP BY kind` 计数，展开分类每页 100 条，`Load more` 继续；`Modules` 保留 imports/exports 并分页；不再 `listFiles()` 拉全工作区文件表。
+- 目录文本搜索：`CodeAtlas: Search Text in Folder` 使用独立 `textSearchWorker`，按字面量扫描 C/C++/DTS 内容，支持大小写/整词、上下文、取消与结果跳转；不读 SQLite，索引关闭时可用；扫描阶段显示目录/文件发现进度，完成后显示 scan/read/queue 耗时。
 - 语法：诊断、悬停（完整声明/文档注释/宏声明）、Signature Help、补全、语义高亮、折叠、大纲；C++20 Modules 与 C++26 contract/reflection/splice。
 - 提示：`syntax.calls` 提供调用点/实参范围；Signature Help 最多 3 个索引候选，未闭合调用由文本扫描兜底；include/import Hover 只读解析路径与索引状态；`codeatlas.syntax.semanticHighlighting` 可关闭语义高亮。
 - 补全：当前文档局部变量/参数、`obj.`/`ptr->` 轻量成员、`import` 模块名、include 路径、关键字与可选片段、模块导出与全局符号；按来源分组并用有限模糊匹配；`codeatlas.completion.snippets` 默认关闭。
@@ -30,7 +32,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 - 方言：自动识别 Linux 内核 / U-Boot 源码树，解析前把透明宏按等长遮掉；其他 C/C++ 不经过遮罩。
 - 配置：`include`/`includePaths`（工作区外 include 根，字符串默认扫描，`{path,scan:false}` 只解析）、`modules`（模块名→模块源）、`resolveDepth`（F12 兜底深度）、`exclude`（工作区内剪枝）、`defines`、`cacheDir`、`parseWorkersThread`、`dialect`/`transparentMacros`/`arch`、`diagnostics.*`、`syntax.semanticHighlighting`、`completion.snippets`。
 - 远程：Samba 映射盘、UNC、Remote-SSH/WSL/Dev Containers（`extensionKind: workspace`）。
-- 测试基线：27 个测试文件、225 个测试；`acceptance:stage1..8` 全绿。
+- 测试基线：29 个测试文件、246 个测试；`acceptance:stage1..8` 全绿。
 - 打包：`dist/pack/codeatlas-cpp-<version>.vsix`，每次只保留最新。
 
 ## 仓库与命令
@@ -60,7 +62,7 @@ npm run acceptance:stage4  # 模块导出/import 图与 C++26
 npm run acceptance:stage5  # 诊断规则、开关/严重级别、工作区汇总与未索引文件
 npm run acceptance:stage6  # 独立目录文本搜索 Worker
 npm run acceptance:stage7  # 调用点、include/module 只读解析
-npm run acceptance:stage8  # 成员查询与 include 路径补全
+npm run acceptance:stage8  # 成员查询、include 路径补全、当前文件/模块分页
 npm run build              # esbuild 生成 dist/
 npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 ```
@@ -135,11 +137,20 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 排序：精确同名 → 当前文件/行距离（`preferCurrentFile !== false`）→ 当前 scope（`enclosingScope`，仅 `preferCurrentScope`）→ 条件分支 → bm25 → `s.id ASC`。`s.id` 是分页稳定键，不能删。
 - 分页：每页最多 200；Store 一次取 `limit + 1` 计算 `hasMore`；offset 最大 10000；扩展层再用 `codeatlas.search.maxCandidates` 截断总候选。
 - `listModules()` 用 `files.module_name GROUP BY` 提供筛选下拉，默认上限 500；不新增 schema/索引。
-- Webview：`search` 消息携带 `filters/offset/requestId`；输入事件立即递增 requestId 再防抖，旧响应直接丢弃；`results` 带 `hasMore/offset/append`；`facets` 提供模块列表；`error` 必须在 UI 显示。
+- Webview：`search` 消息携带 `filters/offset/requestId`；输入/过滤变化只标记 dirty 并递增 requestId，不自动查询，Search 或 Enter 才发送；旧响应直接丢弃；`results` 带 `hasMore/offset/append` 与 `elapsedMs/queueMs/workerMs`；`facets` 提供模块列表；`error` 必须在 UI 显示。
 - 上下文：Webview 获得焦点时 `activeTextEditor` 可能为空，`SearchPanel` 保存最后一次有效 URI/行号；`Ctrl/Cmd+T` 由 Provider 传活动编辑器 URI/行。
 - 分组：前端按 kind/module/directory 分组，保留扁平索引用于 ↑/↓/Enter；分组计数只代表已加载页。
 - 引用/调用：`filesIncluding()` 用 `ORDER BY f.path ASC` 保证 includer 顺序稳定；声明文件仍排第一。
 - DTS 侧边栏：`SYMBOL_KIND_ORDER` 必须包含 `dts_node`/`dts_label`；搜索面板与侧边栏共用 `src/extension/symbolKinds.ts`，不要各自维护种类表。
+
+## 侧边栏与搜索性能（0.1.39）
+
+- 侧边栏 `Symbols` 只显示当前活动文件，按 `SYMBOL_KIND_ORDER` 分组；根节点不调用 `listFiles()`。`Modules` 是单独的懒加载入口，只读 `listModules()`，展开模块才查结构。
+- 计数与分页：`getSymbolKindCounts(uri)` 用 `GROUP BY kind`；`getSymbolsByFilePage(uri, kind, offset, limit)` 每页 100，`s.line/character/id` 稳定排序；`Load more` 是显式命令，不是滚动事件（TreeView 无 scroll/viewport API）。已加载页缓存在 Provider，切换文件与索引 ready 时失效。
+- 模块：`listModules(limit, offset)` 分页；`getModuleStructure(name)` 只返回 imports 与 exportCount，不读模块文件列表；`getModuleExportsPage(name, offset, limit)` 复用 `is_export=1` 且排除 field/method/enumerator。`getModuleInfo()` 保留给旧调用方，树不要用它拉 500 文件/2000 导出。
+- 文件夹符号搜索：`codeatlas.searchSymbolsInFolder` 与文本搜索一样挂在 `explorer/context`（`explorerResourceIsFolder`）；`SearchPanel.show(folderUri)` 把目录转成路径前缀，经 `folder` 消息写入 Webview，并聚焦查询框。
+- 耗时观测：`IndexWorkerClient.requestTimed()` 在 RPC 响应里带回 `queueMs`（主线程发送到 Worker handler 开始）与 `workMs`（handler 执行），主线程补 `totalMs`；`SearchPanel` 与 `TextSearchPanel` 分别显示。`queue` 高说明 Worker 被索引/SQL 占用，`worker` 高才是 SQL/FTS/处理慢。慢于 500 ms 的符号查询写 Output。普通请求仍走 `request()`，不携带 timing。
+- 决策顺序：先看 `queue`/`worker` 拆分再调 FTS；不要先加独立搜索连接或文件列表缓存。侧边栏已移除 `listFiles()`，文件列表缓存不再是瓶颈；文本搜索的目录枚举目前每次搜索重扫，若 `scanMs` 持续高再考虑按根+exclude 的短期缓存，并处理文件变化失效。
 
 ## 目录文本搜索（0.1.34）
 
@@ -147,8 +158,8 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 引擎：`scanFolders([root], …)` 枚举 C/C++/DTS 文件（`isSupportedSourceFile`），按路径排序；逐文件 `fs.readFile`，`isProbablyBinary` 跳过二进制，`decodeSource` 处理 UTF-8 BOM；按行做转义后的字面量正则匹配，`caseSensitive` 用 `i` 开关，`wholeWord` 手工检查两侧 `[A-Za-z0-9_]`。
 - 位置：`line/character/endCharacter` 都是 0-based UTF-16；预览围绕命中截断并给出 `previewMatchStart`；上下文行只用于展示。
 - 上限：20000 文件、1000 条命中、单文件 100 条、上下文 0–5、查询 ≤200；`truncated` 明确标识截断。`shouldStop` 在文件间和行间检查。
-- Worker：`textSearch` 维护 `searchId` 取消 token，`cancelTextSearch` 置位；`textSearchProgress` 200ms 节流。RPC 无 init，索引关闭也能启动。
-- Webview：目录选择（工作区根/绝对路径/Browse/Explorer 右键）、显式 Search（不按击键扫描）、Aa/整词、Cancel、按文件分组的结果与进度。`requestId` + `searchId` 双保险，旧响应丢弃。
+- Worker：`textSearch` 维护 `searchId` 取消 token，`cancelTextSearch` 置位；`textSearchProgress` 200ms 节流，带 `phase/directories/filesFound/filesScanned/matches/elapsedMs`。RPC 无 init，索引关闭也能启动；面板用 `requestTimed()` 获取最终排队/执行耗时。
+- Webview：目录选择（工作区根/绝对路径/Browse/Explorer 右键）、显式 Search（不按击键扫描）、Aa/整词、Cancel、按文件分组的结果与进度。扫描阶段显示目录/文件发现，读取阶段显示已读文件/命中/耗时；结果带 `scanMs/searchMs/elapsedMs/queueMs`。`requestId` + `searchId` 双保险，旧响应丢弃。
 - 边界：仅 UTF-8、仅 C/C++/DTS、字面量单行、不区分注释/字符串（都会命中）、不支持正则/跨行/`.gitignore`/`search.exclude`；不写索引、不改 schema。
 
 ## 语法功能边界
@@ -354,3 +365,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-27：0.1.36 提示与签名：`SyntaxSnapshot.calls` 调用点/实参范围，未闭合调用文本兜底；`declaration.ts` 完整声明/参数/文档注释解析 + `DeclarationReader` 按需读取；Hover 展示完整声明/文档/宏声明与 include/import 路径/索引状态；Signature Help 最多 3 个候选；`codeatlas.syntax.semanticHighlighting` 开关；新增 acceptance:stage7；不升 schema、不做 Inlay Hints。
 - 2026-11-27：0.1.37 核心补全：局部/参数、`obj.`/`ptr->` 轻量成员、import 模块名、include 路径、关键字与可选片段、来源分组、有限模糊匹配；`listMembers`/`includeCompletion` Worker RPC；`codeatlas.completion.snippets` 默认 false；不做自动 import/include 编辑、clangd 去重与宏参数补全；新增 acceptance:stage8；不升 schema、测试基线 27/225。
 - 2026-11-28：0.1.38 安全加固：cacheDir 归属标记 + 只读探测、partial 扫描跳过缺失清理、sql.js 原子落盘、Worker 崩溃自动重启、源码注释 Markdown 降噪；新增 markdown/rpc/ownership 测试。
+- 2026-11-28：0.1.39 侧边栏与搜索性能：`Symbols` 改为当前文件按种类分页（100/页，`Load more`），`Modules` 独立保留 imports/exports 并分页；新增 `symbolKindCounts`/`symbolsByFilePage`/`fileRecord`/`moduleStructure`/`moduleExportsPage` RPC 与 `listModules` offset。符号搜索改为 Search/Enter 触发，状态显示耗时并拆分 RPC `queue/work`；文本搜索显示目录遍历与 scan/read/queue 耗时；Explorer 增加 `Search Symbols in Folder`。`requestTimed()` 只在诊断请求上启用；不升 schema；测试基线 29/246。

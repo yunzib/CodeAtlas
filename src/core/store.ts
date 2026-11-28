@@ -28,10 +28,14 @@ import type {
   FileRecord,
   IndexStats,
   ModuleInfo,
+  ModuleStructure,
   ModuleSummary,
   SearchOptions,
   SearchPage,
+  SymbolKindCount,
+  SymbolPage,
   SymbolRecord,
+  SymbolKind,
   UnresolvedImportSummary,
 } from './types';
 
@@ -959,17 +963,18 @@ export class SqliteStore {
    * List indexed modules with file counts for the search panel.
    *
    * @param limit 最大模块数 / Maximum number of modules.
+   * @param offset 偏移 / Offset.
    * @returns 按名称排序的模块摘要 / Name-sorted module summaries.
    */
-  listModules(limit = 500): ModuleSummary[] {
+  listModules(limit = 500, offset = 0): ModuleSummary[] {
     const rows = this.queryAll(
       `SELECT module_name AS name, COUNT(*) AS files
        FROM files
        WHERE module_name <> ''
        GROUP BY module_name
        ORDER BY module_name ASC
-       LIMIT ?`,
-      [clampLimit(limit)],
+       LIMIT ? OFFSET ?`,
+      [clampLimit(limit), Math.max(0, Math.floor(offset))],
     );
     return rows.map((row) => ({
       name: String(row.name ?? ''),
@@ -1296,6 +1301,67 @@ export class SqliteStore {
   }
 
   /**
+   * 当前文件按种类聚合的符号数。
+   * Symbol counts grouped by kind for one file.
+   *
+   * 侧边栏只需要总数就能生成分组和分页，不读取符号行；即使当前文件有
+   * 数万条宏，首屏也只返回十几个分组。
+   * The sidebar needs only counts to build groups and paging, not symbol rows.
+   *
+   * @param uri 文件 URI / File URI.
+   * @returns 按种类计数的符号数 / Counts per symbol kind.
+   */
+  getSymbolKindCounts(uri: string): SymbolKindCount[] {
+    return this.queryAll(
+      `SELECT s.kind AS kind, COUNT(*) AS count
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE f.uri = ?
+       GROUP BY s.kind`,
+      [uri],
+    ).map((row) => ({
+      kind: String(row.kind) as SymbolKind,
+      count: Number(row.count ?? 0),
+    }));
+  }
+
+  /**
+   * 当前文件某一类符号的分页查询。
+   * Paged symbols of one kind for one file.
+   *
+   * 排序固定为源码位置；`id` 作为最后的稳定键，避免同一行同列的
+   * 符号在翻页时重复或丢失。
+   * Position order with `id` as the final stable key for paging.
+   *
+   * @param uri 文件 URI / File URI.
+   * @param kind 符号种类 / Symbol kind.
+   * @param offset 偏移 / Offset.
+   * @param limit 本页数量 / Page size.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  getSymbolsByFilePage(
+    uri: string,
+    kind: SymbolKind,
+    offset = 0,
+    limit = 100,
+  ): SymbolPage {
+    const pageSize = clampLimit(limit);
+    const start = Math.max(0, Math.floor(offset));
+    const rows = this.queryAll(
+      `SELECT ${SYMBOL_COLUMNS}
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE f.uri = ? AND s.kind = ?
+       ORDER BY s.line ASC, s.character ASC, s.id ASC
+       LIMIT ? OFFSET ?`,
+      [uri, kind, pageSize + 1, start],
+    ).map(mapSymbolRow);
+    const hasMore = rows.length > pageSize;
+    return {
+      items: hasMore ? rows.slice(0, pageSize) : rows,
+      hasMore,
+    };
+  }
+
+  /**
    * 查询模块导出符号。
    * Query exported symbols of modules.
    *
@@ -1321,6 +1387,64 @@ export class SqliteStore {
        LIMIT ?`,
       [...names, clampLimit(limit)],
     ).map(mapSymbolRow);
+  }
+
+  /**
+   * 模块结构摘要：imports 与导出总数。
+   * Module structure summary: imports and total exports.
+   *
+   * 侧边栏展开模块时只需要这两个数字，不读取模块文件表；文件浏览交给搜索面板。
+   * The sidebar needs only imports and export count, not the module file list.
+   *
+   * @param name 模块名 / Module name.
+   * @returns imports 与导出总数 / Imports and export count.
+   */
+  getModuleStructure(name: string): ModuleStructure {
+    const imports = this.queryAll(
+      `SELECT DISTINCT i.module_name AS moduleName
+       FROM file_imports i JOIN files f ON f.id = i.file_id
+       WHERE f.module_name = ?
+       ORDER BY moduleName ASC`,
+      [name],
+    ).map((row) => String(row.moduleName));
+    const exportCount = Number(
+      this.queryOne(
+        `SELECT COUNT(*) AS count
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE f.module_name = ? AND s.is_export = 1
+           AND s.kind NOT IN ('field', 'method', 'enumerator')`,
+        [name],
+      )?.count ?? 0,
+    );
+    return { name, imports, exportCount };
+  }
+
+  /**
+   * 模块导出符号分页。
+   * Paged exported symbols of one module.
+   *
+   * @param name 模块名 / Module name.
+   * @param offset 偏移 / Offset.
+   * @param limit 本页数量 / Page size.
+   * @returns 当前页与是否还有下一页 / Current page and whether more remain.
+   */
+  getModuleExportsPage(name: string, offset = 0, limit = 100): SymbolPage {
+    const pageSize = clampLimit(limit);
+    const start = Math.max(0, Math.floor(offset));
+    const rows = this.queryAll(
+      `SELECT ${SYMBOL_COLUMNS}
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       WHERE f.module_name = ? AND s.is_export = 1
+         AND s.kind NOT IN ('field', 'method', 'enumerator')
+       ORDER BY s.name ASC, s.line ASC, s.id ASC
+       LIMIT ? OFFSET ?`,
+      [name, pageSize + 1, start],
+    ).map(mapSymbolRow);
+    const hasMore = rows.length > pageSize;
+    return {
+      items: hasMore ? rows.slice(0, pageSize) : rows,
+      hasMore,
+    };
   }
 
   /**

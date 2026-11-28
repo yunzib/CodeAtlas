@@ -17,6 +17,7 @@ import { createTempDir } from './helpers';
 
 let directory: string;
 let workerPath: string;
+let timingWorkerPath: string;
 
 beforeAll(async () => {
   directory = await createTempDir('codeatlas-rpc-');
@@ -26,6 +27,24 @@ beforeAll(async () => {
     [
       "const { parentPort } = require('node:worker_threads');",
       "parentPort.on('message', () => process.exit(0));",
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  timingWorkerPath = path.join(directory, 'timing-worker.cjs');
+  await fs.writeFile(
+    timingWorkerPath,
+    [
+      "const { parentPort } = require('node:worker_threads');",
+      "parentPort.on('message', (message) => {",
+      "  if (message.kind !== 'request') return;",
+      "  parentPort.postMessage({",
+      "    kind: 'response',",
+      "    id: message.id,",
+      "    result: { method: message.method, timed: message.timed === true },",
+      "    timing: message.timed ? { queueMs: 3, workMs: 4 } : undefined,",
+      "  });",
+      '});',
       '',
     ].join('\n'),
     'utf8',
@@ -57,5 +76,25 @@ describe('IndexWorkerClient exit handling', () => {
     client.dispose();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(reported).toBe(false);
+  });
+});
+
+describe('IndexWorkerClient timing', () => {
+  it('can request queue/work timing without changing normal request results', async () => {
+    const client = new IndexWorkerClient(timingWorkerPath);
+    try {
+      const measured = await client.requestTimed<{ method: string; timed: boolean }>('searchPage');
+      expect(measured.value).toEqual({ method: 'searchPage', timed: true });
+      expect(measured.timing.queueMs).toBe(3);
+      expect(measured.timing.workMs).toBe(4);
+      expect(measured.timing.totalMs).toBeGreaterThanOrEqual(0);
+
+      await expect(client.request<{ method: string; timed: boolean }>('searchPage')).resolves.toEqual({
+        method: 'searchPage',
+        timed: false,
+      });
+    } finally {
+      client.dispose();
+    }
   });
 });

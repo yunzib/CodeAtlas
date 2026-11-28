@@ -2,7 +2,7 @@
   "name": "codeatlas-cpp",
   "displayName": "CodeAtlas C++",
   "description": "A build-free C/C++ code atlas for any tree: global search, jump, hover hints, completion, and diagnostics.",
-  "version": "0.1.38",
+  "version": "0.1.39",
   "publisher": "codeatlas",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -83,6 +83,10 @@
         "icon": "$(search)"
       },
       {
+        "command": "codeatlas.searchSymbolsInFolder",
+        "title": "CodeAtlas: Search Symbols in Folder"
+      },
+      {
         "command": "codeatlas.searchTextInFolder",
         "title": "CodeAtlas: Search Text in Folder",
         "icon": "$(regex)"
@@ -123,7 +127,7 @@
     "viewsWelcome": [
       {
         "view": "codeatlas.symbols",
-        "contents": "No indexed symbols yet. Open a folder with C/C++ sources to build the index.\n[Open Folder](command:vscode.openFolder)\n[Create Project Config](command:codeatlas.createProjectConfig)\n[Search Symbols](command:codeatlas.openSearch)"
+        "contents": "Open a C/C++ or DTS file to browse its symbols here. Use Search Symbols for workspace-wide results.\n[Search Symbols](command:codeatlas.openSearch)\n[Index Current File](command:codeatlas.indexCurrentFile)\n[Open Folder](command:vscode.openFolder)"
       }
     ],
     "menus": {
@@ -162,6 +166,11 @@
         }
       ],
       "explorer/context": [
+        {
+          "command": "codeatlas.searchSymbolsInFolder",
+          "when": "explorerResourceIsFolder",
+          "group": "navigation@19"
+        },
         {
           "command": "codeatlas.searchTextInFolder",
           "when": "explorerResourceIsFolder",

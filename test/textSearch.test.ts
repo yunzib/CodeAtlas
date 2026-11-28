@@ -125,6 +125,35 @@ describe('searchTextInDirectory', () => {
     expect(total.truncated).toBe(true);
   });
 
+  it('reports scan/search phases, directory counts, and timings', async () => {
+    const progress: Array<{
+      phase: string;
+      directories: number;
+      filesFound: number;
+      filesScanned: number;
+      elapsedMs: number;
+    }> = [];
+    const result = await searchTextInDirectory({
+      ...common,
+      query: 'Foo',
+      onProgress: (entry) => {
+        progress.push({
+          phase: entry.phase,
+          directories: entry.directories,
+          filesFound: entry.filesFound,
+          filesScanned: entry.filesScanned,
+          elapsedMs: entry.elapsedMs,
+        });
+      },
+    });
+
+    expect(progress.some((entry) => entry.phase === 'scanning')).toBe(true);
+    expect(progress.some((entry) => entry.phase === 'searching' && entry.filesScanned > 0)).toBe(true);
+    expect(result.directoriesScanned).toBeGreaterThan(0);
+    expect(result.scanMs).toBeGreaterThanOrEqual(0);
+    expect(result.searchMs).toBeGreaterThanOrEqual(0);
+  });
+
   it('stops cooperatively and rejects a non-directory root', async () => {
     const cancelled = await searchTextInDirectory({
       ...common,

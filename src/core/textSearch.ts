@@ -63,14 +63,25 @@ export interface TextSearchOptions {
   onProgress?: (progress: TextSearchProgress) => void;
 }
 
+/** 文本搜索阶段 / Text-search phase. */
+export type TextSearchPhase = 'scanning' | 'searching';
+
 /** 文本搜索进度 / Text-search progress. */
 export interface TextSearchProgress {
+  /** 当前阶段：枚举目录或读取文件 / Current phase: scanning or reading files. */
+  phase: TextSearchPhase;
+  /** 已遍历目录数 / Directories visited. */
+  directories: number;
+  /** 已发现的支持源文件数 / Source files found. */
+  filesFound: number;
   /** 已读取文件数 / Files read. */
   filesScanned: number;
   /** 已收集命中数 / Matches collected. */
   matches: number;
-  /** 当前文件 / Current file. */
+  /** 当前目录或文件 / Current directory or file. */
   currentPath: string;
+  /** 从搜索开始到现在的耗时（毫秒）/ Elapsed milliseconds since the search started. */
+  elapsedMs: number;
 }
 
 /** 一条文本命中 / One text match. */
@@ -111,6 +122,12 @@ export interface TextSearchResult {
   filesScanned: number;
   /** 跳过文件数（二进制/读取失败）/ Files skipped as binary or unreadable. */
   filesSkipped: number;
+  /** 已遍历目录数 / Directories visited. */
+  directoriesScanned: number;
+  /** 目录枚举耗时（毫秒）/ Directory traversal time in milliseconds. */
+  scanMs: number;
+  /** 文件读取与匹配耗时（毫秒）/ File reading and matching time in milliseconds. */
+  searchMs: number;
 }
 
 /**
@@ -132,6 +149,9 @@ export async function searchTextInDirectory(
       cancelled: false,
       filesScanned: 0,
       filesSkipped: 0,
+      directoriesScanned: 0,
+      scanMs: 0,
+      searchMs: 0,
     };
   }
   const stat = await fs.stat(options.root);
@@ -157,19 +177,48 @@ export async function searchTextInDirectory(
     options.caseSensitive === true ? 'g' : 'gi',
   );
 
+  const startedAt = Date.now();
+  let directoriesScanned = 0;
+  let filesFound = 0;
+  const scanStartedAt = Date.now();
   let files = await scanFolders([options.root], {
     excludePatterns: options.excludePatterns ?? [],
     maxFileSizeBytes,
     maxFiles,
     shouldStop: options.shouldStop,
+    onProgress: (progress) => {
+      directoriesScanned = progress.directories;
+      filesFound = progress.files;
+      options.onProgress?.({
+        phase: 'scanning',
+        directories: progress.directories,
+        filesFound: progress.files,
+        filesScanned: 0,
+        matches: 0,
+        currentPath: progress.currentPath,
+        elapsedMs: Date.now() - startedAt,
+      });
+    },
   });
   files = files.slice().sort((left, right) => left.path.localeCompare(right.path));
+  filesFound = files.length;
+  const scanMs = Date.now() - scanStartedAt;
 
   const items: TextSearchMatch[] = [];
   let truncated = files.length >= maxFiles;
   let cancelled = options.shouldStop?.() === true;
   let filesScanned = 0;
   let filesSkipped = 0;
+  const searchStartedAt = Date.now();
+  options.onProgress?.({
+    phase: 'searching',
+    directories: directoriesScanned,
+    filesFound,
+    filesScanned: 0,
+    matches: 0,
+    currentPath: options.root,
+    elapsedMs: Date.now() - startedAt,
+  });
 
   for (const file of files) {
     if (options.shouldStop?.()) {
@@ -236,9 +285,13 @@ export async function searchTextInDirectory(
     }
 
     options.onProgress?.({
+      phase: 'searching',
+      directories: directoriesScanned,
+      filesFound,
       filesScanned,
       matches: items.length,
       currentPath: file.path,
+      elapsedMs: Date.now() - startedAt,
     });
     if (cancelled || items.length >= maxResults) {
       break;
@@ -254,6 +307,9 @@ export async function searchTextInDirectory(
     cancelled,
     filesScanned,
     filesSkipped,
+    directoriesScanned,
+    scanMs,
+    searchMs: Date.now() - searchStartedAt,
   };
 }
 

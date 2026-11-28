@@ -667,6 +667,94 @@ describe('SqliteStore search', () => {
     expect(store.hasModule('')).toBe(false);
   });
 
+  it('counts file symbols by kind and pages without duplicates', () => {
+    const uri = 'file:///paged.cpp';
+    const symbols = [
+      makeSymbol({ uri, name: 'alpha', qualifiedName: 'alpha', line: 10 }),
+      makeSymbol({ uri, name: 'beta', qualifiedName: 'beta', line: 20 }),
+      makeSymbol({ uri, name: 'Gamma', qualifiedName: 'Gamma', kind: 'struct', line: 5 }),
+      makeSymbol({ uri, name: 'DELTA', qualifiedName: 'DELTA', kind: 'macro', line: 1 }),
+    ];
+    store.upsertFile(makeMeta(uri, symbols), symbols);
+
+    expect(store.getSymbolKindCounts(uri)).toEqual(
+      expect.arrayContaining([
+        { kind: 'function', count: 2 },
+        { kind: 'struct', count: 1 },
+        { kind: 'macro', count: 1 },
+      ]),
+    );
+
+    const first = store.getSymbolsByFilePage(uri, 'function', 0, 1);
+    const second = store.getSymbolsByFilePage(uri, 'function', 1, 1);
+    expect(first.items.map((record) => record.name)).toEqual(['alpha']);
+    expect(first.hasMore).toBe(true);
+    expect(second.items.map((record) => record.name)).toEqual(['beta']);
+    expect(second.hasMore).toBe(false);
+    expect(new Set([...first.items, ...second.items].map((record) => record.id)).size).toBe(2);
+  });
+
+  it('summarizes module structure and pages exported symbols', () => {
+    const uri = 'file:///paged.cppm';
+    const symbols = [
+      makeSymbol({
+        uri,
+        name: 'Alpha',
+        qualifiedName: 'paged::Alpha',
+        kind: 'struct',
+        moduleName: 'demo.paged',
+        isExport: true,
+      }),
+      makeSymbol({
+        uri,
+        name: 'Beta',
+        qualifiedName: 'paged::Beta',
+        kind: 'function',
+        moduleName: 'demo.paged',
+        isExport: true,
+      }),
+      makeSymbol({
+        uri,
+        name: 'field',
+        qualifiedName: 'paged::field',
+        kind: 'field',
+        moduleName: 'demo.paged',
+        isExport: true,
+      }),
+      makeSymbol({
+        uri,
+        name: 'internal',
+        qualifiedName: 'paged::internal',
+        moduleName: 'demo.paged',
+      }),
+    ];
+    store.upsertFile(
+      makeMeta(uri, symbols, { moduleName: 'demo.paged', imports: ['helper', 'std.core'] }),
+      symbols,
+    );
+
+    expect(store.getModuleStructure('demo.paged')).toEqual({
+      name: 'demo.paged',
+      imports: ['helper', 'std.core'],
+      exportCount: 2,
+    });
+    const first = store.getModuleExportsPage('demo.paged', 0, 1);
+    const second = store.getModuleExportsPage('demo.paged', 1, 1);
+    expect(first.items.map((record) => record.name)).toEqual(['Alpha']);
+    expect(first.hasMore).toBe(true);
+    expect(second.items.map((record) => record.name)).toEqual(['Beta']);
+    expect(second.hasMore).toBe(false);
+  });
+
+  it('pages the module list with a stable offset', () => {
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      const uri = `file:///${name}.cppm`;
+      store.upsertFile(makeMeta(uri, [], { moduleName: name }), []);
+    }
+    expect(store.listModules(2, 0).map((module) => module.name)).toEqual(['alpha', 'beta']);
+    expect(store.listModules(2, 2).map((module) => module.name)).toEqual(['gamma']);
+  });
+
   it('reports parse-error files and the database path', () => {
     const goodUri = 'file:///good.cpp';
     const brokenUri = 'file:///broken.cpp';

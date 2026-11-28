@@ -192,16 +192,65 @@ try {
     modules.some((module) => module.name === 'app'),
     'listModules should expose the importable app module',
   );
+  assert(
+    Array.isArray(await client.request('listModules', { limit: 1, offset: 1 })),
+    'listModules should accept a paging offset',
+  );
   const globals = await client.request('search', { query: 'global', limit: 100 });
   assert(
     globals.some((record) => record.name === 'global_helper'),
     'FTS search should provide global completion candidates',
   );
 
+  const files = await client.request('files');
+  const mainFile = files.find((file) => file.path.endsWith('main.cpp'));
+  assert(mainFile, 'indexed files should include main.cpp');
+  assert(
+    (await client.request('fileRecord', { uri: mainFile.uri }))?.path === mainFile.path,
+    'fileRecord should return the single indexed file',
+  );
+
+  const counts = await client.request('symbolKindCounts', { uri: mainFile.uri });
+  assert(
+    counts.some((entry) => entry.kind === 'function' && entry.count >= 2),
+    `symbolKindCounts should count main.cpp functions: ${JSON.stringify(counts)}`,
+  );
+  const firstSymbols = await client.request('symbolsByFilePage', {
+    uri: mainFile.uri,
+    kind: 'function',
+    offset: 0,
+    limit: 1,
+  });
+  const secondSymbols = await client.request('symbolsByFilePage', {
+    uri: mainFile.uri,
+    kind: 'function',
+    offset: 1,
+    limit: 1,
+  });
+  assert(firstSymbols.items.length === 1 && firstSymbols.hasMore, 'first symbol page should have more');
+  assert(secondSymbols.items.length === 1, 'second symbol page should return the next symbol');
+  assert(
+    firstSymbols.items[0].id !== secondSymbols.items[0].id,
+    'symbol pages should not repeat rows',
+  );
+
+  const structure = await client.request('moduleStructure', { name: 'app' });
+  assert(structure.exportCount >= 1, `moduleStructure should count app exports: ${JSON.stringify(structure)}`);
+  const moduleExports = await client.request('moduleExportsPage', {
+    name: 'app',
+    offset: 0,
+    limit: 1,
+  });
+  assert(
+    moduleExports.items.some((record) => record.name === 'app_entry'),
+    'moduleExportsPage should return app_entry',
+  );
+
   console.log('[acceptance8] members:', memberNames.join(', '));
   console.log('[acceptance8] includes:', includeNames.join(', '));
   console.log('[acceptance8] modules:', modules.map((module) => module.name).join(', '));
-  console.log('[acceptance8] PASS: member and include completion contracts');
+  console.log('[acceptance8] current-file pages:', counts.map((entry) => `${entry.kind}:${entry.count}`).join(', '));
+  console.log('[acceptance8] PASS: member, include, and sidebar paging contracts');
 } finally {
   await client.terminate();
   await fs.rm(workspace, { recursive: true, force: true });
