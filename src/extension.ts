@@ -31,6 +31,33 @@ let controller: IndexController | undefined;
 const WORD_PATTERN = /[~A-Za-z_][A-Za-z0-9_]*/;
 
 /**
+ * 从命令参数中提取目录 URI。
+ * Extract a folder URI from a command argument.
+ *
+ * 树视图标题按钮会把当前选中节点作为第一个参数传给命令；Explorer 右键
+ * 传入的则是 `Uri`。这里只接受 `Uri`（或 `Uri` 数组），忽略树节点，避免
+ * 把符号节点误判成“不支持的目录”而直接返回。
+ * View-title actions forward the selected tree element; Explorer passes a Uri.
+ * Only Uri values are accepted so tree nodes cannot abort the command.
+ *
+ * @param arg 命令收到的第一个参数 / First command argument.
+ * @returns 目录 URI；不是 Uri 时返回 undefined / Folder Uri, or undefined.
+ */
+function folderUriFromCommandArg(arg: unknown): vscode.Uri | undefined {
+  if (arg instanceof vscode.Uri) {
+    return arg;
+  }
+  if (Array.isArray(arg)) {
+    for (const item of arg) {
+      if (item instanceof vscode.Uri) {
+        return item;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
  * 激活扩展。
  * Activate the extension.
  *
@@ -50,6 +77,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const textSearchPanel = new TextSearchPanel(
     vscode.Uri.joinPath(context.extensionUri, 'dist', 'textSearchWorker.js').fsPath,
   );
+  const treeView = vscode.window.createTreeView('codeatlas.symbols', {
+    treeDataProvider: symbolTree,
+  });
+  symbolTree.attachTreeView(treeView);
 
   context.subscriptions.push(
     output,
@@ -59,6 +90,14 @@ export function activate(context: vscode.ExtensionContext): void {
     symbolTree,
     searchPanel,
     textSearchPanel,
+    treeView,
+    treeView.onDidChangeVisibility((event) => {
+      // Webview 聚焦会让 activeTextEditor 变成 undefined；重新可见时补一次
+      // 当前文件解析，避免树一直停在空状态。
+      if (event.visible) {
+        symbolTree.refresh(true);
+      }
+    }),
   );
   context.subscriptions.push(
     vscode.commands.registerCommand('codeatlas.reindex', () => controller?.reindex()),
@@ -78,15 +117,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('codeatlas.openSearch', () => searchPanel.show()),
     vscode.commands.registerCommand(
       'codeatlas.searchSymbolsInFolder',
-      (folderUri?: vscode.Uri) => searchPanel.show(folderUri),
+      (arg?: unknown) => searchPanel.show(folderUriFromCommandArg(arg)),
     ),
     vscode.commands.registerCommand(
       'codeatlas.searchTextInFolder',
-      (folderUri?: vscode.Uri) => textSearchPanel.show(folderUri),
+      (arg?: unknown) => textSearchPanel.show(folderUriFromCommandArg(arg)),
     ),
     vscode.commands.registerCommand('codeatlas.createProjectConfig', () => createProjectConfig()),
     vscode.commands.registerCommand('codeatlas.fullIndexMenu', () => controller?.fullIndexMenu()),
-    vscode.commands.registerCommand('codeatlas.refreshSymbols', () => symbolTree.refresh()),
+    vscode.commands.registerCommand('codeatlas.refreshSymbols', () =>
+      symbolTree.refresh(true),
+    ),
     vscode.commands.registerCommand(
       'codeatlas.symbolTree.loadMoreSymbols',
       (uriKey: string, kind: SymbolKind) => symbolTree.loadMoreSymbols(uriKey, kind),
@@ -130,7 +171,6 @@ export function activate(context: vscode.ExtensionContext): void {
         });
       },
     ),
-    vscode.window.registerTreeDataProvider('codeatlas.symbols', symbolTree),
   );
 
   registerProviders(context, controller);

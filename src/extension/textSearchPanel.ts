@@ -24,6 +24,9 @@ import {
 } from '../core/textSearch';
 import { readIndexConfig } from './config';
 
+/** 取消后等待 Worker 响应的宽限时间 / Grace period before terminating a stuck search. */
+const CANCEL_GRACE_MS = 2000;
+
 /** 发送给 Webview 的单条命中 / Match DTO sent to the webview. */
 interface TextSearchDto {
   uri: string;
@@ -54,7 +57,13 @@ export class TextSearchPanel implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private client: IndexWorkerClient | undefined;
   private clientEvents: { dispose(): void } | undefined;
-  private active: { requestId: number; searchId: string } | undefined;
+  private active: { requestId: number; searchId: string; startedAt: number } | undefined;
+  /** 最近一次搜索请求号；用于保证最新请求一定收到结果或错误 / Latest request id. */
+  private latestRequestId = 0;
+  /** 取消兜底定时器 / Cancel fallback timer. */
+  private cancelTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 已由兜底逻辑取消的搜索 / Search already cancelled by the fallback. */
+  private cancelledSearchId: string | undefined;
   private initialRoot: vscode.Uri | undefined;
 
   /**
@@ -107,6 +116,10 @@ export class TextSearchPanel implements vscode.Disposable {
       () => {
         this.panel = undefined;
         this.active = undefined;
+        // Webview 重建后 requestId 从 1 重新开始；不清零会让新请求被当成旧请求。
+        this.latestRequestId = 0;
+        this.cancelledSearchId = undefined;
+        this.clearCancelTimer();
         this.disposeClient();
       },
       null,
@@ -125,6 +138,10 @@ export class TextSearchPanel implements vscode.Disposable {
   dispose(): void {
     this.panel?.dispose();
     this.panel = undefined;
+    this.active = undefined;
+    this.latestRequestId = 0;
+    this.cancelledSearchId = undefined;
+    this.clearCancelTimer();
     this.disposeClient();
     for (const disposable of this.disposables) {
       disposable.dispose();
@@ -153,6 +170,14 @@ export class TextSearchPanel implements vscode.Disposable {
     this.client = undefined;
   }
 
+  /** 清除取消兜底定时器 / Clear the cancel fallback timer. */
+  private clearCancelTimer(): void {
+    if (this.cancelTimer) {
+      clearTimeout(this.cancelTimer);
+      this.cancelTimer = undefined;
+    }
+  }
+
   /** 转发 Worker 进度 / Forward worker progress to the webview. */
   private handleProgress(data: unknown): void {
     const active = this.active;
@@ -174,6 +199,27 @@ export class TextSearchPanel implements vscode.Disposable {
       currentPath: String(progress.currentPath ?? ''),
       elapsedMs: Number(progress.elapsedMs ?? 0),
     });
+  }
+
+  /** 取消超时后终止 Worker / Terminate the worker if cancellation does not land in time. */
+  private armCancelFallback(active: {
+    requestId: number;
+    searchId: string;
+    startedAt: number;
+  }): void {
+    this.clearCancelTimer();
+    this.cancelTimer = setTimeout(() => {
+      this.cancelTimer = undefined;
+      if (this.active?.searchId !== active.searchId) {
+        return;
+      }
+      // 取消标记只在 Worker 走到检查点时生效；大目录/大文件读取期间可能一直
+      // 不响应，直接终止 Worker，让 Webview 退出 Searching 状态。
+      this.active = undefined;
+      this.cancelledSearchId = active.searchId;
+      this.disposeClient();
+      void this.postCancelled(active.requestId, Date.now() - active.startedAt);
+    }, CANCEL_GRACE_MS);
   }
 
   /** 处理 Webview 消息 / Handle a webview message. */
@@ -214,8 +260,13 @@ export class TextSearchPanel implements vscode.Disposable {
 
     if (data.type === 'cancel') {
       const active = this.active;
-      if (active && this.client) {
-        await this.client.request('cancelTextSearch', { searchId: active.searchId }).catch(() => false);
+      if (active) {
+        if (this.client) {
+          void this.client
+            .request('cancelTextSearch', { searchId: active.searchId })
+            .catch(() => false);
+        }
+        this.armCancelFallback(active);
       }
       return;
     }
@@ -310,6 +361,8 @@ export class TextSearchPanel implements vscode.Disposable {
     wholeWord?: unknown;
   }): Promise<void> {
     const requestId = Number(data.requestId ?? 0);
+    this.latestRequestId = Math.max(this.latestRequestId, requestId);
+    this.cancelledSearchId = undefined;
     const root = String(data.root ?? '').trim();
     const query = String(data.query ?? '').slice(0, TEXT_SEARCH_MAX_QUERY_LENGTH);
     if (!root || !path.isAbsolute(root)) {
@@ -334,16 +387,20 @@ export class TextSearchPanel implements vscode.Disposable {
       return;
     }
 
-    const previous = this.active;
-    if (previous && this.client) {
-      await this.client.request('cancelTextSearch', { searchId: previous.searchId }).catch(() => false);
-    }
     const searchId = randomUUID();
-    this.active = { requestId, searchId };
-    await this.panel?.webview.postMessage({ type: 'accepted', requestId });
-
-    const config = readIndexConfig();
     try {
+      const previous = this.active;
+      if (previous && this.client) {
+        // 不等待取消响应：Worker 可能正卡在长文件/大目录里，等待会让新搜索
+        // 一直停在 Searching。取消标记随后处理，旧搜索会在下一个检查点退出。
+        void this.client
+          .request('cancelTextSearch', { searchId: previous.searchId })
+          .catch(() => false);
+      }
+      this.active = { requestId, searchId, startedAt: Date.now() };
+      await this.panel?.webview.postMessage({ type: 'accepted', requestId });
+
+      const config = readIndexConfig();
       const measured = await this.ensureClient().requestTimed<TextSearchResult>('textSearch', {
         searchId,
         root,
@@ -357,12 +414,20 @@ export class TextSearchPanel implements vscode.Disposable {
         return;
       }
       this.active = undefined;
+      this.clearCancelTimer();
       await this.postResults(requestId, measured.value, measured.timing);
     } catch (error) {
-      if (this.active?.searchId !== searchId) {
+      if (this.cancelledSearchId === searchId) {
+        // 兜底逻辑已经回传 cancelled，Worker 终止导致的 reject 不再重复报错。
+        this.cancelledSearchId = undefined;
+        return;
+      }
+      if (requestId !== this.latestRequestId) {
+        // 已被更新请求取代，由最新请求负责结束 Searching 状态。
         return;
       }
       this.active = undefined;
+      this.clearCancelTimer();
       // Worker 可能已崩溃；释放后下次搜索会重新启动，避免请求永远挂起。
       this.disposeClient();
       await this.postError(
@@ -370,6 +435,25 @@ export class TextSearchPanel implements vscode.Disposable {
         error instanceof Error ? error.message : String(error),
       );
     }
+  }
+
+  /** 兜底取消完成后回传空结果 / Send a synthetic cancelled result after the fallback. */
+  private async postCancelled(requestId: number, elapsedMs: number): Promise<void> {
+    await this.panel?.webview.postMessage({
+      type: 'results',
+      requestId,
+      items: [],
+      truncated: false,
+      cancelled: true,
+      filesScanned: 0,
+      filesSkipped: 0,
+      directoriesScanned: 0,
+      scanMs: 0,
+      searchMs: 0,
+      elapsedMs: Math.max(0, elapsedMs),
+      queueMs: 0,
+      workerMs: 0,
+    });
   }
 
   /** 发送结果 / Send results to the webview. */
@@ -610,6 +694,22 @@ function renderTextSearchHtml(webview: vscode.Webview, nonce: string): string {
     searchButton.textContent = value ? 'Searching…' : 'Search';
   }
 
+  /**
+   * 输入变化时作废旧请求。
+   * Invalidate the running request when the query changes.
+   *
+   * 大目录搜索可能持续很久；如果 Search 按钮一直禁用，用户会以为按钮失效。
+   * 改关键字/选项后立即恢复按钮，并通知宿主取消旧搜索。
+   */
+  function markDirty() {
+    if (searching) {
+      latestRequest += 1;
+      setSearching(false);
+      vscode.postMessage({ type: 'cancel', requestId: latestRequest });
+    }
+    setStatus('Query changed — press Search or Enter.');
+  }
+
   function requestSearch() {
     const root = rootInput.value.trim();
     const query = queryInput.value.trim();
@@ -713,8 +813,13 @@ function renderTextSearchHtml(webview: vscode.Webview, nonce: string): string {
     if (selectedRoot) {
       rootInput.value = selectedRoot;
       workspaceSelect.value = '';
+      markDirty();
     }
   });
+  rootInput.addEventListener('input', markDirty);
+  queryInput.addEventListener('input', markDirty);
+  caseInput.addEventListener('change', markDirty);
+  wordInput.addEventListener('change', markDirty);
   browse.addEventListener('click', () => {
     vscode.postMessage({ type: 'pickFolder', currentPath: rootInput.value.trim() });
   });
@@ -762,7 +867,10 @@ function renderTextSearchHtml(webview: vscode.Webview, nonce: string): string {
       return;
     }
     if (message.type === 'setRoot' || message.type === 'folder') {
-      if (typeof message.path === 'string') rootInput.value = message.path;
+      if (typeof message.path === 'string' && message.path !== rootInput.value) {
+        rootInput.value = message.path;
+        markDirty();
+      }
       return;
     }
     if (message.type === 'accepted') {

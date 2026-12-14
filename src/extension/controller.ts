@@ -891,6 +891,19 @@ export class IndexController implements vscode.Disposable {
   }
 
   /**
+   * 索引 Worker 是否已启动。
+   * Whether the index worker is running.
+   *
+   * 只看客户端是否存在：Worker 初始化中的查询会等待 `ready`，仍算运行中；
+   * 关闭索引、初始化失败或连续崩溃停止重启时为 false。
+   *
+   * @returns Worker 客户端可用时为 true / True when a worker client exists.
+   */
+  isWorkerRunning(): boolean {
+    return this.client !== undefined;
+  }
+
+  /**
    * 读取单个文件索引记录。
    * Read one indexed file record.
    *

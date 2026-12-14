@@ -23,6 +23,7 @@ import type {
   SymbolRecord,
 } from '../core/types';
 import { isSupportedSourceFile } from '../core/scanner';
+import { isIndexEnabled } from './config';
 import { IndexController } from './controller';
 import {
   SYMBOL_KIND_ICONS as KIND_ICONS,
@@ -185,6 +186,21 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
   private currentFile: CurrentFileNode | undefined;
   /** 当前活动编辑器存在但不是支持的源文件 / Active editor exists but is unsupported. */
   private unsupportedActive = false;
+  /** 绑定的树视图；用于手动刷新后展开当前文件 / Tree view used to reveal the active file. */
+  private treeView: vscode.TreeView<TreeNode> | undefined;
+
+  /**
+   * 绑定树视图。
+   * Attach the tree view.
+   *
+   * `createTreeView` 返回的实例才能调用 `reveal`；`registerTreeDataProvider`
+   * 没有这个能力，刷新后无法把折叠的当前文件重新展开。
+   *
+   * @param view 树视图 / Tree view.
+   */
+  attachTreeView(view: vscode.TreeView<TreeNode>): void {
+    this.treeView = view;
+  }
 
   /**
    * 创建符号树。
@@ -193,26 +209,65 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
    * @param controller 索引控制器 / Index controller.
    */
   constructor(private readonly controller: IndexController) {
-    this.updateCurrentFile(vscode.window.activeTextEditor);
+    this.syncCurrentFile();
     this.disposables.push(
       vscode.window.onDidChangeActiveTextEditor((editor) => this.onActiveEditorChanged(editor)),
+      vscode.window.onDidChangeVisibleTextEditors(() => {
+        // 焦点在 Webview/面板时 activeTextEditor 为 undefined；可见编辑器变化后
+        // 重新选一次当前文件。
+        if (!vscode.window.activeTextEditor) {
+          this.scheduleRefresh();
+        }
+      }),
       vscode.workspace.onDidSaveTextDocument((document) => {
         if (this.activeKey() === document.uri.toString()) {
           this.scheduleRefresh();
         }
       }),
       controller.onDidChangeStatus((status) => {
-        if (status.phase === 'ready') {
+        // idle 出现在 Worker 初始化/重启后；只监听 ready 会让树停留在旧的
+        // 空结果或错误提示上。
+        if (status.phase === 'ready' || status.phase === 'idle') {
           this.scheduleRefresh();
         }
       }),
     );
   }
 
-  /** 请求重建整棵树 / Request a full tree refresh. */
-  refresh(): void {
+  /**
+   * 请求重建整棵树。
+   * Request a full tree refresh.
+   *
+   * 手动刷新会重新解析当前文件：焦点在 Webview 时 `activeTextEditor` 是
+   * `undefined`，只清缓存无法恢复符号列表。`revealCurrent` 还会展开当前
+   * 文件节点，避免用户折叠过一次后刷新仍看不到符号。
+   *
+   * @param revealCurrent 是否展开当前文件节点 / Whether to expand the active-file node.
+   */
+  refresh(revealCurrent = false): void {
+    this.syncCurrentFile();
     this.clearAllCaches();
     this.emitter.fire(undefined);
+    if (revealCurrent) {
+      this.revealCurrentFile();
+    }
+  }
+
+  /** 展开并定位当前文件节点 / Expand and reveal the active-file node. */
+  private revealCurrentFile(): void {
+    const node = this.currentFile;
+    if (!this.treeView || !node) {
+      return;
+    }
+    // tree data change 由 VS Code 异步处理，下一轮事件循环再 reveal。
+    setTimeout(() => {
+      if (!this.treeView || this.currentFile !== node) {
+        return;
+      }
+      void this.treeView
+        .reveal(node, { select: false, focus: false, expand: true })
+        .then(undefined, () => undefined);
+    }, 0);
   }
 
   /**
@@ -493,6 +548,7 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
 
   /** 释放事件发射器与监听 / Dispose the emitter and listeners. */
   dispose(): void {
+    this.treeView = undefined;
     if (this.refreshTimer) {
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
@@ -507,7 +563,8 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
   /** 活动文件变化：只丢弃当前文件缓存 / Active-file change discards current-file caches. */
   private onActiveEditorChanged(editor: vscode.TextEditor | undefined): void {
     if (!editor) {
-      // 焦点进入 Webview 时不丢上下文；保持当前文件。
+      // 焦点进入 Webview 时不丢上下文；若当前文件已关闭，则从可见编辑器补一个。
+      this.adoptVisibleEditor();
       this.emitter.fire(undefined);
       return;
     }
@@ -527,19 +584,55 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
     this.emitter.fire(undefined);
   }
 
-  /** 记录活动编辑器中的受支持源文件 / Remember a supported active source file. */
-  private updateCurrentFile(editor: vscode.TextEditor | undefined): void {
-    if (!editor) {
+  /**
+   * 重新解析当前显示文件。
+   * Resolve the displayed file again.
+   *
+   * 活动文本编辑器优先；没有活动文本编辑器时（Webview/面板聚焦）从可见
+   * 编辑器里补一个受支持的源文件，并保留仍然可见的当前文件。
+   */
+  private syncCurrentFile(): void {
+    const active = vscode.window.activeTextEditor;
+    if (active) {
+      const next = this.toCurrentFile(active);
+      if (next) {
+        this.currentFile = next;
+        this.unsupportedActive = false;
+      } else {
+        this.currentFile = undefined;
+        this.unsupportedActive = true;
+      }
       return;
     }
-    const next = this.toCurrentFile(editor);
-    if (next) {
-      this.currentFile = next;
-      this.unsupportedActive = false;
-    } else {
-      this.currentFile = undefined;
-      this.unsupportedActive = true;
+    this.adoptVisibleEditor();
+  }
+
+  /** 没有活动文本编辑器时，从可见编辑器补当前文件 / Adopt a visible file without an active editor. */
+  private adoptVisibleEditor(): void {
+    if (vscode.window.activeTextEditor) {
+      // 有活动编辑器但不是受支持源文件时保留“不支持”提示，不显示分屏里的其他文件。
+      return;
     }
+    if (this.currentFile && this.isVisible(this.currentFile.uri)) {
+      return;
+    }
+    const editors = vscode.window.visibleTextEditors;
+    for (let index = editors.length - 1; index >= 0; index -= 1) {
+      const next = this.toCurrentFile(editors[index]!);
+      if (next) {
+        this.currentFile = next;
+        this.unsupportedActive = false;
+        return;
+      }
+    }
+    // 没有可见源文件时保留上次文件；焦点进入面板不应清空整棵树。
+  }
+
+  /** 当前文件是否仍然可见 / Whether the displayed file is still visible. */
+  private isVisible(uri: vscode.Uri): boolean {
+    return vscode.window.visibleTextEditors.some(
+      (editor) => editor.document.uri.toString() === uri.toString(),
+    );
   }
 
   /** 把编辑器转成当前文件节点 / Convert an editor to a current-file node. */
@@ -563,14 +656,19 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
     }
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
-      this.clearCurrentCaches();
-      this.clearModuleCaches();
+      this.syncCurrentFile();
+      this.clearAllCaches();
       this.emitter.fire(undefined);
     }, REFRESH_DEBOUNCE_MS);
   }
 
   /** 根节点：当前文件 + 模块入口 / Root: active file plus module entry. */
   private buildRoot(): TreeNode[] {
+    if (!this.currentFile) {
+      // 首次渲染或 Webview 聚焦时 activeTextEditor 可能为 undefined，
+      // 用可见编辑器兜底，避免整棵树只剩空状态提示。
+      this.adoptVisibleEditor();
+    }
     if (!this.currentFile) {
       return [
         {
@@ -589,11 +687,33 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
     return [this.currentFile, { type: 'modules-root' }];
   }
 
+  /** Worker 不可用时的提示节点 / Message node when the index worker is unavailable. */
+  private workerUnavailableNode(idSuffix: string): TreeNode {
+    if (!isIndexEnabled()) {
+      return {
+        type: 'message',
+        label: 'Indexing is disabled',
+        description: 'Enable codeatlas.index.enabled to show symbols.',
+        id: `index-disabled:${idSuffix}`,
+      };
+    }
+    return {
+      type: 'message',
+      label: 'Index worker is not running',
+      description: 'Restart the index worker.',
+      command: 'codeatlas.reindex',
+      id: `worker-down:${idSuffix}`,
+    };
+  }
+
   /** 当前文件的分类节点 / Kind nodes for the active file. */
   private async getCurrentFileChildren(element: CurrentFileNode): Promise<TreeNode[]> {
     const counts = await this.loadCounts(element);
     if (counts.length === 0) {
       const record = await this.loadFileRecord(element);
+      if (!record && !this.controller.isWorkerRunning()) {
+        return [this.workerUnavailableNode(element.key)];
+      }
       return [
         record
           ? {
@@ -646,7 +766,11 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
   private async getModulesRootChildren(): Promise<TreeNode[]> {
     const state = await this.loadModuleList();
     if (state.items.length === 0) {
-      return [{ type: 'message', label: 'No C++ modules indexed', id: 'modules-empty' }];
+      return [
+        this.controller.isWorkerRunning()
+          ? { type: 'message', label: 'No C++ modules indexed', id: 'modules-empty' }
+          : this.workerUnavailableNode('modules'),
+      ];
     }
     const nodes: TreeNode[] = state.items.map((module) => ({
       type: 'module',
@@ -713,7 +837,11 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
       return cached;
     }
     const counts = await this.controller.getSymbolKindCounts(node.uri);
-    this.counts.set(node.key, counts);
+    // Worker 未运行时接口会返回空数组；缓存空结果会让树永久停在
+    // “File is not indexed”，下次展开/刷新也无法恢复。
+    if (counts.length > 0) {
+      this.counts.set(node.key, counts);
+    }
     return counts;
   }
 
@@ -723,7 +851,10 @@ export class SymbolTreeProvider implements vscode.TreeDataProvider<TreeNode>, vs
       return this.fileRecords.get(node.key);
     }
     const record = await this.controller.getFileRecord(node.uri);
-    this.fileRecords.set(node.key, record);
+    // undefined 既可能是“未索引”，也可能是 Worker 未运行；不缓存，允许重试。
+    if (record) {
+      this.fileRecords.set(node.key, record);
+    }
     return record;
   }
 

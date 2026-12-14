@@ -11,7 +11,7 @@ description: 开发、修改或评审 CodeAtlas C++（零配置 Source Insight �
 
 对外表述：**不是 clangd 的替代品**，而是代码阅读场景的补充；不承诺编译器级语义、类型推导和重载决议。
 
-## 当前状态（0.1.40）
+## 当前状态（0.1.41）
 
 - 索引触发：手动全量索引 + 打开/修改文件时的增量索引；**不做启动自动全量索引**。
 - 扫描/索引可分开控制：`Scan + Index`、`Scan Only`、`Index Existing Files`、`Scan + Index Current File`。
@@ -149,6 +149,8 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 计数与分页：`getSymbolKindCounts(uri)` 用 `GROUP BY kind`；`getSymbolsByFilePage(uri, kind, offset, limit)` 每页 100，`s.line/character/id` 稳定排序；`Load more` 是显式命令，不是滚动事件（TreeView 无 scroll/viewport API）。已加载页缓存在 Provider，切换文件与索引 ready 时失效。
 - 模块：`listModules(limit, offset)` 分页；`getModuleStructure(name)` 只返回 imports 与 exportCount，不读模块文件列表；`getModuleExportsPage(name, offset, limit)` 复用 `is_export=1` 且排除 field/method/enumerator。`getModuleInfo()` 保留给旧调用方，树不要用它拉 500 文件/2000 导出。
 - 文件夹符号搜索：`codeatlas.searchSymbolsInFolder` 与文本搜索一样挂在 `explorer/context`（`explorerResourceIsFolder`）；`SearchPanel.show(folderUri)` 把目录转成路径前缀，经 `folder` 消息写入 Webview，并聚焦查询框。
+- `view/title` 参数陷阱：树视图标题按钮会把当前选中节点作为第一个参数传入（VS Code `TreeViewPane` 的 action runner 使用 `treeView.getSelection()`）。文件夹类命令必须先经过 `folderUriFromCommandArg()`，只接受 `Uri`/`Uri[]`，忽略树节点；否则选中任意符号后 `Search Text in Folder` 会把节点当目录并提前 return，表现为“有时候打不开/点了没反应”。
+- 当前文件解析：`Symbols` 优先 `activeTextEditor`；焦点在 Webview 时 `activeTextEditor` 为 `undefined`，从 `visibleTextEditors` 选最后一个受支持文件兜底，并保留仍可见的当前文件。手动刷新会重新同步并 `reveal({expand:true})`，树重新可见时也刷新；状态刷新监听 `ready` 与 `idle`。空计数/缺失文件记录不缓存，Worker 未运行时显示重启入口。
 - 耗时观测：`IndexWorkerClient.requestTimed()` 在 RPC 响应里带回 `queueMs`（主线程发送到 Worker handler 开始）与 `workMs`（handler 执行），主线程补 `totalMs`；`SearchPanel` 与 `TextSearchPanel` 分别显示。`queue` 高说明 Worker 被索引/SQL 占用，`worker` 高才是 SQL/FTS/处理慢。慢于 500 ms 的符号查询写 Output。普通请求仍走 `request()`，不携带 timing。
 - 决策顺序：先看 `queue`/`worker` 拆分再调 FTS；不要先加独立搜索连接或文件列表缓存。侧边栏已移除 `listFiles()`，文件列表缓存不再是瓶颈；文本搜索的目录枚举目前每次搜索重扫，若 `scanMs` 持续高再考虑按根+exclude 的短期缓存，并处理文件变化失效。
 
@@ -367,3 +369,4 @@ npm run package            # 生成 VSIX 到 dist/pack，只保留最新
 - 2026-11-28：0.1.38 安全加固：cacheDir 归属标记 + 只读探测、partial 扫描跳过缺失清理、sql.js 原子落盘、Worker 崩溃自动重启、源码注释 Markdown 降噪；新增 markdown/rpc/ownership 测试。
 - 2026-11-28：0.1.39 侧边栏与搜索性能：`Symbols` 改为当前文件按种类分页（100/页，`Load more`），`Modules` 独立保留 imports/exports 并分页；新增 `symbolKindCounts`/`symbolsByFilePage`/`fileRecord`/`moduleStructure`/`moduleExportsPage` RPC 与 `listModules` offset。符号搜索改为 Search/Enter 触发，状态显示耗时并拆分 RPC `queue/work`；文本搜索显示目录遍历与 scan/read/queue 耗时；Explorer 增加 `Search Symbols in Folder`。`requestTimed()` 只在诊断请求上启用；不升 schema；测试基线 29/246。
 - 2026-11-28：0.1.40 修复大索引收尾停顿：`Store.optimize()` 从 FTS5 全量 `optimize` 改为有界 `merge`（256 页）+ `PRAGMA optimize`；新增 `finalizing` 状态、`finalize: fts/save/stats` 与 `index finished` Output 日志、单文件 >1s `slow file` 日志；最终状态增加文件/符号数。全量 500k 符号基准：sql.js optimize 361 ms → 约 2 ms，node:sqlite 321 ms → 约 1 ms。不升 schema。
+- 2026-12-13：0.1.41 侧边栏/文本搜索 UI 修复：`view/title` 命令会转发选中树节点，`searchTextInFolder`/`searchSymbolsInFolder` 改为只接受 `Uri`，修复选中符号后 `Search Text in Folder` 打不开或无法聚焦已有面板。`Symbols` 在 `activeTextEditor` 为 `undefined`（Webview 聚焦）时用 `visibleTextEditors` 兜底，手动刷新重新同步并展开当前文件，改用 `createTreeView` 监听可见性，状态刷新补 `idle`，空计数/缺失记录不再负缓存，Worker 未运行显示重启入口。文本搜索 Webview 输入变化即恢复 Search 并作废旧请求；取消 2 秒未生效则终止 Worker 并回传 cancelled。不升 schema；测试基线 29/246。
